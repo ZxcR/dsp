@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+/bin/
+/dist/
+coverage.out
+*.prof
+*.test
+.claude/settings.local.json
+.claude/worktrees/
