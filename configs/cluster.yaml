@@ -1,0 +1,9 @@
+# Kubernetes, отправная точка для 100 тысяч запросов в секунду.
+bidder: {network_reserve_ms: 10}
+budget: {seen_ttl_s: 7200}          # сутки ключей при такой нагрузке в память не поместятся, см. E12
+model: {bits: 24}
+kafka:
+  partitions: {events: 48, bids: 48, requests.sample: 12, campaign.updates: 3, account.updates: 3}
+replicas: {bidder: 5, tracker: 4, budgeter: 3, profiler: 2, analytics: 4, control: 2, billing: 2, trainer: 1}
+seed: {advertisers: 2000, campaigns: 50000, profiles: 50000000}
+goals: {rps_first: 20000, rps_target: 100000, rps_stretch: 300000}

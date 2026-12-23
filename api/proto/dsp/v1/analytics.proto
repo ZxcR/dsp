@@ -1,0 +1,76 @@
+// Сервис analytics: отчёты, суммы за день, выборки для обучения. ClickHouse снаружи не виден.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+service ReportService {
+  // Списания по кампаниям за бюджетные дни. Нужны budgeter: сверка и остаток общего бюджета.
+  rpc DayTotals(DayTotalsRequest) returns (stream DayTotal);
+  // Отчёт для кабинета рекламодателя. Вызывает control.
+  rpc CampaignStats(CampaignStatsRequest) returns (CampaignStatsResponse);
+  // Собирает файл Parquet для обучения и возвращает его путь. Вызывает trainer.
+  rpc ExportTrainingSet(ExportTrainingSetRequest) returns (ExportTrainingSetResponse);
+}
+
+message DayTotalsRequest {
+  uint32 budget_day_from = 1;       // yyyymmdd, включительно
+  uint32 budget_day_to = 2;
+  repeated uint32 campaign_ids = 3;  // пусто = все кампании
+}
+
+message DayTotal {
+  uint32 advertiser_id = 1;
+  uint32 campaign_id = 2;
+  uint32 budget_day = 3;
+  int64 spend_micros = 4;
+  uint64 bills = 5;
+}
+
+message CampaignStatsRequest {
+  uint32 advertiser_id = 1;          // обязателен: чужую кампанию сервис не отдаёт
+  uint32 campaign_id = 2;
+  int64 from_ms = 3;
+  int64 to_ms = 4;
+  StatsGroup group = 5;
+}
+
+enum StatsGroup {
+  STATS_GROUP_UNSPECIFIED = 0;
+  STATS_GROUP_HOUR = 1;
+  STATS_GROUP_DAY = 2;
+}
+
+message CampaignStatsResponse {
+  repeated StatsRow rows = 1;
+  int64 fresh_to_ms = 2;             // до какого момента данные полные
+}
+
+message StatsRow {
+  int64 from_ms = 1;
+  uint64 wins = 2;
+  uint64 impressions = 3;
+  uint64 clicks = 4;
+  uint64 conversions = 5;
+  int64 spend_micros = 6;
+}
+
+message ExportTrainingSetRequest {
+  TrainingSet set = 1;
+  int64 from_ms = 2;                 // по времени ставки
+  int64 to_ms = 3;
+}
+
+enum TrainingSet {
+  TRAINING_SET_UNSPECIFIED = 0;
+  TRAINING_SET_PCTR = 1;             // показы, ответ = был ли клик
+  TRAINING_SET_PCVR = 2;             // клики, ответ = была ли конверсия
+  TRAINING_SET_PWIN = 3;             // ставки, ответ = была ли победа
+}
+
+message ExportTrainingSetResponse {
+  string path = 1;                   // training/<set>/<from>-<to>.parquet
+  uint64 rows = 2;
+  uint64 positives = 3;
+}

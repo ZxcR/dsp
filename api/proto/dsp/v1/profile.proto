@@ -1,0 +1,26 @@
+// Чтение профиля через сервис. Нужно только для опыта E11: обычно бидер читает Aerospike напрямую,
+// а формат записи описан в docs/spec/06-profiles.md.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+service ProfileService {
+  rpc GetProfile(GetProfileRequest) returns (UserProfile);
+}
+
+message GetProfileRequest {
+  bytes user_id = 1;                 // 16 байт
+}
+
+message UserProfile {
+  repeated uint32 segments = 1;      // только действующие
+  repeated FreqCount freq = 2;
+}
+
+message FreqCount {
+  uint32 campaign_id = 1;
+  uint32 window = 2;                 // номер окна
+  uint32 count = 3;
+}

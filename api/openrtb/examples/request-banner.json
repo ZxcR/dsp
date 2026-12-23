@@ -1,0 +1,55 @@
+{
+  "id": "5f0c1a7be3d24c1c9a5a0f3d2b7e6a11",
+  "at": 1,
+  "tmax": 100,
+  "cur": ["RUB"],
+  "imp": [
+    {
+      "id": "1",
+      "tagid": "slot-3",
+      "secure": 1,
+      "bidfloor": 18.5,
+      "bidfloorcur": "RUB",
+      "banner": {
+        "w": 300,
+        "h": 250,
+        "format": [{"w": 300, "h": 250}, {"w": 336, "h": 280}],
+        "pos": 1,
+        "battr": [1, 2, 3],
+        "mimes": ["image/jpeg", "image/png"]
+      }
+    }
+  ],
+  "site": {
+    "id": "s1042",
+    "domain": "news.example",
+    "cat": ["IAB12"],
+    "page": "https://news.example/2026/12/article-1042.html",
+    "publisher": {"id": "p77", "name": "Publisher 77", "domain": "news.example"}
+  },
+  "device": {
+    "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+    "ip": "203.0.113.17",
+    "geo": {"country": "RUS", "region": "MOW", "city": "Moscow", "type": 2},
+    "devicetype": 2,
+    "os": "Windows",
+    "language": "ru",
+    "dnt": 0,
+    "lmt": 0
+  },
+  "user": {
+    "id": "exch-user-88121",
+    "buyeruid": "9b1c0f6ae2f84d0e8e6b5a4c3d2e1f00"
+  },
+  "regs": {"coppa": 0, "ext": {"gdpr": 0}},
+  "bcat": ["IAB25", "IAB26"],
+  "badv": ["blocked.example"],
+  "source": {
+    "tid": "0f0e0d0c0b0a09080706050403020100",
+    "schain": {
+      "ver": "1.0",
+      "complete": 1,
+      "nodes": [{"asi": "exchange.example", "sid": "p77", "hp": 1}]
+    }
+  }
+}

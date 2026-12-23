@@ -1,0 +1,103 @@
+// Снимок кампаний для бидера и поток изменений к нему.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+enum Goal {
+  GOAL_UNSPECIFIED = 0;
+  GOAL_CPM = 1;
+  GOAL_CPC = 2;
+  GOAL_CPA = 3;
+}
+
+// Файл snapshots/<version>.pb.zst в объектном хранилище; указатель snapshots/current.json.
+message Snapshot {
+  uint64 version = 1;
+  int64 created_ms = 2;
+  repeated Campaign campaigns = 3;
+  repeated PartitionOffset offsets = 4;  // откуда дочитывать campaign.updates
+}
+
+message PartitionOffset {
+  int32 partition = 1;
+  int64 next_offset = 2;
+}
+
+message Campaign {
+  uint32 id = 1;
+  uint32 advertiser_id = 2;
+  bool active = 3;
+  Goal goal = 4;
+  int64 goal_price_micros = 5;
+  int64 max_bid_micros = 6;              // за один показ
+  int64 daily_budget_micros = 7;
+  int64 total_budget_micros = 8;         // 0 = без общего лимита
+  int64 starts_ms = 9;
+  int64 ends_ms = 10;                    // 0 = без окончания
+  uint32 freq_count = 11;                // 0 = без лимита частоты
+  uint32 freq_hours = 12;
+  string timezone = 13;
+  bool pacing_asap = 14;
+  Targeting targeting = 15;
+  repeated Creative creatives = 16;
+  uint64 version = 17;
+}
+
+// Пустой список значит «без ограничения». Внутри списка «или», между списками «и».
+message Targeting {
+  repeated string regions = 1;
+  repeated uint32 device_types = 2;      // коды OpenRTB
+  repeated string os = 3;
+  repeated string languages = 4;
+  repeated string iab_categories = 5;
+  repeated uint32 exchange_ids = 6;
+  repeated uint32 hours = 7;             // час недели 0..167 в часовом поясе клиента
+  repeated string domains_allow = 8;
+  repeated string domains_deny = 9;
+  repeated uint32 segments_any = 10;     // хотя бы один сегмент
+  repeated uint32 segments_none = 11;    // ни одного из этих
+}
+
+message Creative {
+  uint32 id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  string image_url = 4;
+  string landing_url = 5;
+  string adomain = 6;
+  repeated string iab_categories = 7;
+  string erid = 8;
+}
+
+// Топик campaign.updates (со сжатием по ключу). Пишет только control.
+// Ключи: "c<campaign_id>", "s<segment_id>", "u<upload_id>", "hb".
+message CampaignUpdate {
+  oneof update {
+    Campaign upsert = 1;
+    uint32 delete_campaign_id = 2;
+    Heartbeat heartbeat = 3;
+    Segment segment = 4;
+    SegmentUpload segment_upload = 5;
+  }
+}
+
+// Описание сегмента. Нужно profiler: срок жизни и владелец.
+message Segment {
+  uint32 id = 1;
+  uint32 advertiser_id = 2;
+  uint32 ttl_days = 3;
+  uint64 version = 4;
+}
+
+// Список пользователей загружен, profiler переносит его в профили.
+message SegmentUpload {
+  uint64 id = 1;
+  uint32 segment_id = 2;             // 0 = после номера пользователя в строке идёт список сегментов
+  string path = 3;                   // uploads/segments/<id>.txt
+}
+
+message Heartbeat {
+  int64 at_ms = 1;
+}

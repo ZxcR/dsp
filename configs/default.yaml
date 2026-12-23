@@ -1,0 +1,81 @@
+# Все настраиваемые числа. Сервис читает раздел со своим именем и общие разделы snapshot, budget, profile, model.
+# Поверх идут профиль (laptop.yaml, cluster.yaml) и переменные DSP_<РАЗДЕЛ>_<КЛЮЧ>. Секреты сюда не писать.
+
+lab:                              # ставит lab run через окружение, в обычной работе не нужны
+  run_id: ""
+  time_scale: 1                   # 60 = деловые сутки за 24 минуты
+  epoch_ms: 0                     # деловое время начала прогона; 0 = деловое время равно обычному
+  started_ms: 0                   # обычное время начала прогона
+
+bidder:
+  http_addr: ":8080"
+  admin_addr: ":9090"             # метрики, pprof, проверки; наружу не публиковать
+  tmax_default_ms: 100            # если биржа не прислала tmax
+  network_reserve_ms: 30          # дорога до биржи и обратно
+  safety_reserve_ms: 25
+  min_engine_ms: 5                # времени меньше: сразу 204
+  queue_limit_ms: 5               # запрос прождал дольше: 204
+  max_inflight_per_cpu: 64
+  max_imps: 4
+  max_candidates: 1000
+  top_k: 30
+  explore_share: 0.02
+  global_max_bid_micros: 5000000  # 5 рублей за один показ: защита от ошибки в цене
+  nobid_sample_share: 0.01
+  bid_log_queue: 65536
+  drain_s: 15
+
+tracker:
+  kafka_ack_timeout_ms: 200       # не успели: событие уходит на диск
+  heartbeat_ms: 1000
+  spool_max_bytes: 10737418240
+  token_max_age_h: 168
+
+analytics:
+  batch_rows: 50000
+  batch_ms: 1000
+  archive_roll_s: 300
+
+snapshot:                         # общий раздел control и bidder
+  full_interval_s: 600
+  rebuild_interval_s: 5
+  heartbeat_ms: 1000
+  max_age_s: 300                  # нет отметок дольше: бидер перестаёт ставить
+
+budget:                           # общий раздел budgeter и bidder
+  sync_tick_ms: 1000
+  sync_before_expiry_ms: 4000     # продлевать долю заранее
+  sync_new_per_tick: 5000         # новых кампаний за один обмен: иначе запуск бидера забьёт Redis
+  lease_ttl_ms: 10000
+  lease_ttl_idle_ms: 60000        # доля в одну ставку для кампании, которая не ставит
+  lease_safety_ms: 200
+  lease_target_s: 10              # размер доли в секундах текущего расхода
+  lease_headroom: 1.5
+  bid_exp_s: 60                   # поле exp в ответе бирже
+  open_window_s: 70               # bid_exp_s и 10 секунд на часы и доставку
+  seen_ttl_s: 86400
+  tracker_lost_s: 600             # приёмник молчит дольше: не ждать его и поднять тревогу
+  pacing_interval_s: 60           # деловых секунд
+  pacing_step: 0.10
+  reconcile_interval_s: 60
+  # прогноз трафика по деловым часам: план расхода. Позже строится по requests.sample
+  day_curve: [0.018, 0.012, 0.008, 0.007, 0.008, 0.013, 0.024, 0.036, 0.045, 0.051, 0.054, 0.056,
+              0.057, 0.056, 0.055, 0.054, 0.055, 0.057, 0.061, 0.066, 0.069, 0.062, 0.046, 0.030]
+
+profile:                          # общий раздел profiler и bidder
+  store: aerospike                # aerospike | redis | memory
+  timeout_ms: 10
+  ttl_days: 90
+  max_segments: 200
+  breaker_errors: 0.5             # доля ошибок за breaker_window_ms, при которой чтение отключается
+  breaker_window_ms: 1000
+  breaker_open_ms: 5000
+
+model:                            # общий раздел trainer и bidder
+  bits: 22                        # 2^22 весов = 16 МБ
+  max_age_s: 14400
+  ftrl: {alpha: 0.1, beta: 1.0, l1: 1.0, l2: 1.0}
+  shading_grid: 24
+
+billing:
+  mismatch_alert_share: 0.03

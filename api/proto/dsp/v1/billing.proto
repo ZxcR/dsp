@@ -1,0 +1,36 @@
+// Сервис billing: деньги клиентов. Публичного API у него нет, снаружи его вызывает control.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+service BillingService {
+  // Повтор с тем же idempotency_key возвращает прошлый результат.
+  rpc TopUp(TopUpRequest) returns (Account);
+  rpc GetAccount(GetAccountRequest) returns (Account);
+}
+
+message TopUpRequest {
+  uint32 advertiser_id = 1;
+  int64 amount_micros = 2;
+  string idempotency_key = 3;
+}
+
+message GetAccountRequest {
+  uint32 advertiser_id = 1;
+}
+
+message Account {
+  uint32 advertiser_id = 1;
+  int64 limit_micros = 2;            // сумма всех пополнений
+  int64 billed_micros = 3;           // списано закрытыми днями
+  uint64 version = 4;
+}
+
+// Топик account.updates со сжатием по ключу advertiser_id. Читает budgeter.
+message AccountUpdate {
+  uint32 advertiser_id = 1;
+  int64 limit_micros = 2;
+  uint64 version = 3;
+}

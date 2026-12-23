@@ -1,0 +1,16 @@
+# Биржи, с которыми работает бидер. Путь запроса: POST /openrtb/<name>
+exchanges:
+  - id: 1
+    name: lab-main
+    enabled: true
+    currency: RUB
+    default_auction_type: 1       # 1 = первая цена, 2 = вторая
+    sends_burl: true              # false: приёмник создаёт BILL по показу и цене ставки
+    qps_limit: 0                  # 0 = без ограничения; лишнее получает 204 с причиной shed
+  - id: 2
+    name: lab-noburl
+    enabled: true
+    currency: RUB
+    default_auction_type: 1
+    sends_burl: false
+    qps_limit: 0

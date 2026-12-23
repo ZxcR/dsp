@@ -1,0 +1,7 @@
+# Один компьютер, Docker Compose: 8 логических ядер, 16 ГБ памяти, из них 12 ГБ под WSL2 или Docker.
+bidder: {network_reserve_ms: 4}     # симулятор рядом, сети почти нет
+kafka:
+  partitions: {events: 6, bids: 6, requests.sample: 3, campaign.updates: 1, account.updates: 1}
+  retention_bytes: 1073741824       # на партицию, иначе лог ставок заполнит диск
+seed: {advertisers: 2000, campaigns: 50000, profiles: 1000000}
+goals: {rps_after_stage_5: 3000, rps_after_experiments: 7000}

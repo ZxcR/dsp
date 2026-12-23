@@ -1,0 +1,65 @@
+// Раздача бюджета. Поведение описано в docs/spec/04-budget.md, скрипты Redis в services/budgeter/internal/lua.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+service BudgetService {
+  // Бидер вызывает раз в секунду одной пачкой по всем кампаниям, которые ему нужны.
+  // Повтор запроса с тем же seq безопасен.
+  rpc SyncLeases(SyncLeasesRequest) returns (SyncLeasesResponse);
+  // Для отладки и lab verify. На пути запроса не используется.
+  rpc GetState(GetStateRequest) returns (BudgetState);
+}
+
+message SyncLeasesRequest {
+  string bidder_id = 1;          // уникален для каждого запуска процесса
+  repeated CampaignSync items = 2;
+  bool final = 3;                // штатная остановка: вернуть все доли
+}
+
+message CampaignSync {
+  uint32 advertiser_id = 1;
+  uint32 campaign_id = 2;
+  uint32 budget_day = 3;         // yyyymmdd
+  uint64 seq = 4;                // растёт на 1 с каждым новым отчётом по этой кампании
+  repeated OpenBucket opened = 5;
+  int64 want_micros = 6;         // сколько добрать сверх текущего остатка
+  int64 min_grant_micros = 7;    // меньше одной ставки брать бессмысленно
+}
+
+message OpenBucket {
+  int64 second = 1;              // секунда ставки, unix
+  int64 amount_micros = 2;       // сумма полных цен ставок за эту секунду
+}
+
+message SyncLeasesResponse {
+  repeated CampaignLease items = 1;
+}
+
+message CampaignLease {
+  uint32 campaign_id = 1;
+  uint32 budget_day = 2;
+  uint64 seq = 3;                // какой отчёт учтён
+  int64 remaining_micros = 4;    // остаток доли после отчёта seq; -1 = кампания неизвестна
+  uint32 ttl_ms = 5;             // отсчитывать от момента ОТПРАВКИ запроса
+  uint32 pace_ppm = 6;           // вероятность участия, миллионные доли
+}
+
+message GetStateRequest {
+  uint32 advertiser_id = 1;
+  uint32 campaign_id = 2;
+  uint32 budget_day = 3;
+}
+
+message BudgetState {
+  int64 limit_micros = 1;
+  int64 spent_micros = 2;
+  int64 open_micros = 3;         // может быть временно отрицательным, см. спецификацию
+  int64 leased_micros = 4;
+  int64 late_micros = 5;
+  int64 over_micros = 6;         // больше нуля = ошибка в бидере
+  int64 released_to_second = 7;
+  int64 watermark_second = 8;
+}

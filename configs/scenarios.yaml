@@ -1,0 +1,96 @@
+# Сценарии лаборатории. budgets.demand_factor: 0 = бюджеты не ограничивают ставки.
+
+smoke:
+  warmup: 10s
+  duration: 1m
+  load: {shape: const, rps: 200}
+  budgets: {demand_factor: 0, pacing: asap}
+  faults: {dup_share: 0.05, forged_share: 0.01}
+  verify: [latency, valid, events, budget, over]
+  limits: {timeout_share_max: 0.001, p99_ms_max: 50, overspend_share_max: 0.001}
+
+steady:
+  warmup: 1m
+  duration: 3m
+  load: {shape: const, rps: 2000}
+  budgets: {demand_factor: 0, pacing: asap}   # замер скорости не должен зависеть от бюджетов и часа суток
+  faults: {dup_share: 0.02, late_share: 0.005}
+  verify: [latency, valid, events, budget, over, frequency]
+  limits: {timeout_share_max: 0.01, p99_ms_max: 45, overspend_share_max: 0.001}
+
+ramp:                               # ищет излом: останавливается на первой ступени, где нарушен любой предел
+  warmup: 30s
+  load: {shape: step, start_rps: 1000, step_rps: 1000, step_duration: 1m, stop_when: {timeout_share: 0.01, p99_ms: 45}}
+  budgets: {demand_factor: 0, pacing: asap}
+  verify: [valid, over]
+
+spike:
+  warmup: 1m
+  duration: 4m
+  load: {shape: spike, rps: 2000, spike_factor: 3, spike_at: 90s, spike_duration: 30s}
+  budgets: {demand_factor: 0, pacing: asap}
+  verify: [valid, events, budget, over]
+  limits: {recover_s_max: 10, late_answer_share_max: 0.02}
+
+updates:
+  warmup: 1m
+  duration: 3m
+  load: {shape: const, rps: 2000}
+  budgets: {demand_factor: 0, pacing: asap}
+  control: {edits_per_s: 200, pause: {at: 90s, campaigns: 100}}   # на паузу встают самые активные кампании
+  verify: [latency, valid, pause, events, budget, over]
+  limits: {timeout_share_max: 0.01, p99_ms_max: 45, pause_s_max: 10, overspend_share_max: 0.001}
+
+burst:
+  duration: 10m
+  load: {shape: const, rps: 2000}
+  active_campaigns: 500             # мало кампаний, чтобы бюджеты кончались на глазах
+  budgets: {demand_factor: 6, pacing: asap}   # бюджет в 6 раз меньше того, что купил бы этот трафик за прогон
+  faults: {dup_share: 0.05, late_share: 0.03}
+  verify: [valid, events, budget, over]
+  limits: {overspend_share_max: 0.001}
+
+chaos:
+  warmup: 1m
+  duration: 20m
+  load: {shape: const, rps: 1000}
+  active_campaigns: 500
+  budgets: {demand_factor: 6, pacing: asap}
+  faults:
+    dup_share: 0.05
+    late_share: 0.01
+    actions:
+      - {at: 2m,  action: kill,  target: bidder}
+      - {at: 4m,  action: pause, target: kafka, for: 200s}
+      - {at: 9m,  action: kill,  target: budgeter}
+      - {at: 11m, action: kill,  target: tracker}
+      - {at: 13m, action: pause, target: aerospike, for: 60s}
+      - {at: 15m, action: kill,  target: analytics}
+      - {at: 16m, action: kill,  target: profiler}
+      - {at: 17m, action: netem, target: redis, delay_ms: 50, for: 60s}
+  verify: [valid, events, budget, over]
+  limits: {overspend_share_max: 0.001}
+
+day:                                # темп расхода и частота
+  time_scale: 60
+  duration: 24m                     # деловые сутки
+  load: {shape: day, rps: 1500}     # среднее за сутки, в пике около 2 500
+  active_campaigns: 200             # чтобы на кампанию пришлось 500 показов и больше
+  budgets: {demand_factor: 2, pacing: even}
+  settings: &compressed             # окна сжаты вместе с сутками, иначе бюджет нельзя потратить полностью
+    {budget.bid_exp_s: 5, budget.open_window_s: 8, budget.lease_target_s: 3}
+  market: {users: 50000, render_delay_ms: {median: 300, sigma: 0.5}, click_delay_ms: {median: 300, sigma: 0.5}}
+  faults: {dup_share: 0.02, late_share: 0.005}
+  verify: [valid, events, budget, over, pacing, frequency]
+  limits: {pacing_deviation_max: 0.06, delivery_share_min: 0.97, overspend_share_max: 0.001, freq_violation_share_max: 0.005}
+
+learn:                              # модели и цена
+  time_scale: 60
+  duration: 72m                     # трое деловых суток
+  load: {shape: day, rps: 1500}
+  active_campaigns: 2000
+  budgets: {demand_factor: 0, pacing: asap}
+  settings: *compressed
+  market: {base_ctr: 0.02, render_delay_ms: {median: 300, sigma: 0.5}, click_delay_ms: {median: 300, sigma: 0.5}}
+  verify: [valid, events, over, model]
+  limits: {calibration_min: 0.9, calibration_max: 1.1, ctr_gap_closed_min: 0.40, price_efficiency_min: 0.75, gain_vs_discount_min: 0.20}

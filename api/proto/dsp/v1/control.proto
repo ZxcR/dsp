@@ -1,0 +1,19 @@
+// Служебный вход сервиса control. Публичный API описан в api/rest/openapi.yaml.
+syntax = "proto3";
+
+package dsp.v1;
+
+import "dsp/v1/snapshot.proto";
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+service ControlAdmin {
+  // Массовая запись кампаний: одна транзакция на пачку, изменения уходят в campaign.updates обычным путём.
+  // Нужна лаборатории, чтобы готовить прогоны и не писать в чужую базу.
+  rpc ImportCampaigns(stream Campaign) returns (ImportSummary);
+}
+
+message ImportSummary {
+  uint32 imported = 1;
+  uint64 last_update_id = 2;         // последняя запись outbox: по ней ждут доставки
+}

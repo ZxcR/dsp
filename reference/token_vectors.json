@@ -1,0 +1,56 @@
+{
+  "comment": "Проверочные векторы токена v1. Ключ только для тестов.",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "valid": [
+    {
+      "key_id": 0,
+      "token": "EAGT8vDB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27OVqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFtxgV5D83A",
+      "fields": {
+        "bid_id": "0193f2f0c1d27c3a8b4e5f6a7b8c9d0e",
+        "bid_ms": 1798012800123,
+        "budget_day": 20261223,
+        "exchange_id": 1,
+        "flags": 0,
+        "advertiser_id": 12,
+        "campaign_id": 345,
+        "creative_id": 9001,
+        "bid_price_micros": 42700,
+        "user_id": "9b1c0f6ae2f84d0e8e6b5a4c3d2e1f00"
+      }
+    },
+    {
+      "key_id": 5,
+      "token": "FQGT8vDB03__gAAAAAAAAP8VjQG2O4AFMZaXXriMlCZq7R91_vhYvImzTcv9156QRwTIMx2uYCGejk3A7soh8D7znJAoXOq-LwxZ8SX6sdjUBPwFag",
+      "fields": {
+        "bid_id": "0193f2f0c1d37fff80000000000000ff",
+        "bid_ms": 1798012800999,
+        "budget_day": 20261224,
+        "exchange_id": 65535,
+        "flags": 1,
+        "advertiser_id": 4294967295,
+        "campaign_id": 1,
+        "creative_id": 2,
+        "bid_price_micros": 5000000,
+        "user_id": "00000000000000000000000000000000"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "why": "изменён один бит шифртекста",
+      "token": "EAGT8vDB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27ORqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFtxgV5D83A"
+    },
+    {
+      "why": "подменён bid_id",
+      "token": "EAGT8_DB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27OVqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFtxgV5D83A"
+    },
+    {
+      "why": "неизвестная версия",
+      "token": "IAGT8vDB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27OVqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFtxgV5D83A"
+    },
+    {
+      "why": "обрезан",
+      "token": "EAGT8vDB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27OVqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFt"
+    }
+  ]
+}

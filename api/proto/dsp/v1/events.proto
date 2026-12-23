@@ -1,0 +1,82 @@
+// События и лог ставок: то, что идёт через Kafka.
+syntax = "proto3";
+
+package dsp.v1;
+
+option go_package = "dsp-lab/gen/dsp/v1;dspv1";
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_WIN = 1;    // nurl: победа, деньги ещё не списаны
+  EVENT_TYPE_BILL = 2;   // burl: показ подлежит оплате
+  EVENT_TYPE_IMP = 3;    // пиксель показа
+  EVENT_TYPE_CLICK = 4;
+  EVENT_TYPE_CONV = 5;
+  EVENT_TYPE_PIXEL = 6;  // пиксель на сайте рекламодателя, ставки нет
+  EVENT_TYPE_HEARTBEAT = 7;  // отметка приёмника, в хранилища не пишется
+}
+
+// Топик events, ключ bid_id (для PIXEL ключ user_id).
+message Event {
+  EventType type = 1;
+  bytes bid_id = 2;              // 16 байт
+  int64 received_ms = 3;         // часы приёмника; по ним строится водяной знак
+  int64 bid_ms = 4;              // из токена
+  uint32 budget_day = 5;         // yyyymmdd, из токена
+  uint32 exchange_id = 6;
+  uint32 advertiser_id = 7;
+  uint32 campaign_id = 8;
+  uint32 creative_id = 9;
+  int64 bid_price_micros = 10;   // за один показ, из токена
+  int64 clear_price_micros = 11; // за один показ, из макроса биржи
+  bytes user_id = 12;            // 16 байт или пусто
+  uint32 segment_id = 13;        // только PIXEL
+  int64 value_micros = 14;       // только CONV: сумма заказа
+  bool suspicious = 15;          // цена списания выше ставки
+  string run_id = 16;            // номер прогона в лаборатории
+
+  // Только HEARTBEAT. Приёмник раз в секунду пишет отметку в КАЖДУЮ партицию:
+  // «все события, принятые мной раньше safe_ms, уже записаны в Kafka».
+  // По минимуму этих отметок сервис бюджетов решает, какие открытые ставки можно вернуть.
+  string tracker_id = 17;
+  int64 safe_ms = 18;
+  bool tracker_final = 19;       // приёмник остановлен штатно, больше его не ждать
+}
+
+// Топик bids, ключ bid_id. Пишется после ответа бирже.
+message BidLog {
+  bytes bid_id = 1;
+  string request_id = 2;
+  int64 bid_ms = 3;
+  uint32 exchange_id = 4;
+  uint32 advertiser_id = 5;
+  uint32 campaign_id = 6;
+  uint32 creative_id = 7;
+  int64 price_micros = 8;
+  int64 value_micros = 9;
+  int64 floor_micros = 10;
+  float pctr = 11;
+  float pcvr = 12;
+  float pwin = 13;
+  bool explore = 14;
+  uint32 pace_ppm = 15;
+  uint32 model_version = 16;
+  uint64 snapshot_version = 17;
+  repeated uint32 features = 18;  // индексы весов, по которым посчитан прогноз
+  string domain = 19;
+  string region = 20;
+  uint32 device_type = 21;
+  uint32 engine_us = 22;
+  string run_id = 23;
+  uint32 width = 24;              // размер показа: по нему строится модель победы
+  uint32 height = 25;
+}
+
+// Топик requests.sample: 1 % входящих запросов без ставки.
+message RequestSample {
+  int64 received_ms = 1;
+  uint32 exchange_id = 2;
+  string nobid_reason = 3;
+  bytes body = 4;
+  string run_id = 5;
+}

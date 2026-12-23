@@ -1,0 +1,18 @@
+# Only what the build reads: secrets and local files never enter the context.
+*
+!go.mod
+!go.sum
+!gen/
+!platform/
+!services/
+!lab/
+!configs/
+# Of configs only the YAML files.
+configs/*
+!configs/*.yaml
+# Never, wherever they lie. These lines must stay after the allowing ones.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets

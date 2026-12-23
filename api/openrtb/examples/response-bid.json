@@ -1,0 +1,26 @@
+{
+  "id": "5f0c1a7be3d24c1c9a5a0f3d2b7e6a11",
+  "bidid": "0193f2f0c1d27c3a8b4e5f6a7b8c9d0e",
+  "cur": "RUB",
+  "seatbid": [
+    {
+      "seat": "12",
+      "bid": [
+        {
+          "id": "0193f2f0c1d27c3a8b4e5f6a7b8c9d0e",
+          "impid": "1",
+          "price": 42.7,
+          "nurl": "https://t.dsp.example/v1/win?p=${AUCTION_PRICE}&t=TOKEN",
+          "burl": "https://t.dsp.example/v1/bill?p=${AUCTION_PRICE}&t=TOKEN",
+          "adm": "<a href=\"https://t.dsp.example/v1/click?t=TOKEN\" target=\"_blank\"><img src=\"https://cdn.dsp.example/c/9001.jpg\" width=\"300\" height=\"250\"></a><img src=\"https://t.dsp.example/v1/imp?t=TOKEN\" width=\"1\" height=\"1\">",
+          "adomain": ["shop.example"],
+          "cid": "345",
+          "crid": "9001",
+          "w": 300,
+          "h": 250,
+          "exp": 60
+        }
+      ]
+    }
+  ]
+}
