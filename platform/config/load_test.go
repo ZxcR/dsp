@@ -127,6 +127,32 @@ func TestProfileUnknownKey(t *testing.T) {
 	}
 }
 
+// The repository files leave the Kafka address and replication unset; loading
+// must succeed without them and take them from variables.
+func TestKafkaAddressFromVariables(t *testing.T) {
+	cfg, err := Load([]string{"DSP_CONFIG_DIR=" + repoConfigs, "DSP_PROFILE=laptop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Kafka.Brokers != "" || cfg.Kafka.Replication != 0 {
+		t.Errorf("a default appeared: %q, %d", cfg.Kafka.Brokers, cfg.Kafka.Replication)
+	}
+	cfg, err = Load([]string{
+		"DSP_CONFIG_DIR=" + repoConfigs,
+		"DSP_KAFKA_BROKERS=a:9092,b:9092", "DSP_KAFKA_REPLICATION=3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Kafka.Brokers != "a:9092,b:9092" || cfg.Kafka.Replication != 3 {
+		t.Errorf("got %q, %d", cfg.Kafka.Brokers, cfg.Kafka.Replication)
+	}
+	_, err = Load([]string{"DSP_CONFIG_DIR=" + repoConfigs, "DSP_KAFKA_REPLICATION=three"})
+	if err == nil || !strings.Contains(err.Error(), "DSP_KAFKA_REPLICATION: expected int") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestSecretIsNeverPrinted(t *testing.T) {
 	const value = "1:0123456789abcdef"
 	cfg, err := Load([]string{"DSP_CONFIG_DIR=" + repoConfigs, "DSP_TOKEN_KEYS=" + value})

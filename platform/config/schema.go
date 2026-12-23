@@ -144,8 +144,12 @@ type FTRL struct {
 	L2    float64 `yaml:"l2"`
 }
 
-// Kafka holds the topic sizing of a profile.
+// Kafka holds the cluster address and the topic sizing. Brokers and Replication
+// are in no file and come from DSP_KAFKA_BROKERS and DSP_KAFKA_REPLICATION; the
+// code that needs them reports that they are not set.
 type Kafka struct {
+	Brokers        string     `yaml:"brokers"`     // "host:port,host:port"
+	Replication    int        `yaml:"replication"` // copies of each partition
 	Partitions     Partitions `yaml:"partitions"`
 	RetentionBytes int64      `yaml:"retention_bytes"`
 }
