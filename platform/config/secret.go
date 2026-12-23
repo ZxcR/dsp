@@ -15,7 +15,9 @@ type Secret string
 // Secrets is the explicit list of secret settings. Each one is set by the
 // environment variable named in its tag.
 type Secrets struct {
-	TokenKeys Secret `env:"DSP_TOKEN_KEYS"`
+	TokenKeys          Secret `env:"DSP_TOKEN_KEYS"`
+	PostgresPassword   Secret `env:"DSP_POSTGRES_PASSWORD"`
+	ClickHousePassword Secret `env:"DSP_CLICKHOUSE_PASSWORD"`
 }
 
 // Reveal returns the value for the code that really needs it.

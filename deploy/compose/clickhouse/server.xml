@@ -1,0 +1,17 @@
+<!-- Sizing for one computer. The numbers come from limits-<set>.env. -->
+<clickhouse>
+    <max_server_memory_usage from_env="CLICKHOUSE_MAX_MEMORY"/>
+    <mark_cache_size from_env="CLICKHOUSE_MARK_CACHE"/>
+    <index_mark_cache_size from_env="CLICKHOUSE_INDEX_MARK_CACHE"/>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <logger>
+        <level>warning</level>
+        <console>1</console>
+    </logger>
+    <!-- System tables that grow all the time and are not used here. -->
+    <metric_log remove="remove"/>
+    <asynchronous_metric_log remove="remove"/>
+    <trace_log remove="remove"/>
+    <text_log remove="remove"/>
+    <processors_profile_log remove="remove"/>
+</clickhouse>

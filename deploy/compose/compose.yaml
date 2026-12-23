@@ -1,0 +1,457 @@
+# The whole system on one computer (TZ 9.1). Run it through make, or through
+# dc.sh, which passes the two env files: limits-<set>.env with the memory sizes
+# and the file of secrets made by "make env".
+name: dsp-lab
+
+x-program: &program
+  restart: unless-stopped
+  # A Kafka consumer needs about 11 s to stop when the broker hangs.
+  stop_grace_period: 30s
+  healthcheck:
+    test: ["CMD", "/app", "healthcheck"]
+    interval: 5s
+    timeout: 4s
+    retries: 6
+    start_period: 20s
+
+x-storage: &storage
+  restart: unless-stopped
+  stop_grace_period: 60s
+
+services:
+  # Programs. Each one gets only its own secrets and sees only its own storage.
+  # Networks of one container must have different priorities: with equal ones
+  # Compose 2.19 orders them at random and leaves one of them unattached. The
+  # highest one of a program with a database is the network of that database.
+  bidder:
+    <<: *program
+    image: dsp-bidder:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: bidder, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "0-1"
+    mem_limit: ${LIMIT_BIDDER:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: ${GOMEMLIMIT_BIDDER:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+      DSP_TOKEN_KEYS: ${DSP_TOKEN_KEYS:?run make env}
+    networks:
+      app: {priority: 30}
+      kafka: {priority: 20}
+      aerospike: {priority: 10}
+    volumes:
+      - snapshots:/var/lib/dsp/snapshots:ro
+      - models:/var/lib/dsp/models:ro
+
+  tracker:
+    <<: *program
+    image: dsp-tracker:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: tracker, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_TRACKER:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_TRACKER:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+      DSP_TOKEN_KEYS: ${DSP_TOKEN_KEYS:?run make env}
+    networks:
+      app: {priority: 20}
+      kafka: {priority: 10}
+    volumes:
+      - snapshots:/var/lib/dsp/snapshots:ro
+
+  budgeter:
+    <<: *program
+    image: dsp-budgeter:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: budgeter, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_BUDGETER:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_BUDGETER:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+    networks:
+      app: {priority: 30}
+      kafka: {priority: 20}
+      redis: {priority: 10}
+
+  profiler:
+    <<: *program
+    image: dsp-profiler:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: profiler, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_PROFILER:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_PROFILER:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+    networks:
+      app: {priority: 30}
+      kafka: {priority: 20}
+      aerospike: {priority: 10}
+    volumes:
+      - uploads-segments:/var/lib/dsp/uploads/segments:ro
+
+  analytics:
+    <<: *program
+    image: dsp-analytics:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: analytics, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_ANALYTICS:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_ANALYTICS:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+      DSP_CLICKHOUSE_ADDR: clickhouse:9000
+      DSP_CLICKHOUSE_USER: analytics
+      DSP_CLICKHOUSE_DATABASE: analytics
+      DSP_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_ANALYTICS_PASSWORD:?run make env}
+    networks:
+      app: {priority: 20}
+      kafka: {priority: 10}
+      clickhouse: {priority: 30}
+    volumes:
+      - raw-events:/var/lib/dsp/raw/events
+      - training:/var/lib/dsp/training
+
+  control:
+    <<: *program
+    image: dsp-control:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: control, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_CONTROL:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_CONTROL:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+      DSP_POSTGRES_ADDR: postgres:5432
+      DSP_POSTGRES_USER: control
+      DSP_POSTGRES_DATABASE: control
+      DSP_POSTGRES_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?run make env}
+    networks:
+      app: {priority: 20}
+      kafka: {priority: 10}
+      postgres: {priority: 30}
+    volumes:
+      - snapshots:/var/lib/dsp/snapshots
+      - uploads-segments:/var/lib/dsp/uploads/segments
+
+  billing:
+    <<: *program
+    image: dsp-billing:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: billing, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_BILLING:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_BILLING:?}
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+      DSP_POSTGRES_ADDR: postgres:5432
+      DSP_POSTGRES_USER: billing
+      DSP_POSTGRES_DATABASE: billing
+      DSP_POSTGRES_PASSWORD: ${POSTGRES_BILLING_PASSWORD:?run make env}
+    networks:
+      app: {priority: 20}
+      kafka: {priority: 10}
+      postgres: {priority: 30}
+    volumes:
+      - raw-events:/var/lib/dsp/raw/events:ro
+
+  trainer:
+    <<: *program
+    image: dsp-trainer:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: trainer, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_TRAINER:?}
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_TRAINER:?}
+    networks: [app]
+    volumes:
+      - training:/var/lib/dsp/training:ro
+      - models:/var/lib/dsp/models
+
+  lab:
+    <<: *program
+    image: dsp-lab:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: lab, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "2-3"
+    mem_limit: ${LIMIT_LAB:?}
+    environment:
+      GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
+      DSP_LAB_CLICKHOUSE_ADDR: clickhouse:9000
+      DSP_LAB_CLICKHOUSE_USER: lab
+      DSP_LAB_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_LAB_PASSWORD:?run make env}
+    networks:
+      app: {priority: 40}
+      postgres: {priority: 30}
+      clickhouse: {priority: 50}
+      redis: {priority: 20}
+      aerospike: {priority: 10}
+
+  # Storage.
+  kafka:
+    <<: *storage
+    image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
+    cpuset: "6-7"
+    mem_limit: ${LIMIT_KAFKA:?}
+    environment:
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:?}
+      CLUSTER_ID: ZHNwLWxhYi1rYWZrYS0wMQ
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "4"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    networks: [kafka]
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    # Declared as volumes by the image and not used here.
+    tmpfs: [/etc/kafka/secrets, /mnt/shared/config]
+    healthcheck:
+      # Only the port: the Kafka scripts start a JVM inside the memory limit.
+      # "make health" sends a message through.
+      test: ["CMD", "nc", "-z", "localhost", "9092"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+
+  postgres:
+    <<: *storage
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_POSTGRES:?}
+    command: ["postgres", "-c", "shared_buffers=${POSTGRES_SHARED_BUFFERS:?}", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?run make env}
+      CONTROL_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?run make env}
+      BILLING_PASSWORD: ${POSTGRES_BILLING_PASSWORD:?run make env}
+      LAB_PASSWORD: ${POSTGRES_LAB_PASSWORD:?run make env}
+    networks: [postgres]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      # Over TCP: the server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+
+  clickhouse:
+    <<: *storage
+    image: clickhouse/clickhouse-server:26.12-alpine@sha256:60f70857aff98cae9ea2ad17b4e9292ebbabcac8eae2f8c664fed24c8736ee15
+    cpuset: "6-7"
+    mem_limit: ${LIMIT_CLICKHOUSE:?}
+    environment:
+      CLICKHOUSE_ANALYTICS_PASSWORD: ${CLICKHOUSE_ANALYTICS_PASSWORD:?run make env}
+      CLICKHOUSE_LAB_PASSWORD: ${CLICKHOUSE_LAB_PASSWORD:?run make env}
+      CLICKHOUSE_MAX_MEMORY: ${CLICKHOUSE_MAX_MEMORY:?}
+      CLICKHOUSE_MARK_CACHE: ${CLICKHOUSE_MARK_CACHE:?}
+      CLICKHOUSE_INDEX_MARK_CACHE: ${CLICKHOUSE_INDEX_MARK_CACHE:?}
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    networks: [clickhouse]
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/server.xml:/etc/clickhouse-server/config.d/zz-dsp.xml:ro
+      - ./clickhouse/users.xml:/etc/clickhouse-server/users.d/zz-dsp-users.xml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    <<: *storage
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_REDIS:?}
+    entrypoint: ["sh", "/start.sh"]
+    environment:
+      REDIS_BUDGETER_PASSWORD: ${REDIS_BUDGETER_PASSWORD:?run make env}
+      REDIS_LAB_PASSWORD: ${REDIS_LAB_PASSWORD:?run make env}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:?}
+    networks: [redis]
+    volumes:
+      - redis-data:/data
+      - ./redis/start.sh:/start.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_LAB_PASSWORD\" redis-cli --no-auth-warning --user lab ping | grep -q PONG"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  aerospike:
+    <<: *storage
+    image: aerospike/aerospike-server:8.2.0.2@sha256:efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_AEROSPIKE:?}
+    environment:
+      AEROSPIKE_FILE_SIZE: ${AEROSPIKE_FILE_SIZE:?}
+      AEROSPIKE_POST_WRITE_CACHE: ${AEROSPIKE_POST_WRITE_CACHE:?}
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    # Community Edition has no users: only profiler, bidder and lab reach it.
+    networks: [aerospike]
+    volumes:
+      - aerospike-data:/opt/aerospike/data
+      - ./aerospike/aerospike.template.conf:/etc/aerospike/aerospike.template.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asinfo -v status | grep -q '^ok'"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  # Observability: profile obs, on unless make is run with OBS=0.
+  prometheus:
+    <<: *storage
+    profiles: [obs]
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    cpuset: "6-7"
+    mem_limit: ${LIMIT_PROMETHEUS:?}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    environment:
+      GOMEMLIMIT: ${GOMEMLIMIT_PROMETHEUS:?}
+    networks:
+      app: {priority: 20}
+      obs: {priority: 10}
+    volumes:
+      - prometheus-data:/prometheus
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  grafana:
+    <<: *storage
+    profiles: [obs]
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+    cpuset: "6-7"
+    mem_limit: ${LIMIT_GRAFANA:?}
+    environment:
+      GOMEMLIMIT: ${GOMEMLIMIT_GRAFANA:?}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?run make env}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-13000}:3000"
+    networks: [obs]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/datasources.yaml:/etc/grafana/provisioning/datasources/dsp.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 60s
+
+  pyroscope:
+    <<: *storage
+    profiles: [obs]
+    image: grafana/pyroscope:2.5.1@sha256:ffa320ec820b7d0b3c4f043d50c322172a7efad3c66a2eb3e2b3d18b9f58ecbd
+    cpuset: "6-7"
+    mem_limit: ${LIMIT_PYROSCOPE:?}
+    environment:
+      GOMEMLIMIT: ${GOMEMLIMIT_PYROSCOPE:?}
+    networks: [obs]
+    volumes:
+      - pyroscope-data:/data
+      - pyroscope-compactor:/data-compactor
+      - pyroscope-metastore:/data-metastore
+    healthcheck:
+      test: ["CMD", "/usr/bin/profilecli", "ready", "--url=http://127.0.0.1:4040"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+
+  # Redis of "make lease-test": the test empties the database, so it never gets
+  # the working one. Nothing is saved.
+  redis-lease:
+    profiles: [lease]
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_REDIS_LEASE:?}
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${LEASE_REDIS_PORT:-6399}:6379"
+    networks: [lease]
+    tmpfs: [/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  # One-off runs: "make migrate" and "make health".
+  kafkactl:
+    profiles: [tools]
+    image: dsp-kafkactl:${IMAGE_VERSION:?set by make}
+    build: {context: ../.., args: {SERVICE: kafkactl, VERSION: "${IMAGE_VERSION:?set by make}"}}
+    cpuset: "4-5"
+    mem_limit: ${LIMIT_KAFKACTL:?}
+    environment:
+      DSP_PROFILE: laptop
+      DSP_KAFKA_BROKERS: kafka:9092
+      DSP_KAFKA_REPLICATION: "1"
+    networks: [kafka]
+
+networks:
+  app: {}
+  kafka: {}
+  postgres: {}
+  clickhouse: {}
+  redis: {}
+  aerospike: {}
+  obs: {}
+  lease: {}
+
+volumes:
+  # File storage (TZ 3.3): one folder, one writer.
+  snapshots: {}
+  uploads-segments: {}
+  raw-events: {}
+  training: {}
+  models: {}
+  # Data of the storage servers.
+  kafka-data: {}
+  postgres-data: {}
+  clickhouse-data: {}
+  redis-data: {}
+  aerospike-data: {}
+  prometheus-data: {}
+  grafana-data: {}
+  pyroscope-data: {}
+  pyroscope-compactor: {}
+  pyroscope-metastore: {}

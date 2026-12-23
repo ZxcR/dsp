@@ -1,0 +1,25 @@
+# Every program serves /metrics on its admin address, inside the network only.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: dsp
+    static_configs:
+      - targets: ["bidder:9090"]
+        labels: {service: bidder}
+      - targets: ["tracker:9090"]
+        labels: {service: tracker}
+      - targets: ["budgeter:9090"]
+        labels: {service: budgeter}
+      - targets: ["profiler:9090"]
+        labels: {service: profiler}
+      - targets: ["analytics:9090"]
+        labels: {service: analytics}
+      - targets: ["control:9090"]
+        labels: {service: control}
+      - targets: ["billing:9090"]
+        labels: {service: billing}
+      - targets: ["trainer:9090"]
+        labels: {service: trainer}
+      - targets: ["lab:9090"]
+        labels: {service: lab}

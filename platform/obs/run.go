@@ -26,17 +26,76 @@ const (
 	shutdownTimeout   = 5 * time.Second
 )
 
+// Exit codes of a program.
+const (
+	exitOK    = 0
+	exitError = 1
+	exitUsage = 2
+)
+
+// Migrate applies the database migrations of a service.
+type Migrate func(ctx context.Context, cfg *config.Config, log *slog.Logger) error
+
 // Main runs a program that has no work of its own yet and exits the process.
-// SIGTERM and SIGINT stop it with code 0.
-func Main(service string) {
+// SIGTERM and SIGINT stop it with code 0. A service with a database passes its
+// migrate; see execute for the arguments.
+func Main(service string, migrate ...Migrate) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop) // a second signal kills the process
 
-	if err := Run(ctx, service, os.Environ(), os.Stdout); err != nil {
-		NewLogger(os.Stdout, service).Error("program failed", "error", err.Error())
-		os.Exit(1)
-	}
+	code := execute(ctx, service, os.Args[1:], os.Environ(), os.Stdout, os.Stderr, migrate...)
 	stop()
+	os.Exit(code)
+}
+
+// execute does what the arguments ask and returns the exit code:
+//
+//	(none)       serve the admin address
+//	healthcheck  ask /readyz of the running server
+//	migrate      apply the migrations, if the service has a database
+func execute(ctx context.Context, service string, args, environ []string, stdout, stderr io.Writer, migrate ...Migrate) int {
+	command := ""
+	if len(args) > 0 {
+		command = args[0]
+	}
+	known := command == "healthcheck" || (command == "migrate" && len(migrate) > 0)
+	if len(args) > 1 || (len(args) == 1 && !known) {
+		want := "nothing or healthcheck"
+		if len(migrate) > 0 {
+			want = "nothing, healthcheck or migrate"
+		}
+		_, _ = fmt.Fprintf(stderr, "%s: unknown argument %q: want %s\n", service, args[len(args)-1], want)
+		return exitUsage
+	}
+
+	var err error
+	switch command {
+	case "healthcheck":
+		// Compose runs it every few seconds, so it prints only a failure.
+		cfg, err := config.Load(environ)
+		if err == nil {
+			err = check(ctx, cfg.AdminAddr(service))
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: unhealthy: %v\n", service, err)
+			return exitError
+		}
+		return exitOK
+	case "migrate":
+		var cfg *config.Config
+		if cfg, err = config.Load(environ); err == nil {
+			err = migrate[0](ctx, cfg, NewLogger(stdout, service))
+		} else {
+			err = fmt.Errorf("load settings: %w", err)
+		}
+	default:
+		err = Run(ctx, service, environ, stdout)
+	}
+	if err != nil {
+		NewLogger(stdout, service).Error("program failed", "error", err.Error())
+		return exitError
+	}
+	return exitOK
 }
 
 // Run loads the settings and serves the admin address until ctx is canceled.

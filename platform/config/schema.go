@@ -28,6 +28,12 @@ type Config struct {
 	Goals    Goals    `yaml:"goals"`
 	Replicas Replicas `yaml:"replicas"`
 
+	// Storage connections. They are in no file either: each container gets the
+	// address and the account of its own database, and the code that needs one
+	// reports that it is not set.
+	Postgres   Postgres   `yaml:"postgres"`
+	ClickHouse ClickHouse `yaml:"clickhouse"`
+
 	// Secrets come from environment variables only, never from files.
 	Secrets Secrets `yaml:"-"`
 }
@@ -161,6 +167,22 @@ type Partitions struct {
 	RequestsSample  int `yaml:"requests.sample"`
 	CampaignUpdates int `yaml:"campaign.updates"`
 	AccountUpdates  int `yaml:"account.updates"`
+}
+
+// Postgres is how a service reaches its database: DSP_POSTGRES_ADDR, _USER and
+// _DATABASE. The password is in Secrets.
+type Postgres struct {
+	Addr     string `yaml:"addr"` // "host:port"
+	User     string `yaml:"user"`
+	Database string `yaml:"database"`
+}
+
+// ClickHouse is the same for ClickHouse: DSP_CLICKHOUSE_ADDR (native protocol),
+// _USER and _DATABASE.
+type ClickHouse struct {
+	Addr     string `yaml:"addr"` // "host:port"
+	User     string `yaml:"user"`
+	Database string `yaml:"database"`
 }
 
 // Seed sizes the data "lab seed" creates.

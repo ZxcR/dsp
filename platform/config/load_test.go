@@ -202,3 +202,31 @@ func TestVariableNamesAreUnique(t *testing.T) {
 		t.Errorf("%d variable names for %d settings", got, want)
 	}
 }
+
+// Storage connections and their passwords come from variables only.
+func TestStorageFromVariables(t *testing.T) {
+	cfg, err := Load([]string{"DSP_CONFIG_DIR=" + repoConfigs, "DSP_PROFILE=laptop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Postgres != (Postgres{}) || cfg.ClickHouse != (ClickHouse{}) {
+		t.Errorf("a default appeared: %+v, %+v", cfg.Postgres, cfg.ClickHouse)
+	}
+	cfg, err = Load([]string{
+		"DSP_CONFIG_DIR=" + repoConfigs,
+		"DSP_POSTGRES_ADDR=p:5432", "DSP_POSTGRES_USER=pu", "DSP_POSTGRES_DATABASE=pd", "DSP_POSTGRES_PASSWORD=pp-secret",
+		"DSP_CLICKHOUSE_ADDR=c:9000", "DSP_CLICKHOUSE_USER=cu", "DSP_CLICKHOUSE_DATABASE=cd", "DSP_CLICKHOUSE_PASSWORD=cp-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Postgres != (Postgres{"p:5432", "pu", "pd"}) || cfg.ClickHouse != (ClickHouse{"c:9000", "cu", "cd"}) {
+		t.Errorf("got %+v, %+v", cfg.Postgres, cfg.ClickHouse)
+	}
+	if cfg.Secrets.PostgresPassword.Reveal() != "pp-secret" || cfg.Secrets.ClickHousePassword.Reveal() != "cp-secret" {
+		t.Error("passwords were not read")
+	}
+	if out := fmt.Sprintf("%+v %#v", cfg, cfg.Secrets); strings.Contains(out, "-secret") {
+		t.Error("a password is printed")
+	}
+}

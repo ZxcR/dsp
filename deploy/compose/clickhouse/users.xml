@@ -1,0 +1,29 @@
+<!-- The two accounts of ClickHouse (TZ 3.2). There is no default user. -->
+<clickhouse>
+    <users>
+        <default remove="remove"/>
+        <analytics>
+            <password from_env="CLICKHOUSE_ANALYTICS_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT ALL ON analytics.*</query>
+                <!-- To see its own statements and the state of its views. -->
+                <query>GRANT SELECT ON system.processes</query>
+                <query>GRANT SELECT ON system.view_refreshes</query>
+            </grants>
+        </analytics>
+        <lab>
+            <password from_env="CLICKHOUSE_LAB_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT ALL ON truth.*</query>
+                <query>GRANT SELECT ON analytics.*</query>
+                <query>GRANT SELECT ON system.processes</query>
+            </grants>
+        </lab>
+    </users>
+</clickhouse>

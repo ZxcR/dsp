@@ -43,7 +43,7 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if containerName != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", containerName).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", "-v", containerName).CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "remove %s: %v: %s\n", containerName, err, out)
 			code = 1
 		}
