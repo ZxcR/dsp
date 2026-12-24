@@ -56,14 +56,20 @@ func BuildVersion() string {
 	return "dev"
 }
 
+// Extension is what a mode of lab adds to the admin address.
+type Extension struct {
+	Metrics func(prometheus.Registerer)
+	Routes  func(*http.ServeMux)
+}
+
 // Run serves the admin address until ctx is canceled, then answers for
 // drainDelay more. It returns after the server goroutine has stopped.
-func Run(ctx context.Context, addr string, log *slog.Logger) error {
-	return serve(ctx, addr, log, func() { <-time.After(drainDelay) })
+func Run(ctx context.Context, addr string, log *slog.Logger, extensions ...Extension) error {
+	return serve(ctx, addr, log, func() { <-time.After(drainDelay) }, extensions...)
 }
 
 // serve is Run with the wait between "not ready" and the shutdown passed in.
-func serve(ctx context.Context, addr string, log *slog.Logger, drain func()) error {
+func serve(ctx context.Context, addr string, log *slog.Logger, drain func(), extensions ...Extension) error {
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		// The error of net quotes the address, so it is not wrapped.
@@ -71,8 +77,18 @@ func serve(ctx context.Context, addr string, log *slog.Logger, drain func()) err
 	}
 
 	var ready atomic.Bool
+	registry := newRegistry()
+	mux := handler(registry, ready.Load)
+	for _, e := range extensions {
+		if e.Metrics != nil {
+			e.Metrics(registry)
+		}
+		if e.Routes != nil {
+			e.Routes(mux)
+		}
+	}
 	server := &http.Server{
-		Handler:           handler(newRegistry(), ready.Load),
+		Handler:           mux,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
 	}
@@ -141,7 +157,7 @@ func newRegistry() *prometheus.Registry {
 
 // handler serves /healthz, /readyz, /metrics and /debug/pprof/. /healthz only
 // says that the process answers, /readyz follows ready.
-func handler(reg prometheus.Gatherer, ready func() bool) http.Handler {
+func handler(reg prometheus.Gatherer, ready func() bool) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok\n")

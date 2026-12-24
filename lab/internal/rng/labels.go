@@ -41,3 +41,6 @@ const (
 	Request   Label = "request"
 	RequestID Label = "request id"
 )
+
+// Arrival is the stream of the moments of sending (TZ 7.1).
+const Arrival Label = "arrival"

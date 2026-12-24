@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"runtime"
+	"slices"
 	"testing"
 
 	"dsp-lab/lab/internal/choices"
@@ -285,5 +286,21 @@ func TestSendDoesNotAllocate(t *testing.T) {
 	}
 	if p.RequestID(1) == p.RequestID(101) {
 		t.Error("a repeated request of the pool must get a new id")
+	}
+}
+
+// Badv is what the body of the request says.
+func TestBadv(t *testing.T) {
+	_, _, p := build(t, 200)
+	for i := range 200 {
+		var q struct {
+			Badv []string `json:"badv"`
+		}
+		if err := json.Unmarshal(p.Append(nil, i, uint64(i), 1_767_614_400_000), &q); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(q.Badv, p.Badv(i)) {
+			t.Fatal(i, q.Badv, p.Badv(i))
+		}
 	}
 }

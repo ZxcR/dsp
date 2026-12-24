@@ -1,0 +1,96 @@
+package exchange
+
+import (
+	"dsp-lab/lab/internal/answer"
+	"dsp-lab/lab/internal/truth"
+)
+
+// States of a run.
+const (
+	StatePreparing = "preparing" // the market and the pool are being built
+	StateRunning   = "running"
+	StateStopping  = "stopping" // no more sending; answers and rows are awaited
+	StateDone      = "done"
+	StateFailed    = "failed" // the run could not work, see Error
+)
+
+// Who ended the steps of a ramp, and the verdicts of a step.
+const (
+	VerdictOK        = "ok"
+	VerdictBidder    = "bidder"    // a limit of stop_when is broken
+	VerdictGenerator = "generator" // the generator did not keep its schedule
+)
+
+// Second is the requests scheduled in one second of a run, whenever their
+// answers came.
+type Second struct {
+	Second  int  `json:"second"` // from the start of the run
+	Warmup  bool `json:"warmup"`
+	Segment int  `json:"segment"` // -1 in the warm-up
+	Summary
+}
+
+// Segment is the warm-up, a step of step, a phase of spike or the whole
+// measurement of const and day.
+type Segment struct {
+	Index   int     `json:"index"`
+	Name    string  `json:"name"`
+	RPS     int     `json:"rps"`
+	StartS  float64 `json:"start_s"`
+	EndS    float64 `json:"end_s"`
+	Verdict string  `json:"verdict,omitempty"` // only steps are judged
+	Summary
+}
+
+// Ramp is the finding of load.shape step.
+type Ramp struct {
+	LastOKRPS  int    `json:"last_ok_rps"` // 0 if no step passed
+	StoppedBy  string `json:"stopped_by,omitempty"`
+	StoppedRPS int    `json:"stopped_rps,omitempty"`
+}
+
+// Example is an invalid answer, without tokens and numbers of the user.
+type Example struct {
+	Reason    answer.Reason `json:"reason"`
+	RequestID string        `json:"request_id"`
+	Exchange  string        `json:"exchange"`
+	Status    int           `json:"status"`
+	Warmup    bool          `json:"warmup"`
+	Body      string        `json:"body"`
+}
+
+// Status of the run.
+type Status struct {
+	State    string `json:"state"`
+	Run      uint64 `json:"run,omitempty"`
+	RunID    string `json:"run_id,omitempty"`
+	Scenario string `json:"scenario,omitempty"`
+	StartMs  int64  `json:"start_ms,omitempty"` // 0 while preparing
+	Error    string `json:"error,omitempty"`
+	Counts   Counts `json:"counts"` // warm-up included
+}
+
+// Result of a run that has ended.
+type Result struct {
+	Status
+	Seed      uint64 `json:"seed"`
+	Campaigns int    `json:"campaigns"`
+	TmaxMs    int    `json:"tmax_ms"`
+	TimeScale int    `json:"time_scale"`
+	EpochMs   int64  `json:"epoch_ms"`
+	EndMs     int64  `json:"end_ms"`
+	Stopped   bool   `json:"stopped"` // by request, before the end of the plan
+
+	Valid          bool     `json:"valid"`
+	InvalidReasons []string `json:"invalid_reasons,omitempty"`
+
+	Total   Summary   `json:"total"` // the measurement, without the warm-up
+	Warmup  Summary   `json:"warmup"`
+	Segs    []Segment `json:"segments"`
+	Seconds []Second  `json:"seconds"`
+	Ramp    *Ramp     `json:"ramp,omitempty"`
+
+	Truth         truth.Report `json:"truth"`
+	Examples      []Example    `json:"invalid_examples,omitempty"`
+	SkippedFaults []string     `json:"skipped_faults,omitempty"`
+}

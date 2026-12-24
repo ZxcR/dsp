@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/goleak"
 )
 
@@ -151,6 +152,32 @@ func TestListenErrorsHideTheAddress(t *testing.T) {
 		if strings.Contains(msg, tc.secret) {
 			t.Errorf("%s: the value is in %q", tc.name, msg)
 		}
+	}
+	s.stop(t)
+}
+
+// A mode of lab adds its routes and metrics to the admin address.
+func TestExtension(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reader, writer := io.Pipe()
+	s := &server{lines: bufio.NewScanner(reader), cancel: cancel, done: make(chan error, 1)}
+	gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "lab_extension_test", Help: "Test."})
+	go func() {
+		s.done <- serve(ctx, "127.0.0.1:0", slog.New(slog.NewJSONHandler(writer, nil)), func() {}, Extension{
+			Metrics: func(r prometheus.Registerer) { r.MustRegister(gauge) },
+			Routes: func(mux *http.ServeMux) {
+				mux.HandleFunc("GET /extra", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "extra") })
+			},
+		})
+		_ = writer.Close()
+	}()
+	s.addr = s.waitFor(t, "started")
+	if code, body := get(t, "http://"+s.addr+"/extra"); code != http.StatusOK || body != "extra" {
+		t.Error(code, body)
+	}
+	if code, body := get(t, "http://"+s.addr+"/metrics"); code != http.StatusOK || !strings.Contains(body, "lab_extension_test") {
+		t.Error(code)
 	}
 	s.stop(t)
 }

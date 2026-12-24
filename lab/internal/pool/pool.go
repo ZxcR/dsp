@@ -32,6 +32,10 @@ const (
 // ImpID is imp.id of every request: a request has one impression.
 const ImpID = "1"
 
+// blockedDomain is in badv of every request, beside the advertiser of the
+// Entry.
+const blockedDomain = "blocked.example"
+
 // Entry is what the exchange must know about a request to check the answer and
 // to hold the auction. It holds no pointers.
 type Entry struct {
@@ -152,6 +156,11 @@ func (p *Pool) Index(seq uint64) int { return int(seq % uint64(len(p.entries))) 
 
 // Entry returns request i. Do not change it.
 func (p *Pool) Entry(i int) *Entry { return &p.entries[i] }
+
+// Badv is badv of request i.
+func (p *Pool) Badv(i int) []string {
+	return []string{blockedDomain, market.AdvertiserDomain(p.entries[i].BlockedAdvertiser)}
+}
 
 // Exchange is where request i is sent: POST /openrtb/<Name>.
 func (p *Pool) Exchange(i int) *settings.Exchange { return &p.exchanges[p.entries[i].Exchange] }

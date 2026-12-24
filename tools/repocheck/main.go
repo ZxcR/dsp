@@ -34,6 +34,7 @@ var moneyPackages = []string{
 	"./platform/money/...", "./platform/token/...", "./services/budgeter/...", "./services/billing/...",
 	"./services/bidder/internal/openrtb/...", "./services/bidder/internal/engine/...",
 	"./services/bidder/internal/lease/...",
+	"./lab/internal/answer/...", "./lab/internal/auction/...",
 }
 
 func main() {

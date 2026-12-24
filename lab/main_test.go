@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -78,6 +79,79 @@ func TestSignalsStopWithZeroCode(t *testing.T) {
 				t.Errorf("no clean stop in the log:\n%s", rest.String())
 			}
 		})
+	}
+}
+
+// lab exchange serves the control of the runs and stops on a signal. It asks
+// ClickHouse for nothing until a run starts.
+func TestExchangeServesControl(t *testing.T) {
+	const password = "hunter2hunter2"
+	cmd := program(t, []string{
+		"DSP_LAB_ADMIN_ADDR=127.0.0.1:0", "DSP_CONFIG_DIR=../configs", "DSP_PROFILE=laptop",
+		"DSP_LAB_CLICKHOUSE_ADDR=127.0.0.1:1", "DSP_LAB_CLICKHOUSE_USER=lab", "DSP_LAB_CLICKHOUSE_PASSWORD=" + password,
+		"DSP_LAB_BIDDER_URL=http://127.0.0.1:1",
+	}, "exchange")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(out)
+	if !lines.Scan() {
+		t.Fatal("the program did not start")
+	}
+	var first struct {
+		Msg  string `json:"msg"`
+		Addr string `json:"admin_addr"`
+	}
+	if err := json.Unmarshal(lines.Bytes(), &first); err != nil || first.Msg != "started" {
+		t.Fatalf("first line: %s", lines.Text())
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+first.Addr+"/run", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || !strings.Contains(string(body), `"state":"idle"`) {
+		t.Error(resp.Status, string(body), err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	var rest strings.Builder
+	for lines.Scan() {
+		rest.WriteString(lines.Text() + "\n")
+	}
+	if err := cmd.Wait(); err != nil || strings.Contains(rest.String(), password) {
+		t.Fatalf("exit: %v\n%s", err, rest.String())
+	}
+}
+
+func TestExchangeSettings(t *testing.T) {
+	clickhouse := []string{
+		"DSP_LAB_CLICKHOUSE_ADDR=a:1", "DSP_LAB_CLICKHOUSE_USER=lab", "DSP_LAB_CLICKHOUSE_PASSWORD=x",
+	}
+	for name, tc := range map[string]struct {
+		environ []string
+		want    string
+	}{
+		"no store":    {nil, "DSP_LAB_CLICKHOUSE_ADDR"},
+		"no settings": {append([]string{"DSP_CONFIG_DIR=nowhere"}, clickhouse...), "read settings"},
+	} {
+		var logs strings.Builder
+		if code := run(t.Context(), []string{"exchange"}, tc.environ, &logs, io.Discard); code != exitError {
+			t.Errorf("%s: code %d", name, code)
+		}
+		if !strings.Contains(logs.String(), tc.want) {
+			t.Errorf("%s: log %s", name, logs.String())
+		}
 	}
 }
 

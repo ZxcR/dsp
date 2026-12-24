@@ -141,7 +141,7 @@ func request(m *market.Model, x settings.Exchange, e *Entry, v market.Visit, r *
 		},
 		User:   user{ID: "exch-user-" + strconv.Itoa(int(e.User))},
 		Bcat:   []string{"IAB25", "IAB26", market.AdvertiserCategory(int(e.BlockedCategory))},
-		Badv:   []string{"blocked.example", market.AdvertiserDomain(e.BlockedAdvertiser)},
+		Badv:   []string{blockedDomain, market.AdvertiserDomain(e.BlockedAdvertiser)},
 		Source: source{TID: idSlot},
 		Ext:    ext{SentMs: timeSlot},
 	}

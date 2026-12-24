@@ -2,6 +2,10 @@
 // It serves the admin address and has these subcommands:
 //
 //	lab              serve the admin address
+//	lab exchange     serve the admin address and the control of the exchange
+//	                 simulator (POST /run, see lab/internal/exchange); needs
+//	                 the settings of lab seed and of lab migrate; the bidder is
+//	                 at DSP_LAB_BIDDER_URL
 //	lab migrate      apply the migrations of the ClickHouse database truth
 //	lab healthcheck  ask /readyz of the running server, exit 0 or 1
 //	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M];
@@ -26,7 +30,10 @@ import (
 
 	"dsp-lab/lab/internal/admin"
 	"dsp-lab/lab/internal/chmigrate"
+	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/seed"
+	"dsp-lab/lab/internal/settings"
+	"dsp-lab/lab/internal/truth"
 	"dsp-lab/lab/migrations"
 )
 
@@ -36,6 +43,8 @@ const (
 
 	filesDirSetting  = "DSP_LAB_FILES_DIR"
 	defaultConfigDir = "configs"
+	bidderURLSetting = "DSP_LAB_BIDDER_URL"
+	defaultBidderURL = "http://bidder:8080"
 
 	exitOK    = 0
 	exitError = 1
@@ -52,6 +61,7 @@ var knownEnv = append([]string{
 	"DSP_LAB_EPOCH_MS",
 	"DSP_LAB_STARTED_MS",
 	filesDirSetting,
+	bidderURLSetting,
 }, chmigrate.Settings...)
 
 func main() {
@@ -77,8 +87,10 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 			_, _ = fmt.Fprintf(stderr, "lab seed: %v\n", err)
 			return exitUsage
 		}
-	} else if len(args) > 1 || (len(args) == 1 && command != "migrate" && command != "healthcheck") {
-		_, _ = fmt.Fprintf(stderr, "lab: unknown argument %q: want nothing, migrate, healthcheck or seed\n", args[len(args)-1])
+	} else if len(args) > 1 ||
+		(len(args) == 1 && command != "migrate" && command != "healthcheck" && command != "exchange") {
+		_, _ = fmt.Fprintf(stderr, "lab: unknown argument %q: want nothing, exchange, migrate, healthcheck or seed\n",
+			args[len(args)-1])
 		return exitUsage
 	}
 	if command == "healthcheck" {
@@ -101,6 +113,8 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		sizes.Profile = lookup(environ, "DSP_PROFILE")
 		sizes.FilesDir = lookup(environ, filesDirSetting)
 		err = seed.Run(sizes, log)
+	case command == "exchange":
+		err = serveExchange(ctx, environ, log)
 	default:
 		err = admin.Run(ctx, adminAddr(environ), log)
 	}
@@ -117,6 +131,33 @@ func migrate(ctx context.Context, environ []string, log *slog.Logger) error {
 		return err
 	}
 	return chmigrate.Run(ctx, cfg, migrations.Files, log, time.Now)
+}
+
+// serveExchange is lab exchange. A signal stops the sending of a run at once;
+// its rows are written before the return.
+func serveExchange(ctx context.Context, environ []string, log *slog.Logger) error {
+	cfg, err := chmigrate.ConfigFrom(environ)
+	if err != nil {
+		return err
+	}
+	files, err := settings.Load(cmp.Or(lookup(environ, "DSP_CONFIG_DIR"), defaultConfigDir),
+		lookup(environ, "DSP_PROFILE"), environ)
+	if err != nil {
+		return err
+	}
+	store, err := truth.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+	metrics := exchange.NewMetrics()
+	manager := exchange.NewManager(ctx, exchange.Config{
+		Files: files, Store: store, Log: log, Now: time.Now, Metrics: metrics,
+		Target: cmp.Or(lookup(environ, bidderURLSetting), defaultBidderURL),
+	})
+	defer manager.Close()
+	return admin.Run(ctx, adminAddr(environ), log,
+		admin.Extension{Metrics: metrics.Register, Routes: manager.Routes})
 }
 
 // checkEnv rejects unknown DSP_LAB_ variables. The error names them and never
