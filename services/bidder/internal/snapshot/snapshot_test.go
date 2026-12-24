@@ -174,8 +174,11 @@ func TestLoadBroken(t *testing.T) {
 		"pointer has a wrong type":  {[2][]byte{good, []byte(`{"version":"7"}`)}, "parse pointer"},
 		"pointer is huge":           {[2][]byte{good, bytes.Repeat([]byte(" "), maxPointerBytes+1)}, "longer than"},
 		"no version":                {[2][]byte{good, edit(func(p *pointer) { p.Version = 0 })}, "no version"},
-		"no path":                   {[2][]byte{good, edit(func(p *pointer) { p.Path = "" })}, "no path"},
-		"path leaves the storage":   {[2][]byte{good, edit(func(p *pointer) { p.Path = "../7.pb.zst" })}, "invalid key"},
+		"no path":                   {[2][]byte{good, edit(func(p *pointer) { p.Path = "" })}, "has path"},
+		"path leaves the storage":   {[2][]byte{good, edit(func(p *pointer) { p.Path = "../7.pb.zst" })}, "has path"},
+		"path outside snapshots":    {[2][]byte{good, edit(func(p *pointer) { p.Path = "profiles/x" })}, "has path"},
+		"path of another version":   {[2][]byte{good, edit(func(p *pointer) { p.Path = "snapshots/8.pb.zst" })}, "has path"},
+		"path with a leading zero":  {[2][]byte{good, edit(func(p *pointer) { p.Path = "snapshots/07.pb.zst" })}, "has path"},
 		"no size":                   {[2][]byte{good, edit(func(p *pointer) { p.Size = 0 })}, "size"},
 		"negative size":             {[2][]byte{good, edit(func(p *pointer) { p.Size = -1 })}, "size"},
 		"absurd size":               {[2][]byte{good, edit(func(p *pointer) { p.Size = 1 << 62 })}, "size"},
@@ -238,6 +241,19 @@ func TestLoadLimits(t *testing.T) {
 			t.Fatal("want an error for a file over the limit")
 		}
 	})
+}
+
+// The object named by the pointer is there and agrees with it in everything but
+// its name.
+func TestLoadForeignPath(t *testing.T) {
+	file := compress(t, marshal(t, sample()))
+	p := pointerTo(file)
+	p.Path = "profiles/x"
+	store := publish(t, nil, pointerJSON(t, p))
+	put(t, store, p.Path, file)
+	if s, err := Load(context.Background(), store, Limits{}); err == nil || s != nil {
+		t.Fatalf("got %v, %v, want only an error", s, err)
+	}
 }
 
 // failing returns an error for one key, when it is opened or read.

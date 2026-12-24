@@ -20,8 +20,9 @@ import (
 
 const pointerKey = "snapshots/current.json"
 
-// Default limits, far above a snapshot of 50 000 campaigns. They only keep a
-// broken or hostile file from eating the memory of the bidder.
+// Default limits, far above a snapshot of 50 000 campaigns. They bound the
+// compressed file and the protobuf bytes, not the memory of the parsed message:
+// a tiny file of empty campaigns can still take hundreds of megabytes.
 const (
 	defaultMaxFileBytes = 128 << 20
 	defaultMaxRawBytes  = 256 << 20
@@ -104,8 +105,8 @@ func readPointer(ctx context.Context, store blob.Store, maxFile int64) (pointer,
 	switch {
 	case p.Version == 0:
 		return p, errors.New("snapshot: pointer has no version")
-	case p.Path == "":
-		return p, errors.New("snapshot: pointer has no path")
+	case p.Path != fmt.Sprintf("snapshots/%d.pb.zst", p.Version):
+		return p, fmt.Errorf("snapshot: pointer of version %d has path %q", p.Version, p.Path)
 	case p.Size <= 0 || p.Size > maxFile:
 		return p, fmt.Errorf("snapshot: pointer has size %d, want 1..%d", p.Size, maxFile)
 	}

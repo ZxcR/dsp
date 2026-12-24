@@ -3,6 +3,7 @@ package targeting
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,7 +111,8 @@ func maybe(r *rand.Rand, value string) string {
 	return value
 }
 
-func randomRequest(r *rand.Rand, s shape) (Request, string) {
+// randomRequest gives the user the given number of different segments.
+func randomRequest(r *rand.Rand, s shape, segments int) (Request, string) {
 	q := Request{
 		Exchange:   uint32(r.IntN(10)+2) / 3, // 0 is rare, 1..3 common
 		Region:     maybe(r, fmt.Sprintf("R%d", r.IntN(s.regions))),
@@ -126,8 +128,10 @@ func randomRequest(r *rand.Rand, s shape) (Request, string) {
 	for range r.IntN(4) {
 		q.Categories = append(q.Categories, fmt.Sprintf("IAB%d", r.IntN(s.cats)))
 	}
-	for range r.IntN(8) {
-		q.Segments = append(q.Segments, segmentID(r, s))
+	for len(q.Segments) < segments {
+		if id := segmentID(r, s); !slices.Contains(q.Segments, id) {
+			q.Segments = append(q.Segments, id)
+		}
 	}
 	return q, maybe(r, domainName(r))
 }

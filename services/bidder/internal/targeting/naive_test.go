@@ -111,7 +111,7 @@ func TestIndexMatchesNaive(t *testing.T) {
 	decisive := make([]int, len(dimensionNames)) // pairs rejected by this rule alone
 	const domainRulesMask = 1<<10 | 1<<11
 	for i := range requests {
-		q, domain := randomRequest(r, s)
+		q, domain := randomRequest(r, s, r.IntN(8))
 		set := x.Match(dst, scratch, &q)
 		var wantPlain, want []int
 		supply := false
