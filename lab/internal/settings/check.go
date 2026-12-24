@@ -14,9 +14,26 @@ var (
 		"warmup", "duration", "load", "budgets", "faults", "verify", "limits", "control",
 		"active_campaigns", "time_scale",
 	}
+	// sections of default.yaml whose keys a scenario or --set may replace: the
+	// services read them in a run. seed is read by lab itself.
+	serviceSections = []string{
+		"bidder", "tracker", "analytics", "snapshot", "budget", "profile", "model", "billing",
+	}
 	verifyChecks = []string{
 		"latency", "valid", "events", "budget", "over", "frequency", "pause", "pacing", "model", "billing",
 	}
+)
+
+// Upper bounds of the numbers of the market. Far above any market, they keep
+// money inside int64; a tail draw beyond that is refused by the conversion.
+const (
+	maxCPM         = 1e6  // median of a price per thousand
+	maxSigma       = 3    // of a price
+	minBaseRate    = 1e-6 // base_ctr and base_cvr divide a value
+	maxDelayMs     = 1e5
+	maxDelaySigma  = 2
+	maxConvMinutes = 1e6
+	maxSpread      = 10 // of activity, effects of the CTR, zipf
 )
 
 // SizeOf reads a key of traffic.sizes, "300x250".
@@ -43,10 +60,18 @@ func (p *problems) share(v float64, key string) { p.want(v >= 0 && v <= 1, key, 
 
 func (p *problems) positive(v float64, key string) { p.want(v > 0, key, "a number above zero") }
 
-func (p *problems) notNegative(v float64, key string) { p.want(v >= 0, key, "a number not below zero") }
-
 func (p *problems) count(v, limit int, key string) {
 	p.want(v > 0 && v <= limit, key, "a number from 1 to "+strconv.Itoa(limit))
+}
+
+func (p *problems) upTo(v, limit float64, key string) {
+	p.want(v >= 0 && v <= limit, key, "a number from 0 to "+strconv.FormatFloat(limit, 'g', -1, 64))
+}
+
+func (p *problems) lognormal(v Lognormal, key string, median, sigma float64) {
+	p.positive(v.Median, key+".median")
+	p.upTo(v.Median, median, key+".median")
+	p.upTo(v.Sigma, sigma, key+".sigma")
 }
 
 func checkDistribution[K comparable](p *problems, d map[K]float64, key string) {
@@ -65,13 +90,13 @@ func checkTraffic(t *Traffic) error {
 	p.count(t.Publishers, 1_000_000, "publishers")
 	p.count(t.Categories, 26*13, "categories")
 	p.count(t.Regions, math.MaxUint16, "regions")
-	p.notNegative(t.UserActivitySigma, "user_activity_sigma")
+	p.upTo(t.UserActivitySigma, maxSpread, "user_activity_sigma")
 	p.share(t.UserKnownShare, "user_known_share")
 	p.share(t.ConsentShare, "consent_share")
 	p.share(t.UnsuitableShare, "unsuitable_share")
 	p.share(t.RenderShare, "render_share")
-	p.notNegative(t.Zipf.Domains, "zipf.domains")
-	p.notNegative(t.Zipf.Regions, "zipf.regions")
+	p.upTo(t.Zipf.Domains, maxSpread, "zipf.domains")
+	p.upTo(t.Zipf.Regions, maxSpread, "zipf.regions")
 	p.want(len(t.Sizes) <= 100, "sizes", "up to 100 sizes")
 	for key := range t.Sizes {
 		_, _, err := SizeOf(key)
@@ -86,29 +111,21 @@ func checkTraffic(t *Traffic) error {
 		p.want(code == 1 || code == 2, "auction_type."+strconv.Itoa(code), "1 or 2")
 	}
 	checkDistribution(&p, t.AuctionType, "auction_type")
-	for _, d := range []struct {
-		v   Lognormal
-		key string
-	}{
-		{t.FloorCPM, "floor_cpm"},
-		{Lognormal{t.CompetitorCPM.Median, t.CompetitorCPM.Sigma}, "competitor_cpm"},
-		{t.CampaignValueCPM, "campaign_value_cpm"},
-		{t.RenderDelayMs, "render_delay_ms"},
-		{t.ClickDelayMs, "click_delay_ms"},
-	} {
-		p.positive(d.v.Median, d.key+".median")
-		p.notNegative(d.v.Sigma, d.key+".sigma")
-	}
-	p.notNegative(t.CompetitorCPM.DomainSigma, "competitor_cpm.domain_sigma")
-	p.notNegative(t.ConvDelayMin, "conv_delay_business_min")
-	p.want(t.BaseCTR > 0 && t.BaseCTR < 1, "base_ctr", "a probability between 0 and 1")
-	p.want(t.BaseCVR > 0 && t.BaseCVR <= 1, "base_cvr", "a probability above 0")
+	p.lognormal(t.FloorCPM, "floor_cpm", maxCPM, maxSigma)
+	p.lognormal(Lognormal{t.CompetitorCPM.Median, t.CompetitorCPM.Sigma}, "competitor_cpm", maxCPM, maxSigma)
+	p.upTo(t.CompetitorCPM.DomainSigma, maxSigma, "competitor_cpm.domain_sigma")
+	p.lognormal(t.CampaignValueCPM, "campaign_value_cpm", maxCPM, maxSigma)
+	p.lognormal(t.RenderDelayMs, "render_delay_ms", maxDelayMs, maxDelaySigma)
+	p.lognormal(t.ClickDelayMs, "click_delay_ms", maxDelayMs, maxDelaySigma)
+	p.upTo(t.ConvDelayMin, maxConvMinutes, "conv_delay_business_min")
+	p.want(t.BaseCTR >= minBaseRate && t.BaseCTR < 1, "base_ctr", "a probability from 0.000001, below 1")
+	p.want(t.BaseCVR >= minBaseRate && t.BaseCVR <= 1, "base_cvr", "a probability from 0.000001 to 1")
 	e := t.CTREffects
 	names := []string{"domain", "campaign", "campaign_category", "device", "size", "region", "hour_of_day"}
 	for i, v := range []float64{e.Domain, e.Campaign, e.CampaignCategory, e.Device, e.Size, e.Region, e.HourOfDay} {
-		p.notNegative(v, "ctr_effects."+names[i])
+		p.upTo(v, maxSpread, "ctr_effects."+names[i])
 	}
-	p.notNegative(t.HiddenNoise, "hidden_noise")
+	p.upTo(t.HiddenNoise, maxSpread, "hidden_noise")
 	sum := 0.0
 	for _, v := range t.DayCurve {
 		p.share(v, "day_curve")

@@ -17,6 +17,11 @@ const campaigns = 50_000
 
 func build(t *testing.T, size int, sets ...string) (*settings.Run, *market.Model, *Pool) {
 	t.Helper()
+	return buildRun(t, size, 0, sets...)
+}
+
+func buildRun(t *testing.T, size int, number uint64, sets ...string) (*settings.Run, *market.Model, *Pool) {
+	t.Helper()
 	files, err := settings.Load("../../../configs", "laptop", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +35,7 @@ func build(t *testing.T, size int, sets ...string) (*settings.Run, *market.Model
 		t.Fatal(err)
 	}
 	p, err := Build(m, run.Exchanges, Options{
-		Size: size, Advertisers: run.Keys.Seed.Advertisers, TmaxMs: run.Keys.TmaxDefaultMs,
+		Size: size, Advertisers: run.Keys.Seed.Advertisers, TmaxMs: run.Keys.TmaxDefaultMs, Run: number,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +112,29 @@ func TestOneSeedOneTraffic(t *testing.T) {
 	}
 }
 
+// Two runs of one seed send the same traffic under different numbers.
+func TestRunsDoNotRepeatIDs(t *testing.T) {
+	_, _, first := buildRun(t, 1000, 1)
+	_, _, second := buildRun(t, 1000, 2)
+	ids := map[string]bool{}
+	var x, y []byte
+	for i := range first.Len() {
+		seq := uint64(i)
+		for _, id := range []string{first.RequestID(seq), second.RequestID(seq)} {
+			if ids[id] {
+				t.Fatalf("id %s is repeated", id)
+			}
+			ids[id] = true
+		}
+		x = first.Append(x[:0], i, seq, 1_900_000_000_000)
+		y = second.Append(y[:0], i, seq, 1_900_000_000_000)
+		same := bytes.ReplaceAll(y, []byte(second.RequestID(seq)), []byte(first.RequestID(seq)))
+		if !bytes.Equal(x, same) || *first.Entry(i) != *second.Entry(i) {
+			t.Fatalf("the traffic of the runs differs: %s %s", x, y)
+		}
+	}
+}
+
 // The full pool: every request is valid, matches its entry, the shares are those
 // of the settings and the memory fits.
 func TestFullPool(t *testing.T) {
@@ -132,6 +160,7 @@ func TestFullPool(t *testing.T) {
 	sizes := map[string]int{}
 	devices, auctions := map[int]int{}, map[int]int{}
 	var suitable, unsuitable, known, consent, video, exchange0 int
+	var lmt, dnt, coppa, gdpr int
 	var body []byte
 	for i := range n {
 		e := p.Entry(i)
@@ -167,6 +196,7 @@ func TestFullPool(t *testing.T) {
 			t.Fatalf("floor %v %d", floor, e.FloorMicros)
 		}
 
+		lmt, dnt, coppa, gdpr = lmt+q.Device.LMT, dnt+q.Device.DNT, coppa+q.Regs.Coppa, gdpr+q.Regs.Ext.GDPR
 		devices[q.Device.DeviceType]++
 		auctions[q.At]++
 		if e.Known {
@@ -203,6 +233,9 @@ func TestFullPool(t *testing.T) {
 	share("known", known, n, tr.UserKnownShare, 1.5)
 	share("consent", consent, n, tr.ConsentShare, 1.5)
 	share("first exchange", exchange0, n, 0.5, 1)
+	for name, got := range map[string]int{"lmt": lmt, "dnt": dnt, "coppa": coppa, "gdpr": gdpr} {
+		share(name+" among requests without consent", got, n-consent, 0.25, 1.5)
+	}
 	for key, want := range tr.Sizes {
 		share("size "+key, sizes[key], suitable, want, 1)
 	}

@@ -6,6 +6,7 @@ package pool
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,8 @@ type Options struct {
 	Size        int
 	Advertisers int
 	TmaxMs      int
+	// Run is the number of the run: ids of requests of two runs differ.
+	Run uint64
 }
 
 // Build makes the pool of the market for the enabled exchanges, in equal parts.
@@ -84,10 +87,10 @@ func Build(m *market.Model, exchanges []settings.Exchange, o Options) (*Pool, er
 	if len(p.exchanges) == 0 || len(p.exchanges) > 255 {
 		return nil, errors.New("pool: want from 1 to 255 enabled exchanges")
 	}
-	prefix := rng.New("request id", m.Seed())
-	for i := range p.prefix {
-		p.prefix[i] = byte(prefix.Uint64())
-	}
+	// The run number is only here: the traffic of a seed does not depend on it.
+	// One draw of the stream is different for every run of one seed.
+	prefix := rng.New(rng.RequestID, m.Seed(), o.Run)
+	binary.BigEndian.PutUint64(p.prefix[:], prefix.Uint64())
 
 	sampler := m.Sampler()
 	var body bytes.Buffer
@@ -97,7 +100,7 @@ func Build(m *market.Model, exchanges []settings.Exchange, o Options) (*Pool, er
 	timeKey := []byte(`"sent_ms":`)
 	for i := range p.entries {
 		e := &p.entries[i]
-		r := rng.New("request", m.Seed(), uint64(i))
+		r := rng.New(rng.Request, m.Seed(), uint64(i))
 		v := sampler.Visit(uint64(i), device)
 		e.Attrs, e.User, e.Known, e.Consent, e.AuctionType = v.Attrs, v.User, v.Known, v.Consent, v.AuctionType
 		e.Exchange = uint8(r.IntN(len(p.exchanges)))
@@ -170,7 +173,7 @@ func (p *Pool) Append(dst []byte, i int, seq uint64, sentMs int64) []byte {
 }
 
 // RequestID is id of the request number seq: the answer must repeat it. It
-// differs for every number.
+// differs for every number and every run.
 func (p *Pool) RequestID(seq uint64) string {
 	var id [idLen]byte
 	p.putID(id[:], seq)

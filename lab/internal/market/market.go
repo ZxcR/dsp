@@ -102,25 +102,25 @@ func New(t settings.Traffic, campaigns int) (*Model, error) {
 	m.domainEffect = make([]float64, t.Domains)
 	m.competitorMu = make([]float64, t.Domains)
 	for i := range t.Domains {
-		m.domainEffect[i] = m.effect("domain", uint64(i), e.Domain)
-		r := rng.New("competitor domain", t.Seed, uint64(i))
+		m.domainEffect[i] = m.effect(rng.EffectDomain, uint64(i), e.Domain)
+		r := rng.New(rng.CompetitorDomain, t.Seed, uint64(i))
 		m.competitorMu[i] = math.Log(t.CompetitorCPM.Median*1000) + t.CompetitorCPM.DomainSigma*normal(&r)
 	}
 	m.regionEffect = make([]float64, t.Regions)
 	for i := range m.regionEffect {
-		m.regionEffect[i] = m.effect("region", uint64(i), e.Region)
+		m.regionEffect[i] = m.effect(rng.EffectRegion, uint64(i), e.Region)
 	}
 	for _, s := range m.sizes {
-		m.sizeEffect = append(m.sizeEffect, m.effect("size", uint64(s.Width)<<32|uint64(s.Height), e.Size))
+		m.sizeEffect = append(m.sizeEffect, m.effect(rng.EffectSize, uint64(s.Width)<<32|uint64(s.Height), e.Size))
 	}
 	for _, code := range m.devices {
-		m.devEffect[code] = m.effect("device", uint64(code), e.Device)
+		m.devEffect[code] = m.effect(rng.EffectDevice, uint64(code), e.Device)
 	}
 	for h := range m.hourEffect {
-		m.hourEffect[h] = m.effect("hour_of_day", uint64(h), e.HourOfDay)
+		m.hourEffect[h] = m.effect(rng.EffectHourOfDay, uint64(h), e.HourOfDay)
 	}
 	for c := range m.catEffect {
-		m.catEffect[c] = m.effect("campaign_category", uint64(c), e.CampaignCategory)
+		m.catEffect[c] = m.effect(rng.EffectCampaignCategory, uint64(c), e.CampaignCategory)
 	}
 	m.bias = m.calibrate()
 	return m, nil
@@ -128,7 +128,7 @@ func New(t settings.Traffic, campaigns int) (*Model, error) {
 
 // effect is what one value of a field adds to the logit: a number of the normal
 // distribution chosen by the seed, the field and the value (TZ 7.2).
-func (m *Model) effect(field string, value uint64, sigma float64) float64 {
+func (m *Model) effect(field rng.Label, value uint64, sigma float64) float64 {
 	r := rng.New(field, m.t.Seed, value)
 	return sigma * normal(&r)
 }
@@ -138,7 +138,7 @@ func (m *Model) effect(field string, value uint64, sigma float64) float64 {
 func (m *Model) calibrate() float64 {
 	sample := make([]float64, calibrationDraws)
 	for i := range sample {
-		r := rng.New("calibration", m.t.Seed, uint64(i))
+		r := rng.New(rng.Calibration, m.t.Seed, uint64(i))
 		a := Attrs{
 			Domain: uint32(m.domains.pick(uniform(&r))),
 			Region: uint16(m.regions.pick(uniform(&r))),
@@ -170,7 +170,7 @@ func sigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
 func (m *Model) effects(a Attrs, campaign uint32, hour int) float64 {
 	return m.domainEffect[a.Domain] + m.regionEffect[a.Region] + m.sizeEffect[a.Size] +
 		m.devEffect[a.Device] + m.hourEffect[hour] +
-		m.effect("campaign", uint64(campaign), m.t.CTREffects.Campaign) +
+		m.effect(rng.EffectCampaign, uint64(campaign), m.t.CTREffects.Campaign) +
 		m.catEffect[m.CampaignCategory(campaign)]
 }
 
@@ -206,7 +206,7 @@ func (m *Model) DomainName(i uint32) string { return "d" + strconv.Itoa(int(i)) 
 
 // DomainCategory is the index of the category of a domain, for CategoryName.
 func (m *Model) DomainCategory(i uint32) int {
-	r := rng.New("domain category", m.t.Seed, uint64(i))
+	r := rng.New(rng.DomainCategory, m.t.Seed, uint64(i))
 	return r.IntN(m.t.Categories)
 }
 
@@ -217,7 +217,7 @@ func CategoryName(i int) string {
 
 // Publisher is the number of the publisher of a domain.
 func (m *Model) Publisher(domain uint32) int {
-	r := rng.New("publisher", m.t.Seed, uint64(domain))
+	r := rng.New(rng.Publisher, m.t.Seed, uint64(domain))
 	return r.IntN(m.t.Publishers)
 }
 
@@ -227,7 +227,7 @@ func RegionName(i uint16) string { return "R" + strconv.Itoa(int(i)) }
 // CampaignCategory is the index of the category of a campaign, from 0: the
 // category is AdvertiserCategory of it. It is part of the truth about the CTR.
 func (m *Model) CampaignCategory(campaign uint32) int {
-	r := rng.New("campaign category", m.t.Seed, uint64(campaign))
+	r := rng.New(rng.CampaignCategory, m.t.Seed, uint64(campaign))
 	return r.IntN(choices.AdvertiserCategories)
 }
 
@@ -243,7 +243,7 @@ func AdvertiserDomain(advertiser uint32) string {
 // business hour of the day (UTC, 0..23) with the campaign. The hidden noise
 // belongs to the request: it is the same for every campaign.
 func (m *Model) CTR(a Attrs, campaign uint32, hour int, seq uint64) float64 {
-	r := rng.New("noise", m.t.Seed, seq)
+	r := rng.New(rng.Noise, m.t.Seed, seq)
 	return sigmoid(m.bias + m.effects(a, campaign, hour) + m.t.HiddenNoise*normal(&r))
 }
 
@@ -259,10 +259,10 @@ func (m *Model) Competitor(domain uint32) (mu, sigma float64) {
 
 // CompetitorBid is the best other bid for the request number seq, micro-units
 // for one impression.
-func (m *Model) CompetitorBid(domain uint32, seq uint64) int64 {
+func (m *Model) CompetitorBid(domain uint32, seq uint64) (int64, error) {
 	mu, sigma := m.Competitor(domain)
-	r := rng.New("competitor", m.t.Seed, seq)
-	return int64(math.Round(math.Exp(mu + sigma*normal(&r))))
+	r := rng.New(rng.Competitor, m.t.Seed, seq)
+	return toMicros(math.Exp(mu + sigma*normal(&r)))
 }
 
 // Floor draws a minimal price: the text of imp.bidfloor, with two decimals, and

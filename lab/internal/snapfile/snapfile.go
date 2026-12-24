@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,8 @@ const (
 	suffix      = ".pb.zst"
 	// Keep is how many snapshots stay.
 	Keep = 10
+	// tempPrefix marks the temporary files of this writer.
+	tempPrefix = ".lab-tmp-"
 	// maxBytes limits a snapshot before and after unpacking.
 	maxBytes = 512 << 20
 )
@@ -62,6 +65,9 @@ func Publish(root string, snap *dspv1.Snapshot) (Pointer, error) {
 		return Pointer{}, fmt.Errorf("snapfile: lock: %w", err)
 	}
 	defer unlock()
+	if err := removeLeftovers(folder); err != nil {
+		return Pointer{}, fmt.Errorf("snapfile: files of a killed writer: %w", err)
+	}
 
 	old, err := readPointer(root)
 	switch {
@@ -163,10 +169,31 @@ func readPointer(root string) (Pointer, error) {
 	return p, nil
 }
 
+// leftover is a temporary name of write: the mark, the file it was for and the
+// digits of os.CreateTemp.
+var leftover = regexp.MustCompile(`^` + regexp.QuoteMeta(tempPrefix) +
+	`(current\.json|[0-9]+\.pb\.zst)\.[0-9]+$`)
+
+// removeLeftovers deletes what a killed writer left. Call it under the lock:
+// then nobody writes these files. Names of others stay.
+func removeLeftovers(folder string) error {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, e := range entries {
+		if e.Type().IsRegular() && leftover.MatchString(e.Name()) {
+			failed = append(failed, os.Remove(filepath.Join(folder, e.Name())))
+		}
+	}
+	return errors.Join(failed...)
+}
+
 // write puts data under name: a temporary file, fsync, rename, fsync of the
 // folder.
 func write(folder, name string, data []byte) (err error) {
-	f, err := os.CreateTemp(folder, "."+name+".tmp-*")
+	f, err := os.CreateTemp(folder, tempPrefix+name+".*")
 	if err != nil {
 		return err
 	}

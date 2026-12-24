@@ -244,7 +244,7 @@ func TestCampaigns(t *testing.T) {
 		}
 		values[c.Goal] = append(values[c.Goal], value)
 		if c.Id != uint32(i+1) || c.AdvertiserId == 0 || int(c.AdvertiserId) > w.set.Advertisers ||
-			c.Timezone != w.set.Timezone(c.AdvertiserId) || c.MaxBidMicros <= 0 || c.MaxBidMicros > limit ||
+			c.Timezone != w.set.Timezone(c.AdvertiserId) || c.Version != 1 || c.MaxBidMicros != bid(t, w.m, c.Id, limit) ||
 			!c.Active || c.DailyBudgetMicros != choices.NoBudgetMicros || c.TotalBudgetMicros != 0 ||
 			c.EndsMs != 0 || c.FreqCount != 0 || len(c.Creatives) == 0 ||
 			len(c.Targeting.SegmentsAny)+len(c.Targeting.SegmentsNone) != 0 {
@@ -279,6 +279,40 @@ func TestCampaigns(t *testing.T) {
 		if math.Abs(median/tr.CampaignValueCPM.Median-1) > 0.03 {
 			t.Errorf("%v: median value %.3f, want %v", goal, median, tr.CampaignValueCPM.Median)
 		}
+	}
+}
+
+// bid is min(5 * value, limit).
+func bid(t *testing.T, m *market.Model, campaign uint32, limit int64) int64 {
+	t.Helper()
+	value, err := m.CampaignValue(campaign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return min(5*value, limit)
+}
+
+func TestMaxBidLimit(t *testing.T) {
+	w := build(t, 2000)
+	const limit = 60_000 // between 5 values of campaigns
+	set, err := Generate(w.m, w.run.Exchanges, 2000, 10, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capped := 0
+	for _, c := range set.Campaigns {
+		if c.MaxBidMicros != bid(t, w.m, c.Id, limit) {
+			t.Fatalf("campaign %d: max_bid %d", c.Id, c.MaxBidMicros)
+		}
+		if c.MaxBidMicros == limit {
+			capped++
+		}
+	}
+	if capped == 0 || capped == len(set.Campaigns) {
+		t.Errorf("%d of %d are capped", capped, len(set.Campaigns))
+	}
+	if maxBid(math.MaxInt64/2, limit) != limit {
+		t.Error("max_bid of a huge value overflows")
 	}
 }
 

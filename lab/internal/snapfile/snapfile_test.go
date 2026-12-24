@@ -110,7 +110,7 @@ func TestPointerChangesLast(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.Contains(e.Name(), "tmp") {
+		if strings.Contains(e.Name(), "tmp-") {
 			t.Errorf("left %s", e.Name())
 		}
 	}
@@ -152,6 +152,50 @@ func TestReadWhileWriting(t *testing.T) {
 			}
 			return
 		default:
+		}
+	}
+}
+
+// The next write removes the temporary files of a killed writer and no others.
+func TestRemovesLeftovers(t *testing.T) {
+	root := t.TempDir()
+	folder := filepath.Join(root, "snapshots")
+	publish(t, root, 1, 1)
+
+	// A killed writer: the file is written and never renamed.
+	var left string
+	t.Cleanup(func() { rename = os.Rename })
+	rename = func(from, _ string) error {
+		data, err := os.ReadFile(from)
+		left = filepath.Join(folder, filepath.Base(from))
+		return errors.Join(err, errors.New("killed"), os.WriteFile(left+"0", data, 0o600))
+	}
+	if _, err := Publish(root, snapshot(2, 1)); err == nil {
+		t.Fatal("no error")
+	}
+	rename = os.Rename
+	ours := []string{filepath.Base(left) + "0", tempPrefix + "current.json.123"}
+	others := []string{
+		".current.json.tmp-123", ".2.pb.zst.tmp-9", ".tmp-7", "notes.txt",
+		tempPrefix + "notes.txt.1", tempPrefix + "2.pb.zst.bak", "x" + tempPrefix + "current.json.1",
+	}
+	for _, name := range append(others, ours[1]) {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(folder, ours[0])); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, root, 3, 1)
+	for _, name := range ours {
+		if _, err := os.Stat(filepath.Join(folder, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s stays: %v", name, err)
+		}
+	}
+	for _, name := range others {
+		if _, err := os.Stat(filepath.Join(folder, name)); err != nil {
+			t.Errorf("%s is removed: %v", name, err)
 		}
 	}
 }

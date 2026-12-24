@@ -29,7 +29,7 @@ type Sampler struct {
 func (m *Model) Sampler() *Sampler {
 	w := make([]float64, m.t.Users)
 	for i := range w {
-		r := rng.New("activity", m.t.Seed, uint64(i))
+		r := rng.New(rng.Activity, m.t.Seed, uint64(i))
 		w[i] = lognormal(&r, 1, m.t.UserActivitySigma)
 	}
 	return &Sampler{m: m, users: newCDF(w)}
@@ -40,9 +40,9 @@ func (m *Model) Sampler() *Sampler {
 // the type of the auction to the visit. The size is one of Sizes.
 func (s *Sampler) Visit(i uint64, device func(code int, r *rng.R) (os, language string)) Visit {
 	m := s.m
-	r := rng.New("visit", m.t.Seed, i)
+	r := rng.New(rng.Visit, m.t.Seed, i)
 	v := Visit{User: uint32(s.users.pick(uniform(&r)))}
-	u := rng.New("user", m.t.Seed, uint64(v.User))
+	u := rng.New(rng.User, m.t.Seed, uint64(v.User))
 	v.Region = uint16(m.regions.pick(uniform(&u)))
 	v.Device = uint8(m.devices[m.devCDF.pick(uniform(&u))])
 	v.Known = uniform(&u) < m.t.UserKnownShare
@@ -62,7 +62,7 @@ func Chance(r *rng.R, p float64) bool { return uniform(r) < p }
 
 // UserID is the 16 bytes of user.buyeruid of a user, in hex.
 func (m *Model) UserID(user uint32) string {
-	r := rng.New("user id", m.t.Seed, uint64(user))
+	r := rng.New(rng.UserID, m.t.Seed, uint64(user))
 	var id [16]byte
 	binary.BigEndian.PutUint64(id[:8], r.Uint64())
 	binary.BigEndian.PutUint64(id[8:], r.Uint64())

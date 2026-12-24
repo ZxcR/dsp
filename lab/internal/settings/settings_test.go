@@ -71,6 +71,16 @@ func TestMistakesNameTheKey(t *testing.T) {
 		{"exchange unknown", "exchanges.yaml", "qps_limit: 0", "qps_limit: 0\n    color: red", "exchanges[0].color: unknown key"},
 		{"exchange missing", "exchanges.yaml", "    sends_burl: true", "    #", "exchanges[0].sends_burl: missing key"},
 		{"exchange value", "exchanges.yaml", "id: 2", "id: 1", "exchanges[1].id"},
+		{"competitor sigma", "traffic.yaml", "sigma: 0.7, domain_sigma", "sigma: 20, domain_sigma", "competitor_cpm.sigma"},
+		{"competitor domain sigma", "traffic.yaml", "domain_sigma: 0.3", "domain_sigma: 20", "competitor_cpm.domain_sigma"},
+		{"competitor median", "traffic.yaml", "{median: 35,", "{median: 1e16,", "competitor_cpm.median"},
+		{"value median", "traffic.yaml", "{median: 14,", "{median: 1e16,", "campaign_value_cpm.median"},
+		{"floor median", "traffic.yaml", "{median: 15,", "{median: 1e16,", "floor_cpm.median"},
+		{"tiny ctr", "traffic.yaml", "base_ctr: 0.005", "base_ctr: 1e-17", "base_ctr"},
+		{"tiny cvr", "traffic.yaml", "base_cvr: 0.02", "base_cvr: 1e-17", "base_cvr"},
+		{"endless delay", "traffic.yaml", "{median: 1200,", "{median: 1e18,", "render_delay_ms.median"},
+		{"no effect of a section", "scenarios.yaml", "budget.bid_exp_s: 5", "kafka.retention_bytes: 5", "settings.kafka.retention_bytes: unknown key"},
+		{"scenario seed typo", "scenarios.yaml", "budget.bid_exp_s: 5", "seed.campaign: 5", "settings.seed.campaign: unknown key"},
 		{"default missing", "default.yaml", "  global_max_bid_micros:", "  renamed:", "bidder.global_max_bid_micros: missing key"},
 		{"default type", "default.yaml", "open_window_s: 70", "open_window_s: soon", "budget.open_window_s"},
 		{"default zero", "default.yaml", "bid_exp_s: 60", "bid_exp_s: 0", "budget.bid_exp_s"},
@@ -146,12 +156,59 @@ func TestSets(t *testing.T) {
 		"budget.open_window_s=-1":   "budget.open_window_s",
 		"duration.x=1":              "duration",
 		"budgets.demand_factor=1.5": "demand_factor",
+		"kafka.retention_bytes=1":   "kafka.retention_bytes: unknown key",
+		"kafka.partitions.events=1": "kafka.partitions.events: unknown key",
+		"goals.rps_after_stage_5=1": "goals.rps_after_stage_5: unknown key",
+		"replicas.bidder=1":         "replicas.bidder: unknown key",
+		"seed.profiles=10":          "seed.profiles",
+		"seed.campaign=10":          "seed.campaign: unknown key",
+		"seed.campaigns=0":          "seed.campaigns",
+		"seed.campaigns=many":       "seed.campaigns",
 	} {
 		if _, err := f.Resolve("steady", []string{set}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("--set %s: %v, want %q", set, err, want)
 		}
 	}
 	if _, err := f.Resolve("stead", nil); err == nil || !strings.Contains(err.Error(), "stead") {
+		t.Error(err)
+	}
+}
+
+// seed.* of a scenario and of --set changes Keys.Seed and goes to no service.
+func TestSeedSettings(t *testing.T) {
+	f := load(t)
+	run, err := f.Resolve("steady", []string{"seed.campaigns=10", "seed.advertisers=3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *run.Keys.Seed != (Seed{Advertisers: 3, Campaigns: 10, Profiles: 1000000}) || len(run.Services) != 0 {
+		t.Errorf("%+v %v", run.Keys.Seed, run.Services)
+	}
+	dir := configs(t, "scenarios.yaml", "budget.bid_exp_s: 5", "seed.campaigns: 7, budget.bid_exp_s: 5")
+	g, err := Load(dir, "laptop", []string{"DSP_SEED_CAMPAIGNS=8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scenario string
+		sets     []string
+		want     int
+	}{{"steady", nil, 8}, {"day", nil, 7}, {"day", []string{"seed.campaigns=9"}, 9}} {
+		run, err := g.Resolve(tc.scenario, tc.sets)
+		if err != nil || run.Keys.Seed.Campaigns != tc.want || run.Services["seed.campaigns"] != "" {
+			t.Errorf("%s %v: %v %+v", tc.scenario, tc.sets, err, run)
+		}
+	}
+	// A typo in a variable is not silent.
+	_, err = Load(repoConfigs, "laptop", []string{"DSP_SEED_CAMPAIGN=10"})
+	if err == nil || !strings.Contains(err.Error(), "DSP_SEED_CAMPAIGN:") || strings.Contains(err.Error(), "10") {
+		t.Error(err)
+	}
+	plain, err := Load(repoConfigs, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plain.Resolve("", []string{"seed.campaigns=10"}); err == nil || !strings.Contains(err.Error(), "seed.campaigns") {
 		t.Error(err)
 	}
 }

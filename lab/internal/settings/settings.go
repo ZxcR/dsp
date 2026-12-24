@@ -90,6 +90,9 @@ func Load(dir, profile string, environ []string) (*Files, error) {
 		return nil, fmt.Errorf("%s: %w", exchangesFile, err)
 	}
 	f.exchanges = list.Exchanges
+	if err := checkSeedVariables(environ); err != nil {
+		return nil, err
+	}
 
 	if _, err := f.Resolve("", nil); err != nil {
 		return nil, err
@@ -116,10 +119,12 @@ func (f *Files) Scenarios() []string {
 //	a key of the scenario     load.rps=2000, limits.p99_ms_max=20
 //	a key of traffic.yaml     market.base_ctr=0.02
 //	a key of default.yaml     bidder.debug_delay_ms=200
+//	a size of the profile     seed.campaigns=1000
 //
-// The empty name means no scenario. Keys of default.yaml that lab does not read
-// are not checked here: the service that reads them rejects an unknown one at
-// start.
+// The empty name means no scenario. A key that would change nothing is refused:
+// of a section no service reads in a run, and seed.profiles before stage 5.
+// Keys of a service that lab does not read are not checked here: the service
+// rejects an unknown one at start.
 func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 	var scenario *yaml.Node
 	if name != "" {
@@ -133,6 +138,7 @@ func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 		}
 	}
 	var marketSets, serviceSets []override
+	seedSets := map[string]string{}
 	for _, set := range sets {
 		o, err := parseSet(set)
 		if err != nil {
@@ -149,6 +155,12 @@ func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 			if err := yamlstrict.Set(scenario, o.path, o.value); err != nil {
 				return nil, fmt.Errorf("--set %s: %w", o.key(), err)
 			}
+		case head == "seed":
+			text, err := f.seedSetting(o.key(), o.value)
+			if err != nil {
+				return nil, fmt.Errorf("--set %w", err)
+			}
+			seedSets[o.key()] = text
 		case f.isSetting(o.key()):
 			serviceSets = append(serviceSets, o)
 		default:
@@ -158,11 +170,13 @@ func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 
 	run := &Run{Exchanges: slices.Clone(f.exchanges), Services: map[string]string{}}
 	traffic := yamlstrict.Clone(f.traffic)
+	scenarioSeed := map[string]string{}
 	if scenario != nil {
-		if err := run.scenario(f, name, scenario, traffic); err != nil {
+		if err := run.scenario(f, name, scenario, traffic, scenarioSeed); err != nil {
 			return nil, fmt.Errorf("%s: %w", scenariosFile, err)
 		}
 	}
+	maps.Copy(scenarioSeed, seedSets) // --set is after the scenario
 	for _, o := range marketSets {
 		if err := yamlstrict.Set(traffic, o.path, o.value); err != nil {
 			return nil, fmt.Errorf("--set market.%s: %w", o.key(), err)
@@ -186,7 +200,7 @@ func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 	if err := checkTraffic(&run.Traffic); err != nil {
 		return nil, fmt.Errorf("%s: %w", where, err)
 	}
-	keys, err := f.keys(run.Services)
+	keys, err := f.keys(run.Services, scenarioSeed)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +210,7 @@ func (f *Files) Resolve(name string, sets []string) (*Run, error) {
 
 // scenario decodes the node of a scenario into the run and applies its market
 // and settings.
-func (run *Run) scenario(f *Files, name string, node, traffic *yaml.Node) error {
+func (run *Run) scenario(f *Files, name string, node, traffic *yaml.Node, seed map[string]string) error {
 	s := &Scenario{TimeScale: 1}
 	if err := yamlstrict.Decode(node, name, s); err != nil {
 		return err
@@ -221,10 +235,18 @@ func (run *Run) scenario(f *Files, name string, node, traffic *yaml.Node) error 
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(s.Settings)) {
+		value := s.Settings[key]
+		if strings.HasPrefix(key, "seed.") {
+			text, err := f.seedSetting(key, &value)
+			if err != nil {
+				return fmt.Errorf("%s.settings.%w", name, err)
+			}
+			seed[key] = text
+			continue
+		}
 		if !f.isSetting(key) {
 			return fmt.Errorf("%s.settings.%s: unknown key", name, key)
 		}
-		value := s.Settings[key]
 		text, err := textOf(&value)
 		if err != nil {
 			return fmt.Errorf("%s.settings.%s: %w", name, key, err)
@@ -235,8 +257,8 @@ func (run *Run) scenario(f *Files, name string, node, traffic *yaml.Node) error 
 }
 
 // keys reads what lab needs of default.yaml. The order of TZ 5: the file, the
-// profile, the variables; then what the scenario replaces.
-func (f *Files) keys(services map[string]string) (Keys, error) {
+// profile, the variables; then what the scenario and --set replace.
+func (f *Files) keys(services, seed map[string]string) (Keys, error) {
 	var k Keys
 	read := func(key string, out any) error {
 		section, name, _ := strings.Cut(key, ".")
@@ -286,10 +308,14 @@ func (f *Files) keys(services map[string]string) (Keys, error) {
 		return k, nil
 	}
 	node = yamlstrict.Clone(node)
-	for _, name := range []string{"advertisers", "campaigns", "profiles"} {
-		if text, ok := f.lookup(EnvName("seed." + name)); ok {
+	for _, name := range seedNames {
+		text, ok := f.lookup(EnvName("seed." + name))
+		if set, replaced := seed["seed."+name]; replaced {
+			text, ok = set, true
+		}
+		if ok {
 			if err := yamlstrict.Set(node, []string{name}, scalar(text)); err != nil {
-				return Keys{}, fmt.Errorf("%s: %w", EnvName("seed."+name), err)
+				return Keys{}, fmt.Errorf("seed.%s: %w", name, err)
 			}
 		}
 	}
@@ -326,7 +352,41 @@ func (f *Files) lookup(name string) (string, bool) {
 // that a service reads.
 func (f *Files) isSetting(key string) bool {
 	section, name, ok := strings.Cut(key, ".")
-	return ok && name != "" && section != "lab" && yamlstrict.Get(f.defaults, section) != nil
+	return ok && name != "" && slices.Contains(serviceSections, section) && yamlstrict.Get(f.defaults, section) != nil
+}
+
+// seedNames are the keys of the section seed of a profile.
+var seedNames = []string{"advertisers", "campaigns", "profiles"}
+
+// seedSetting checks a replacement of a key of seed and returns its text. The
+// error starts with the key.
+func (f *Files) seedSetting(key string, value *yaml.Node) (string, error) {
+	switch {
+	case key == "seed.profiles":
+		return "", fmt.Errorf("%s: profiles are not created before stage 5", key)
+	case key != "seed.advertisers" && key != "seed.campaigns":
+		return "", fmt.Errorf("%s: unknown key", key)
+	case yamlstrict.Get(f.defaults, "seed") == nil:
+		return "", fmt.Errorf("%s: sizes of a seed need a profile", key)
+	}
+	text, err := textOf(value)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", key, err)
+	}
+	return text, nil
+}
+
+// checkSeedVariables rejects a misspelled DSP_SEED_ variable: it would change
+// nothing and say nothing. The error never quotes a value.
+func checkSeedVariables(environ []string) error {
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		known := slices.ContainsFunc(seedNames, func(n string) bool { return name == EnvName("seed."+n) })
+		if strings.HasPrefix(name, EnvName("seed.")) && !known {
+			return fmt.Errorf("%s: unknown variable", name)
+		}
+	}
+	return nil
 }
 
 type override struct {

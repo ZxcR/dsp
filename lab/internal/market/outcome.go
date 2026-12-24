@@ -24,7 +24,7 @@ type Outcome struct {
 // business hour.
 func (m *Model) Outcome(a Attrs, campaign uint32, hour int, seq uint64) Outcome {
 	o := Outcome{CTR: m.CTR(a, campaign, hour, seq), CVR: m.CVR()}
-	r := rng.New("outcome", m.t.Seed, seq, uint64(campaign))
+	r := rng.New(rng.Outcome, m.t.Seed, seq, uint64(campaign))
 	o.Rendered = uniform(&r) < m.t.RenderShare
 	click, convert := uniform(&r) < o.CTR, uniform(&r) < o.CVR
 	o.Clicked = o.Rendered && click

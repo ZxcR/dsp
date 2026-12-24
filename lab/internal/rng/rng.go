@@ -8,7 +8,7 @@ type R struct{ state uint64 }
 
 // New returns the stream of the label and the keys, for example the seed and
 // the number of a request.
-func New(label string, keys ...uint64) R {
+func New(label Label, keys ...uint64) R {
 	h := uint64(0xcbf29ce484222325) // FNV-1a
 	for i := range len(label) {
 		h = (h ^ uint64(label[i])) * 0x100000001b3

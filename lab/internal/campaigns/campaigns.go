@@ -5,6 +5,7 @@ package campaigns
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -31,7 +32,7 @@ type Set struct {
 
 // Timezone is the timezone of an advertiser; its campaigns use the same.
 func (s *Set) Timezone(advertiser uint32) string {
-	r := rng.New("timezone", s.seed, uint64(advertiser))
+	r := rng.New(rng.Timezone, s.seed, uint64(advertiser))
 	return choices.Timezones[r.IntN(len(choices.Timezones))]
 }
 
@@ -51,28 +52,45 @@ func Generate(m *market.Model, exchanges []settings.Exchange, count, advertisers
 	for i := range count {
 		id := uint32(i + 1)
 		advertiser := uint32(1 + i%s.Advertisers)
-		r := rng.New("campaign", s.seed, uint64(id))
+		r := rng.New(rng.Campaign, s.seed, uint64(id))
 		c := &dspv1.Campaign{
 			Id: id, AdvertiserId: advertiser, Version: 1,
 			Timezone: s.Timezone(advertiser),
 		}
 
-		value := m.CampaignValue(id)
+		value, err := m.CampaignValue(id)
+		if err != nil {
+			return nil, fmt.Errorf("campaigns: value of %d: %w", id, err)
+		}
 		switch p := r.IntN(100); {
 		case p < choices.GoalCPMPercent:
-			c.Goal, c.GoalPriceMicros = dspv1.Goal_GOAL_CPM, m.GoalPriceCPM(value)
+			c.Goal = dspv1.Goal_GOAL_CPM
+			c.GoalPriceMicros, err = m.GoalPriceCPM(value)
 		case p < choices.GoalCPMPercent+choices.GoalCPCPercent:
-			c.Goal, c.GoalPriceMicros = dspv1.Goal_GOAL_CPC, m.GoalPriceCPC(value)
+			c.Goal = dspv1.Goal_GOAL_CPC
+			c.GoalPriceMicros, err = m.GoalPriceCPC(value)
 		default:
-			c.Goal, c.GoalPriceMicros = dspv1.Goal_GOAL_CPA, m.GoalPriceCPA(value)
+			c.Goal = dspv1.Goal_GOAL_CPA
+			c.GoalPriceMicros, err = m.GoalPriceCPA(value)
 		}
-		c.MaxBidMicros = min(value*choices.MaxBidValueFactor, maxBidLimit)
+		if err != nil {
+			return nil, fmt.Errorf("campaigns: goal price of %d: %w", id, err)
+		}
+		c.MaxBidMicros = maxBid(value, maxBidLimit)
 
 		c.Creatives = creatives(m, &r, id, advertiser)
 		c.Targeting = targeting(m, &r, exchangeIDs)
 		s.Campaigns[i] = c
 	}
 	return s, nil
+}
+
+// maxBid is min(value * MaxBidValueFactor, limit) without overflow.
+func maxBid(value, limit int64) int64 {
+	if value > limit/choices.MaxBidValueFactor {
+		return limit
+	}
+	return value * choices.MaxBidValueFactor
 }
 
 func creatives(m *market.Model, r *rng.R, campaign, advertiser uint32) []*dspv1.Creative {
@@ -259,7 +277,7 @@ func (s *Set) activeSet(n int) []bool {
 	}
 	order := make([]ranked, len(s.Campaigns))
 	for i := range order {
-		r := rng.New("active", s.seed, uint64(i))
+		r := rng.New(rng.Active, s.seed, uint64(i))
 		order[i] = ranked{r.Uint64(), i}
 	}
 	slices.SortFunc(order, func(a, b ranked) int { return cmp.Compare(a.rank, b.rank) })
