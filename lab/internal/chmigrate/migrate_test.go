@@ -246,8 +246,56 @@ func TestSecondRunWaits(t *testing.T) {
 	}
 }
 
-// A holder that is alive is never called dead, however long it works.
-func TestWaitForALiveHolderEnds(t *testing.T) {
+// A holder that is alive is never called dead, however long it works: the other
+// run still waits after several staleAfter.
+func TestLiveHolderIsNotDead(t *testing.T) {
+	admin := server(t)
+	holding, release := make(chan struct{}), make(chan struct{})
+	first := newRunner(&messages{})
+	first.beforeStatement = func(_ migration, statement int) {
+		if statement == 1 {
+			close(holding)
+			<-release
+		}
+	}
+	errFirst := make(chan error, 1)
+	go func() { errFirst <- run(t.Context(), labConfig(), files(twoTables), first) }()
+	select {
+	case <-holding:
+	case err := <-errFirst:
+		t.Fatal(err)
+	}
+	log := &messages{watch: "waiting for the lock", seen: make(chan struct{})}
+	seen := log.seen
+	second := newRunner(log)
+	second.limits.staleAfter = 4 * time.Second
+	errSecond := make(chan error, 1)
+	go func() { errSecond <- run(t.Context(), labConfig(), files(twoTables), second) }()
+	select {
+	case <-seen:
+	case err := <-errSecond:
+		t.Fatalf("the second run did not wait: %v", err)
+	}
+	// The server counts the time, about 6 seconds, and the second run polls
+	// all of it.
+	exec1(t, admin, "SELECT sleepEachRow(1) FROM numbers(6) SETTINGS max_block_size = 1")
+	select {
+	case err := <-errSecond:
+		t.Fatalf("the second run stopped waiting: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-errFirst; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errSecond; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lockWait ends the wait with a deadline. How far a slow server lets the second
+// run get in this time is not known, so only that is asked of every outcome.
+func TestWaitForTheLockEnds(t *testing.T) {
 	server(t)
 	holding, release := make(chan struct{}), make(chan struct{})
 	first := newRunner(&messages{})
@@ -264,13 +312,16 @@ func TestWaitForALiveHolderEnds(t *testing.T) {
 	case err := <-errFirst:
 		t.Fatal(err)
 	}
-	second := newRunner(&messages{})
-	second.limits.lockWait, second.limits.staleAfter = 6*time.Second, 3*time.Second
+	log := &messages{}
+	second := newRunner(log)
+	second.limits.lockWait = 2 * time.Second // below staleAfter
 	err := run(t.Context(), labConfig(), files(twoTables), second)
 	close(release)
-	wantError(t, err, "still running")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("not a deadline: %v", err)
+	}
+	if strings.Contains(log.all.String(), "waiting for the lock") {
+		wantError(t, err, "still running")
 	}
 	if err := <-errFirst; err != nil {
 		t.Fatal(err)

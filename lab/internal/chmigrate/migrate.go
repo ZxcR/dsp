@@ -268,12 +268,21 @@ func (r *runner) applyOne(ctx context.Context, m migration, lock *lock) error {
 
 // ended is the reason why ctx ended the query that returned err, or nil. The
 // driver sets the deadline of ctx on the socket, which may fire a moment before
-// ctx itself does.
+// ctx itself does. A timeout of the socket before the deadline is the time limit
+// of the connection, not the end of ctx.
 func ended(ctx context.Context, err error) error {
-	if ctx.Err() == nil && errors.Is(err, os.ErrDeadlineExceeded) {
-		return context.DeadlineExceeded
+	if reason := ctx.Err(); reason != nil {
+		return reason
 	}
-	return ctx.Err()
+	deadline, ok := ctx.Deadline()
+	if !ok || !errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil
+	}
+	// A context made with a deadline that has passed is done at once, any other
+	// is not: this asks whether it has passed.
+	passed, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return passed.Err()
 }
 
 // redacted hides a secret in the text of an error and keeps errors.Is working.
