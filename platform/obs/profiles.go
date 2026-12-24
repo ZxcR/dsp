@@ -16,10 +16,11 @@ import (
 const (
 	profilePeriod  = 15 * time.Second // one upload of each profile
 	profileTimeout = 5 * time.Second  // of one request to Pyroscope
-	// profileStopGrace is how long the last uploads may take when the program
-	// stops.
-	profileStopGrace = 2 * time.Second
 )
+
+// profileStopGrace is how long the last uploads may take when the program
+// stops. A variable so that a test does not depend on the speed of the machine.
+var profileStopGrace = 2 * time.Second
 
 // startProfiles sends CPU and memory profiles to app.Config.Obs.PyroscopeURL
 // until stop is called. Without the address it does nothing. No failure of

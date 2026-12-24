@@ -44,3 +44,15 @@ func (t *Throttle) Error(msg string, args ...any) {
 	}
 	t.log.Error(msg, append(args[:len(args):len(args)], "suppressed", m.skipped.Swap(0))...)
 }
+
+// Flush writes, for each message with calls skipped since its last record, how
+// many there were, in a record marked "at_stop". Without it the end of the last
+// burst is never reported. Call it when the program stops.
+func (t *Throttle) Flush() {
+	t.messages.Range(func(msg, v any) bool {
+		if n := v.(*throttled).skipped.Swap(0); n > 0 {
+			t.log.Error(msg.(string), "suppressed", n, "at_stop", true)
+		}
+		return true
+	})
+}

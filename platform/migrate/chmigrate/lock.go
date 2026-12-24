@@ -47,7 +47,7 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 	ticker := time.NewTicker(r.limits.lockPoll)
 	defer ticker.Stop()
 	waiting := false
-	gaveUp := func(why error) error {
+	gaveUp := func(why error) error { // why holds the error of the query, if one failed
 		return fmt.Errorf("gave up waiting for the lock %s, another migrate is still running: %w",
 			r.lockTable, why)
 	}
@@ -64,7 +64,7 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 			why := ended(ctx, err)
 			(&lock{r: r, owner: owner, stop: func() {}, done: done}).release(ctx)
 			if waiting && why != nil {
-				return nil, gaveUp(why)
+				return nil, gaveUp(errors.Join(err, why))
 			}
 			return nil, fmt.Errorf("take the lock %s: %w", r.lockTable, errors.Join(err, why))
 		}
@@ -75,7 +75,7 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 		case err != nil:
 			why := ended(ctx, err)
 			if waiting && why != nil {
-				return nil, gaveUp(why)
+				return nil, gaveUp(errors.Join(err, why))
 			}
 			return nil, errors.Join(err, why)
 		case silence > r.limits.staleAfter:

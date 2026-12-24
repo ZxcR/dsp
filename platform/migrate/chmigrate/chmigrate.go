@@ -211,8 +211,18 @@ FROM `+r.journal+` GROUP BY version, name, checksum ORDER BY version, name, chec
 	return records, nil
 }
 
-func (r *runner) apply(ctx context.Context, files []parsed, all []migrate.File, lock *lock) error {
-	err := r.conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS `+r.journal+` (
+// apply runs the pending migrations with the lock held. Its error says so if
+// the end of ctx is what interrupted it, at whichever query that happened.
+func (r *runner) apply(ctx context.Context, files []parsed, all []migrate.File, lock *lock) (err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+		if why := ended(ctx, err); why != nil && !errors.Is(err, why) {
+			err = errors.Join(err, why)
+		}
+	}()
+	err = r.conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS `+r.journal+` (
     version    UInt32,
     name       String,
     checksum   String,        -- sha256 of the file
@@ -272,7 +282,7 @@ func (r *runner) applyOne(ctx context.Context, f parsed, lock *lock) error {
 		}
 		if err := r.conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("migration %s failed at statement %d of %d, the journal %s keeps the mark: %w",
-				f.Name, n, len(f.statements), r.journal, errors.Join(err, ended(ctx, err)))
+				f.Name, n, len(f.statements), r.journal, err)
 		}
 	}
 	return mark(len(f.statements), true)

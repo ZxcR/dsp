@@ -190,7 +190,9 @@ func serve(ctx context.Context, listener net.Listener, service string, app *App,
 				served = nil
 			}
 		}
-		if errors.Is(workErr, context.Canceled) {
+		// Only the bare error: one that wraps or joins it also carries a
+		// failure of the draining.
+		if workErr == context.Canceled {
 			workErr = nil
 		}
 	}
@@ -212,6 +214,7 @@ func serve(ctx context.Context, listener net.Listener, service string, app *App,
 	// After the server: a CPU profile request would block the profiler.
 	stopProfiles()
 	app.stopTrace()
+	app.Errors.Flush()
 
 	if err := errors.Join(workErr, serverErr); err != nil {
 		return err

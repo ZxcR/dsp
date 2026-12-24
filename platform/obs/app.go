@@ -36,7 +36,9 @@ type App struct {
 //
 // ctx is already canceled when draining begins: calls that drain need a context
 // of their own, for example context.WithTimeout(context.WithoutCancel(ctx), d).
-// Nothing here bounds the draining.
+// Nothing here bounds the draining. After the stop, returning exactly
+// context.Canceled is a success; any other error, also one that wraps it, is a
+// failure.
 type Work func(ctx context.Context, app *App) error
 
 var errWorkReturned = errors.New("the program stopped before it was asked to")

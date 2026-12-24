@@ -178,6 +178,9 @@ func TestLockQueryEnded(t *testing.T) {
 				if l != nil || !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)
 				}
+				if !errors.Is(err, tc.fail) {
+					t.Errorf("the error of the query is lost: %v", err)
+				}
 				if tc.never != nil && errors.Is(err, tc.never) {
 					t.Errorf("%v must not be %v", err, tc.never)
 				}
@@ -226,6 +229,60 @@ func TestLockSocketDeadline(t *testing.T) {
 				t.Fatalf("got %v", err)
 			}
 			wantStillRunning(t, err, q.waiting)
+		})
+	}
+}
+
+// expiringConn expires ctx ahead of its at-th query.
+type expiringConn struct {
+	driver.Conn
+	ctx       *socketOnly
+	calls, at int
+}
+
+func (c *expiringConn) count() {
+	if c.calls++; c.calls == c.at {
+		c.ctx.expire()
+	}
+}
+
+func (c *expiringConn) Exec(ctx context.Context, query string, args ...any) error {
+	c.count()
+	return c.Conn.Exec(ctx, query, args...)
+}
+
+func (c *expiringConn) Query(ctx context.Context, query string, args ...any) (driver.Rows, error) {
+	c.count()
+	return c.Conn.Query(ctx, query, args...)
+}
+
+// The time of the run may end at any query of apply.
+func TestTimeLimitAtEveryQuery(t *testing.T) {
+	conn := server(t)
+	files, all, err := load(sqlFiles(map[string]string{"0001_a.sql": "CREATE TABLE analytics.a (x Int8) ENGINE = Memory;"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := []string{
+		"create the journal", "read the journal", "check the lock",
+		"mark the start", "statement", "mark the end",
+	}
+	for i, name := range queries {
+		t.Run(name, func(t *testing.T) {
+			run1(t, conn, "DROP DATABASE IF EXISTS analytics SYNC")
+			run1(t, conn, "CREATE DATABASE analytics")
+			run1(t, conn, "CREATE TABLE analytics.migration_lock (at DateTime64(3, 'UTC')) ENGINE = Memory COMMENT 'me'")
+			ctx := newSocketOnly(t.Context())
+			expiring := &expiringConn{Conn: connect(t, "analytics", analyticsPassword), ctx: ctx, at: i + 1}
+			r := testRunner(expiring, testLimits())
+			r.journal = "analytics." + journalName
+			err := r.apply(ctx, files, all, &lock{r: r, owner: "me"})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got %v", err)
+			}
+			if expiring.calls != i+1 {
+				t.Errorf("%d queries, want to stop at the %d-th", expiring.calls, i+1)
+			}
 		})
 	}
 }

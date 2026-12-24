@@ -3,7 +3,9 @@ package obs
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -250,5 +252,197 @@ func TestProgramWithoutWorkShowsNotReadyOnStop(t *testing.T) {
 	waitLine(t, lines, "stopped")
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Only the bare context.Canceled is a clean stop: an error that merely holds it
+// also carries a failure of the draining.
+func TestErrorsOfDrainingAreNotSwallowed(t *testing.T) {
+	flush := errors.New("leases were not returned")
+	for name, result := range map[string]func(context.Context) error{
+		"wrapped": func(ctx context.Context) error { return fmt.Errorf("sync leases: %w", ctx.Err()) },
+		"joined":  func(ctx context.Context) error { return errors.Join(ctx.Err(), flush) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var returned error
+			_, stop, done := startWork(t, func(ctx context.Context, _ *App) error {
+				<-ctx.Done()
+				returned = result(ctx)
+				return returned
+			})
+			stop()
+			if err := <-done; err == nil || !errors.Is(err, returned) {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
+}
+
+// What the limiter skipped last is written when the program stops.
+func TestSkippedErrorsAreWrittenOnStop(t *testing.T) {
+	var log syncBuffer
+	err := RunWith(t.Context(), "tracker", testEnv(), &log, func(_ context.Context, app *App) error {
+		for range 1000 {
+			app.Errors.Error("profile read failed")
+		}
+		return errors.New("done")
+	})
+	if err == nil {
+		t.Fatal("want the error of the work")
+	}
+	calls := 0
+	for line := range strings.Lines(log.String()) {
+		var r struct {
+			Msg        string `json:"msg"`
+			Suppressed int    `json:"suppressed"`
+			AtStop     bool   `json:"at_stop"`
+		}
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Msg == "profile read failed" {
+			calls += r.Suppressed
+			if !r.AtStop {
+				calls++
+			}
+		}
+	}
+	if calls != 1000 {
+		t.Errorf("the log accounts for %d calls of 1000:\n%s", calls, log.String())
+	}
+}
+
+func TestProgramSendsProfiles(t *testing.T) {
+	was := profileStopGrace
+	profileStopGrace = time.Minute // whatever the speed of the machine
+	defer func() { profileStopGrace = was }()
+	address, uploads := fakePyroscope(t, http.StatusOK)
+
+	_, stop, done := startWork(t, func(ctx context.Context, _ *App) error {
+		<-ctx.Done()
+		return nil
+	}, "DSP_OBS_PYROSCOPE_URL="+address)
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	all := drain(uploads)
+	if len(all) == 0 || !strings.Contains(all[0].name, "service=tracker") {
+		t.Errorf("uploads: %+v", all)
+	}
+}
+
+// A request that lasts, such as a CPU profile, is interrupted by the stop and
+// does not run into the time limit of the shutdown.
+func TestStopInterruptsLongAdminRequest(t *testing.T) {
+	var log syncBuffer
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, listener, "tracker", testApp(t, &log), func(ctx context.Context, _ *App) error {
+			<-ctx.Done()
+			return nil
+		})
+	}()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		"http://"+listener.Addr().String()+"/debug/pprof/profile?seconds=600", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		resp, err := keepAliveLess().Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	waitCPUProfile(t)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-answered
+	if strings.Contains(log.String(), "closing unfinished admin requests") {
+		t.Errorf("the shutdown waited for the request:\n%s", log.String())
+	}
+}
+
+// A process has one trace recorder, so a program must stop its own.
+func TestProgramStopsItsTraceRecorder(t *testing.T) {
+	_, stop, done := startWork(t, func(ctx context.Context, app *App) error {
+		if err := app.EnableTrace(); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return nil
+	})
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	next := testApp(t, io.Discard)
+	defer next.stopTrace()
+	if err := next.EnableTrace(); err != nil {
+		t.Errorf("the recorder is still running: %v", err)
+	}
+}
+
+// The second signal kills a program whose draining is too long.
+func TestSecondSignalKills(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0])
+	cmd.Env = append(testEnv(), helperEnv+"=work")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := cmd.StdinPipe() // stays open: the draining never ends
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdin.Close() }()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(out)
+	startedAddr(t, lines)
+	waitLine(t, lines, "working")
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitLine(t, lines, "stopping")
+
+	exited := make(chan error, 1)
+	go func() {
+		for lines.Scan() {
+			continue
+		}
+		exited <- cmd.Wait()
+	}()
+	// The program restores the default action of the signal shortly after the
+	// first one, and nothing outside shows when: send it until the process dies.
+	again := time.NewTicker(10 * time.Millisecond)
+	defer again.Stop()
+	giveUp := time.After(30 * time.Second)
+	for {
+		select {
+		case err := <-exited:
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+				t.Errorf("exit: %v, want death by SIGTERM", err)
+			}
+			return
+		case <-again.C:
+			_ = cmd.Process.Signal(syscall.SIGTERM) // fails once it is gone
+		case <-giveUp:
+			_ = cmd.Process.Kill()
+			t.Fatalf("the program ignores the second signal; after the kill: %v", <-exited)
+		}
 	}
 }

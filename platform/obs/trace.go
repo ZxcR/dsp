@@ -13,8 +13,10 @@ const TracePath = "/debug/flightrecorder"
 
 const (
 	traceMinAge = 5 * time.Second
-	// traceMaxBytes bounds the memory of the recorder. It wins over
-	// traceMinAge: under a very high load the window is shorter.
+	// traceMaxBytes is the size of the window the recorder aims at. The runtime
+	// takes it as a hint: neither the memory nor a snapshot is strictly bounded
+	// by it. It wins over traceMinAge: under a very high load the window is
+	// shorter.
 	traceMaxBytes = 64 << 20
 )
 
