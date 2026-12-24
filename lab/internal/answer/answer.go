@@ -95,6 +95,10 @@ var bidID = regexp.MustCompile(`^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$`)
 
 // Check reads a response. A 204 is a valid answer without a bid: the Bid is nil
 // and the reason is OK. The request has one impression, so one bid is allowed.
+//
+// An invalid answer gives its reason and, if the id, the price and the campaign
+// of its first bid can be read, that Bid too: the row keeps it, so that the
+// failure can be looked up by bid_id. Only the reason says whether it counts.
 func Check(status int, body []byte, want *Expect) (*Bid, Reason) {
 	if status == http.StatusNoContent {
 		return nil, OK
@@ -106,70 +110,91 @@ func Check(status int, body []byte, want *Expect) (*Bid, Reason) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, BadBody
 	}
-	if r.ID != want.RequestID {
-		return nil, BadID
-	}
 	var bids []bid
 	for _, s := range r.SeatBid {
 		bids = append(bids, s.Bid...)
 	}
+	var read *Bid
+	if len(bids) > 0 {
+		read = readBid(&bids[0])
+	}
+	if reason := check(&r, bids, want); reason != OK {
+		return read, reason
+	}
+	return read, OK
+}
+
+// anyID is a bid_id that the table takes, a UUIDv7 or not.
+var anyID = regexp.MustCompile(`^([0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$`)
+
+// readBid is nil if the id, the price or the campaign cannot be read.
+func readBid(b *bid) *Bid {
+	campaign, errCampaign := strconv.ParseUint(b.CID, 10, 32)
+	micros, errPrice := money.MicrosFromAuctionPrice(string(b.Price))
+	if !anyID.MatchString(b.ID) || errCampaign != nil || errPrice != nil || micros <= 0 {
+		return nil
+	}
+	return &Bid{ID: b.ID, CampaignID: uint32(campaign), PriceMicros: micros}
+}
+
+func check(r *response, bids []bid, want *Expect) Reason {
+	if r.ID != want.RequestID {
+		return BadID
+	}
 	if len(bids) == 0 {
-		return nil, BadBody
+		return BadBody
 	}
 	if len(bids) > 1 {
-		return nil, BadImp
+		return BadImp
 	}
 	b := &bids[0]
 	if r.Cur != want.Currency {
-		return nil, BadCurrency
+		return BadCurrency
 	}
 	if !bidID.MatchString(b.ID) {
-		return nil, BadBid
+		return BadBid
 	}
 	if b.ImpID != want.ImpID {
-		return nil, BadImp
+		return BadImp
 	}
 	campaign, err := strconv.ParseUint(b.CID, 10, 32)
 	if err != nil || campaign == 0 || campaign > uint64(want.Campaigns) {
-		return nil, BadCampaign
+		return BadCampaign
 	}
 	if b.CrID == "" {
-		return nil, BadCreative
+		return BadCreative
 	}
 	// The raw text of the number: a string, null or nothing is refused.
 	micros, err := money.MicrosFromAuctionPrice(string(b.Price))
 	if err != nil || micros <= 0 {
-		return nil, BadPrice
+		return BadPrice
 	}
-	if belowFloor(string(b.Price), want.FloorMicros) {
-		return nil, BelowFloor
+	// The raw number is compared exactly: rounding to micro-units would let a
+	// price just under the floor pass. platform/money has accepted it and it is
+	// not zero, so its exponent is small.
+	price, ok := new(big.Rat).SetString(string(b.Price))
+	// A price has up to 4 decimal places (TZ 5 and 6.1).
+	if !ok || !new(big.Rat).Mul(price, big.NewRat(10_000, 1)).IsInt() {
+		return BadPrice
+	}
+	if price.Cmp(big.NewRat(want.FloorMicros, 1000)) < 0 {
+		return BelowFloor
 	}
 	if want.Width == 0 || b.W != want.Width || b.H != want.Height {
-		return nil, BadSize
+		return BadSize
 	}
 	if reason := links(b, want.SendsBURL); reason != OK {
-		return nil, reason
+		return reason
 	}
 	if len(b.Adomain) == 0 || slices.Contains(b.Adomain, "") {
-		return nil, BadAdomain
+		return BadAdomain
 	}
 	for _, domain := range b.Adomain {
 		if slices.ContainsFunc(want.BlockedAdv, func(blocked string) bool { return strings.EqualFold(blocked, domain) }) {
-			return nil, Blocked
+			return Blocked
 		}
 	}
-	return &Bid{ID: b.ID, CampaignID: uint32(campaign), PriceMicros: micros}, OK
-}
-
-// belowFloor compares exactly: rounding to micro-units would let a price just
-// under the floor pass. price is a number that platform/money has accepted and
-// that is not zero, so its exponent is small.
-func belowFloor(cpm string, floorMicros int64) bool {
-	price, ok := new(big.Rat).SetString(cpm)
-	if !ok {
-		return true
-	}
-	return price.Cmp(big.NewRat(floorMicros, 1000)) < 0
+	return OK
 }
 
 // links checks the macros and that all links of a bid carry one token (TZ 6.1).

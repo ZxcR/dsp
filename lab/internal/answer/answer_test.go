@@ -119,8 +119,8 @@ func TestEveryViolation(t *testing.T) {
 		if status == 0 {
 			status = 200
 		}
-		if b, reason := Check(status, []byte(body), want); reason != tc.reason || b != nil {
-			t.Errorf("%s: reason %q, want %q, bid %+v", tc.name, reason, tc.reason, b)
+		if _, reason := Check(status, []byte(body), want); reason != tc.reason {
+			t.Errorf("%s: reason %q, want %q", tc.name, reason, tc.reason)
 		}
 		seen[tc.reason] = true
 	}

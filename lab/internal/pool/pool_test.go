@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"math/big"
 	"runtime"
 	"slices"
 	"testing"
@@ -301,6 +302,22 @@ func TestBadv(t *testing.T) {
 		}
 		if !slices.Equal(q.Badv, p.Badv(i)) {
 			t.Fatal(i, q.Badv, p.Badv(i))
+		}
+	}
+}
+
+// The floor that the exchange charges at least is not below imp.bidfloor of the
+// request.
+func TestFloorIsNotBelowBidFloor(t *testing.T) {
+	_, _, p := build(t, 2000)
+	for i := range p.Len() {
+		var q sentRequest
+		if err := json.Unmarshal(p.Append(nil, i, uint64(i), 1_767_614_400_000), &q); err != nil {
+			t.Fatal(err)
+		}
+		cpm, ok := new(big.Rat).SetString(q.Imp[0].BidFloor.String())
+		if !ok || big.NewRat(p.Entry(i).FloorMicros, 1000).Cmp(cpm) < 0 {
+			t.Fatal(i, q.Imp[0].BidFloor, p.Entry(i).FloorMicros)
 		}
 	}
 }

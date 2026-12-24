@@ -17,6 +17,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"dsp-lab/lab/internal/market"
 	"dsp-lab/lab/internal/settings"
 	"dsp-lab/lab/internal/truth"
 )
@@ -192,7 +193,7 @@ func (s *table) sorted(run string) []truth.Row {
 	return rows
 }
 
-func files(t *testing.T) *settings.Files {
+func files(t testing.TB) *settings.Files {
 	t.Helper()
 	f, err := settings.Load("../../../configs", "laptop", nil)
 	if err != nil {
@@ -248,6 +249,15 @@ func finish(t *testing.T, m *Manager, req Request) *Result {
 		t.Fatal(err)
 	}
 	return res
+}
+
+func marketOf(t *testing.T, run *settings.Run) *market.Model {
+	t.Helper()
+	m, err := market.New(run.Traffic, run.Keys.Seed.Campaigns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // bubble runs a test in the fake time of synctest, with the settings read

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,7 +31,7 @@ const (
 	// lagLimit: a request sent later than this is behind the schedule.
 	lagLimit = 5 * time.Millisecond
 	// maxInflight bounds the memory of the exchange when the bidder hangs: a
-	// request on a connection of its own costs about 35 KB, and the container has
+	// request on a connection of its own costs about 45 KB, and the container has
 	// 1 GB. It is no limit of a working run: a request above it is not sent, is
 	// counted and makes the run invalid.
 	maxInflight = 16_000
@@ -43,6 +44,10 @@ const (
 	// countLimit is the wait for the store before a run.
 	countLimit = 10 * time.Second
 )
+
+// defaultEpoch is the business time at the start of a run that names none: that
+// of run number 0 (TZ 7.3). It is constant, so that one seed gives one truth.
+var defaultEpoch = time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 
 // Config of the exchange.
 type Config struct {
@@ -71,8 +76,8 @@ type Request struct {
 	Seed     uint64   `json:"seed"` // 0 means traffic.seed
 	// StartMs is the moment of the first request, 0 means as soon as ready.
 	StartMs int64 `json:"start_ms"`
-	// EpochMs is the business time at the start, 0 means that it is the usual
-	// time; TimeScale 0 takes that of the scenario.
+	// EpochMs is the business time at the start, 0 means defaultEpoch, which a
+	// time scale above 1 does not allow; TimeScale 0 takes that of the scenario.
 	EpochMs   int64  `json:"epoch_ms"`
 	TimeScale int    `json:"time_scale"`
 	Target    string `json:"target"`
@@ -110,6 +115,12 @@ func (c *Config) check(r Request) (plan, error) {
 	if p.TimeScale < 0 || p.StartMs < 0 || p.EpochMs < 0 {
 		return p, errors.New("time_scale, start_ms and epoch_ms may not be below zero")
 	}
+	if p.EpochMs == 0 {
+		if p.TimeScale > 1 {
+			return p, errors.New("epoch_ms is needed with a time scale above 1")
+		}
+		p.EpochMs, p.TimeScale = defaultEpoch.UnixMilli(), 1
+	}
 	if _, err := schedule.New(run.Scenario, run.Traffic.DayCurve, time.Time{}, p.TimeScale); err != nil {
 		return p, err
 	}
@@ -140,7 +151,6 @@ type run struct {
 	tmax      time.Duration
 	campaigns int
 	start     time.Time // set before the first request
-	epoch     time.Time
 
 	sends    sync.WaitGroup
 	requests context.Context // of the requests: a stop does not cancel them
@@ -155,9 +165,15 @@ type run struct {
 	seconds  []*second
 	examples []Example
 	ramp     Ramp
-	stopped  bool
-	end      time.Time
-	report   truth.Report
+	// stoppedAt is the step that ended the ramp, nil if none did.
+	stoppedAt *segment
+	// transportErrors are the requests without an answer, by the kind of error.
+	transportErrors []TransportError
+	errorLogged     time.Time
+	errorsSilent    uint64 // not logged since errorLogged
+	stopped         bool
+	end             time.Time
+	report          truth.Report
 }
 
 type segment struct {
@@ -223,6 +239,10 @@ func (r *run) prepare(ctx context.Context) error {
 	defer cancel()
 	n, err := r.cfg.Store.Count(countCtx, r.plan.RunID)
 	if err != nil {
+		// A stop, whatever the store makes of a cancelled call.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("truth.auctions is not available: %w", err)
 	}
 	if n > 0 {
@@ -244,16 +264,13 @@ func (r *run) send(ctx context.Context) error {
 		// On the monotonic clock, like all other moments of the run.
 		start = now.Add(start.Sub(now))
 	}
-	epoch, scale := start, 1
-	if r.plan.EpochMs != 0 {
-		epoch, scale = time.UnixMilli(r.plan.EpochMs), r.plan.TimeScale
-	}
+	epoch := time.UnixMilli(r.plan.EpochMs)
 	s := r.plan.settings
-	sched, err := schedule.New(s.Scenario, s.Traffic.DayCurve, epoch, scale)
+	sched, err := schedule.New(s.Scenario, s.Traffic.DayCurve, epoch, r.plan.TimeScale)
 	if err != nil {
 		return err
 	}
-	r.sched, r.epoch = sched, epoch
+	r.sched = sched
 
 	newTransport := r.cfg.Transport
 	if newTransport == nil {
@@ -398,14 +415,19 @@ func (r *run) judge(i int, limits *settings.StopWhen) string {
 	missing := s.Sent - s.done()
 	late := s.Late + missing
 	p99 := s.latency.percentile(990, missing)
+	// The requests that left on time, without what the lag of the generator may
+	// explain. A request is unsent only while the bidder holds too many others,
+	// so it counts against the bidder.
+	onTime := s.Sent - s.Lagged + s.Unsent
+	onTimeLate := s.Late - s.lagLate + missing - (s.Lagged - s.lagDone) + s.Unsent
 	switch {
+	case float64(onTimeLate) > limits.TimeoutShare*float64(onTime):
+		s.verdict = VerdictBidder
 	case above(s.Lagged, s.Sent):
 		s.verdict = VerdictGenerator
 	case float64(late) > limits.TimeoutShare*float64(s.Sent),
 		p99 < 0, float64(p99) > limits.P99Ms*1000:
 		s.verdict = VerdictBidder
-	case above(s.Unsent, s.Scheduled):
-		s.verdict = VerdictGenerator
 	default:
 		s.verdict = VerdictOK
 	}
@@ -413,6 +435,7 @@ func (r *run) judge(i int, limits *settings.StopWhen) string {
 		r.ramp.LastOKRPS = s.RPS
 	} else {
 		r.ramp.StoppedBy, r.ramp.StoppedRPS = s.verdict, s.RPS
+		r.stoppedAt = s
 	}
 	r.cfg.Log.Info("step judged", "run_id", r.plan.RunID, "rps", s.RPS, "verdict", s.verdict,
 		"sent", s.Sent, "late", late, "p99_us", p99, "lagged", s.Lagged, "unsent", s.Unsent)
@@ -431,6 +454,16 @@ func (r *run) one(j job) {
 
 	sentAt := r.cfg.Now()
 	lag := sentAt.Sub(due)
+	// Known now: the verdict of a step must not wait for the answer.
+	lagged := lag > lagLimit
+	r.mu.Lock()
+	r.count(j, func(t *tally) {
+		t.maxLag = max(t.maxLag, lag)
+		if lagged {
+			t.Lagged++
+		}
+	})
+	r.mu.Unlock()
 	buf := buffers.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer buffers.Put(buf)
@@ -439,6 +472,16 @@ func (r *run) one(j job) {
 	if err != nil {
 		// No answer is not a fast answer.
 		latency = max(latency, waitLimit)
+	}
+	secrets := func() []string {
+		s := []string{"exch-user-" + strconv.Itoa(int(entry.User))}
+		if entry.Known {
+			s = append(s, r.market.UserID(entry.User))
+		}
+		return s
+	}
+	if err != nil {
+		r.noAnswer(err, secrets)
 	}
 	late := latency > r.tmax
 
@@ -468,39 +511,29 @@ func (r *run) one(j job) {
 	mu, sigma := r.market.Competitor(entry.Domain)
 	row := truth.Row{
 		SentAt: sentAt, RequestID: want.RequestID, LatencyUs: uint32(min(latency.Microseconds(), math.MaxUint32)),
-		BidID: truth.NoBidID, CompetitorMicros: competitor, FloorMicros: entry.FloorMicros,
-		CompetitorMu: float32(mu), CompetitorSigma: float32(sigma),
+		BidID: truth.NoBidID, CompetitorMu: float32(mu), CompetitorSigma: float32(sigma),
 	}
+	got := auction.Answer{Invalid: reason != answer.OK, Late: late, Bid: bid != nil}
 	if bid != nil {
-		hour := r.sched.Business(j.at).UTC().Hour()
-		row.BidID, row.CampaignID, row.BidPriceMicros = bid.ID, bid.CampaignID, bid.PriceMicros
-		row.TrueCTR = float32(r.market.CTR(entry.Attrs, bid.CampaignID, hour, j.seq))
-		row.TrueCVR = float32(r.market.CVR())
-	}
-	switch {
-	case reason != answer.OK:
-		row.Outcome = truth.Invalid
-	case late:
-		row.Outcome = truth.Timeout
-	case bid == nil:
-		row.Outcome = truth.Nobid
-	default:
-		row.Outcome = truth.Lost
-		if won := auction.Run(entry.AuctionType, bid.PriceMicros, competitor, entry.FloorMicros); won.Won {
-			row.Outcome, row.ClearPriceMicros = truth.Won, won.ClearMicros
+		got.PriceMicros = bid.PriceMicros
+		row.BidID, row.CampaignID = bid.ID, bid.CampaignID
+		// An invalid answer may name a campaign that the run does not have.
+		if bid.CampaignID >= 1 && int64(bid.CampaignID) <= int64(r.campaigns) {
+			hour := r.sched.Business(j.at).UTC().Hour()
+			row.TrueCTR = float32(r.market.CTR(entry.Attrs, bid.CampaignID, hour, j.seq))
+			row.TrueCVR = float32(r.market.CVR())
 		}
 	}
+	row.Outcome, row.Money = auction.Settle(entry.AuctionType, got, competitor, entry.FloorMicros)
 
 	var example *Example
 	if reason != answer.OK {
 		r.cfg.Metrics.invalid.WithLabelValues(string(reason)).Inc()
-		secrets := []string{"exch-user-" + strconv.Itoa(int(entry.User))}
-		if entry.Known {
-			secrets = append(secrets, r.market.UserID(entry.User))
-		}
-		example = &Example{
-			Reason: reason, RequestID: want.RequestID, Exchange: exchange.Name, Status: status, Warmup: j.warmup,
-			Body: answer.Redact(buf.Bytes(), secrets...),
+		if r.wantsExample() {
+			example = &Example{
+				Reason: reason, RequestID: want.RequestID, Exchange: exchange.Name, Status: status, Warmup: j.warmup,
+				Body: answer.Redact(buf.Bytes(), secrets()...),
+			}
 		}
 	}
 	if !j.warmup {
@@ -521,9 +554,11 @@ func (r *run) one(j job) {
 	}
 	r.count(j, func(t *tally) {
 		t.latency.add(latency.Microseconds())
-		t.maxLag = max(t.maxLag, lag)
-		if lag > lagLimit {
-			t.Lagged++
+		if lagged {
+			t.lagDone++
+			if late {
+				t.lagLate++
+			}
 		}
 		if late {
 			t.Late++
@@ -544,6 +579,60 @@ func (r *run) one(j job) {
 			t.Timeout++
 		}
 	})
+}
+
+// wantsExample saves the work of making one that would be dropped.
+func (r *run) wantsExample() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.examples) < maxExamples
+}
+
+// errorKind sorts the errors of the transport.
+func errorKind(err error) string {
+	var op *net.OpError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "wait"
+	case errors.As(err, &op):
+		return op.Op // dial, read or write
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "closed"
+	}
+	return "other"
+}
+
+// noAnswer keeps the first text of each kind of error and writes the log at most
+// once a second. The text may quote what the bidder sent, so it is redacted;
+// that is done only when the text is kept, as a hung bidder gives thousands of
+// errors a second.
+func (r *run) noAnswer(err error, secrets func() []string) {
+	kind := errorKind(err)
+	now := r.cfg.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i := slices.IndexFunc(r.transportErrors, func(e TransportError) bool { return e.Kind == kind })
+	first, logged := i < 0, now.Sub(r.errorLogged) >= time.Second
+	if first {
+		i = len(r.transportErrors)
+		r.transportErrors = append(r.transportErrors, TransportError{Kind: kind})
+	}
+	r.transportErrors[i].Count++
+	if !logged {
+		r.errorsSilent++
+	}
+	if !first && !logged {
+		return
+	}
+	text := answer.Redact([]byte(err.Error()), secrets()...)
+	if first {
+		r.transportErrors[i].First = text
+	}
+	if logged {
+		r.cfg.Log.Warn("requests without an answer", "run_id", r.plan.RunID, "kind", kind, "error", text,
+			"not_logged_before", r.errorsSilent)
+		r.errorLogged, r.errorsSilent = now, 0
+	}
 }
 
 // exchangeOnce posts body and reads the answer into buf, at most maxAnswer+1
@@ -674,7 +763,7 @@ func (r *run) result() *Result {
 		TmaxMs: s.Keys.TmaxDefaultMs, TimeScale: r.plan.TimeScale, EpochMs: r.plan.EpochMs,
 		EndMs: r.end.UnixMilli(), Stopped: r.stopped,
 		Total: r.total.summary(), Warmup: r.warmup.summary(),
-		Truth: r.report, Examples: slices.Clone(r.examples), SkippedFaults: skippedFaults(s.Scenario.Faults),
+		Truth: r.report, Examples: slices.Clone(r.examples), TransportErrors: slices.Clone(r.transportErrors), SkippedFaults: skippedFaults(s.Scenario.Faults),
 	}
 	for _, seg := range r.segments {
 		end := seg.End
@@ -707,12 +796,22 @@ func (r *run) problems() []string {
 	if r.total.Sent == 0 {
 		out = append(out, "no request of the measurement was sent")
 	}
-	// The step that the bidder has broken may leave requests unsent.
-	excused := uint64(0)
+	if r.total.Sent > 0 && r.total.Errors == r.total.Sent {
+		out = append(out, "no request of the measurement got an answer")
+	}
+	// The step that the bidder has broken may leave requests unsent. What left
+	// after it, before its verdict, measures nothing.
+	excused, after := uint64(0), Counts{}
+	stopped := false
 	for _, s := range r.segments {
 		if s.Warmup {
 			continue
 		}
+		if stopped {
+			after = sum(after, s.Counts)
+			continue
+		}
+		stopped = s == r.stoppedAt
 		bad := s.Lagged + s.Unsent
 		if s.verdict == VerdictBidder {
 			bad, excused = s.Lagged, excused+s.Unsent
@@ -722,8 +821,9 @@ func (r *run) problems() []string {
 				s.Name, s.RPS, bad, s.Scheduled))
 		}
 	}
-	if bad := r.total.Lagged + r.total.Unsent - excused; above(bad, r.total.Scheduled-excused) {
-		out = append(out, fmt.Sprintf("the generator was behind its schedule: %d of %d requests", bad, r.total.Scheduled))
+	scheduled := r.total.Scheduled - after.Scheduled
+	if bad := r.total.Lagged + r.total.Unsent - after.Lagged - after.Unsent - excused; above(bad, scheduled-excused) {
+		out = append(out, fmt.Sprintf("the generator was behind its schedule: %d of %d requests", bad, scheduled))
 	}
 	if r.writer != nil {
 		if p := r.report.Problem(); p != "" {

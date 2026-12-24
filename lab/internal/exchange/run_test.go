@@ -194,30 +194,50 @@ func TestRampStopsAtBidderLimit(t *testing.T) {
 }
 
 // The same steps with a generator that cannot keep up from the third one: it is
-// not taken for a limit of the bidder, slow as that is too.
+// not taken for a limit of the bidder while the requests that left on time are
+// answered in time, though p99 is broken or those that left late are late too.
 func TestRampStopsAtGeneratorLimit(t *testing.T) {
-	bubble(t, func(t *testing.T, f *settings.Files) {
-		start := time.Now()
-		b := &bidder{start: start, do: func(_ *asked, n int, since time.Duration) behaviour {
-			if since >= 13*time.Second && n%20 == 0 {
-				return behaviour{delay: 150 * time.Millisecond}
+	for name, delay := range map[string]func(n int, lag time.Duration) time.Duration{
+		"fast bidder": func(int, time.Duration) time.Duration { return 0 },
+		"p99": func(n int, _ time.Duration) time.Duration {
+			if n%20 == 0 {
+				return 60 * time.Millisecond
 			}
-			return behaviour{}
-		}}
-		cfg := config(f, b, &table{})
-		cfg.Now = func() time.Time {
-			now := time.Now()
-			behind := max(0, now.Sub(start)-12*time.Second)
-			return now.Add(behind / (500 * time.Millisecond) * 30 * time.Millisecond)
-		}
-		res := do(t, cfg, ramp())
-		if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, StoppedBy: VerdictGenerator, StoppedRPS: 300}) {
-			t.Fatalf("%+v %+v", res.Ramp, res.Segs)
-		}
-		if res.Valid {
-			t.Error("a step where the generator was behind is valid")
-		}
-	})
+			return 0
+		},
+		"only the lagged are late": func(_ int, lag time.Duration) time.Duration {
+			if lag > lagLimit+time.Millisecond {
+				return 150 * time.Millisecond
+			}
+			return 0
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, f *settings.Files) {
+				start := time.Now()
+				clock := func() time.Time {
+					now := time.Now()
+					behind := max(0, now.Sub(start)-12*time.Second)
+					return now.Add(behind / (500 * time.Millisecond) * 30 * time.Millisecond)
+				}
+				b := &bidder{start: start, do: func(q *asked, n int, since time.Duration) behaviour {
+					if since < 12*time.Second {
+						return behaviour{}
+					}
+					return behaviour{delay: delay(n, clock().Sub(time.UnixMilli(q.Ext.SentMs)))}
+				}}
+				cfg := config(f, b, &table{})
+				cfg.Now = clock
+				res := do(t, cfg, ramp())
+				if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, StoppedBy: VerdictGenerator, StoppedRPS: 300}) {
+					t.Fatalf("%+v %+v", res.Ramp, res.Segs)
+				}
+				if res.Valid || !strings.Contains(strings.Join(res.InvalidReasons, ";"), "behind its schedule in step") {
+					t.Error("a step where the generator was behind is valid", res.InvalidReasons)
+				}
+			})
+		})
+	}
 }
 
 func TestEveryInvalidAnswerIsCounted(t *testing.T) {
@@ -247,7 +267,7 @@ func TestEveryInvalidAnswerIsCounted(t *testing.T) {
 		for _, r := range rows {
 			if r.Outcome == truth.Invalid {
 				invalid++
-				if r.ClearPriceMicros != 0 || r.BidID != truth.NoBidID || r.BidPriceMicros != 0 {
+				if r.ClearPriceMicros != 0 || (r.BidID == truth.NoBidID) != (r.BidPriceMicros == 0) {
 					t.Fatalf("row %+v", r)
 				}
 			}
@@ -337,7 +357,7 @@ func TestAuctionRows(t *testing.T) {
 				if r.BidPriceMicros > competitor && r.BidPriceMicros >= floor {
 					want, clearing = truth.Won, r.BidPriceMicros
 					if q.At == 2 {
-						clearing = competitor
+						clearing = max(competitor, floor)
 					}
 				}
 				if r.TrueCTR <= 0 || r.TrueCTR >= 1 || r.TrueCVR != float32(run.Traffic.BaseCVR) || r.CampaignID == 0 {
@@ -560,7 +580,7 @@ func TestHungBidder(t *testing.T) {
 		b := &bidder{do: func(*asked, int, time.Duration) behaviour { return behaviour{hang: true} }}
 		s := &table{}
 		res := do(t, config(f, b, s), steady())
-		if res.Total.Errors != res.Total.Sent || res.Total.Late != res.Total.Sent || res.Total.Unsent != 0 || !res.Valid {
+		if res.Total.Errors != res.Total.Sent || res.Total.Late != res.Total.Sent || res.Total.Unsent != 0 || res.Valid {
 			t.Errorf("%+v %v", res.Total.Counts, res.InvalidReasons)
 		}
 		within(t, "p50", res.Total.P50Us, waitLimit, 50*time.Millisecond)

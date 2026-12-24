@@ -8,34 +8,37 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"dsp-lab/lab/internal/auction"
 )
 
 // Outcomes, the values of the column outcome.
 const (
-	Timeout = "timeout"
-	Nobid   = "nobid"
-	Invalid = "invalid"
-	Lost    = "lost"
-	Won     = "won"
+	Timeout = auction.Timeout
+	Nobid   = auction.Nobid
+	Invalid = auction.Invalid
+	Lost    = auction.Lost
+	Won     = auction.Won
 )
 
 // NoBidID is bid_id of a row without a bid.
 const NoBidID = "00000000-0000-0000-0000-000000000000"
 
 // Row is one row of truth.auctions. The run is told to the Store apart.
+//
+// This package is not in moneyPackages of tools/repocheck although a row holds
+// money: it also holds the true probabilities in float32. The amounts are of
+// auction.Money, made in a package that is checked, and are only carried here.
 type Row struct {
-	SentAt             time.Time
-	RequestID          string
-	Outcome            string
-	LatencyUs          uint32 // from the moment of the schedule
-	BidID              string
-	CampaignID         uint32
-	BidPriceMicros     int64
-	CompetitorMicros   int64
-	FloorMicros        int64
+	SentAt     time.Time
+	RequestID  string
+	Outcome    string
+	LatencyUs  uint32 // from the moment of the schedule
+	BidID      string
+	CampaignID uint32
+	auction.Money
 	CompetitorMu       float32
 	CompetitorSigma    float32
-	ClearPriceMicros   int64
 	Billed             uint8
 	Clicked, Converted uint8
 	TrueCTR, TrueCVR   float32
@@ -101,6 +104,9 @@ type Writer struct {
 	mu      sync.Mutex
 	pending []Row
 	report  Report
+	// unsure is the size of the batch at the head of pending whose write
+	// failed: it may be in the table all the same. 0 if there is none.
+	unsure int
 
 	full    chan struct{} // a batch is ready
 	closing chan struct{}
@@ -169,7 +175,7 @@ func (w *Writer) work() {
 	defer close(w.done)
 	timer := time.NewTimer(w.limits.Flush)
 	defer timer.Stop()
-	closing, failed := false, false
+	closing := false
 	for {
 		if !closing && !w.batchReady() {
 			select {
@@ -187,8 +193,7 @@ func (w *Writer) work() {
 			}
 			continue
 		}
-		failed = !w.write(batch, failed)
-		if failed {
+		if !w.write(batch) {
 			// The pause also keeps a full batch from spinning.
 			select {
 			case <-time.After(w.limits.Retry):
@@ -208,19 +213,27 @@ func (w *Writer) batchReady() bool {
 }
 
 // batch is the oldest rows. Add only appends behind them, and only the
-// goroutine of the writer removes them.
+// goroutine of the writer removes them. A batch that failed is taken again as it
+// was, without the rows that came after it: only then can it be looked up.
 func (w *Writer) batch() []Row {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	n := min(len(w.pending), w.limits.Batch)
+	n := w.unsure
+	if n == 0 {
+		n = min(len(w.pending), w.limits.Batch)
+	}
 	return w.pending[:n:n]
 }
 
 // write sends one batch and drops it from the pending rows if it is in the
-// table. After a failure it first looks whether the rows got there after all.
-func (w *Writer) write(batch []Row, again bool) bool {
+// table. After a failure it first looks whether the rows got there after all,
+// and sends nothing until it knows.
+func (w *Writer) write(batch []Row) bool {
 	ctx, cancel := context.WithTimeout(w.ctx, w.limits.Timeout)
 	defer cancel()
+	w.mu.Lock()
+	again := w.unsure > 0
+	w.mu.Unlock()
 	there := false
 	if again {
 		ids := make([]string, len(batch))
@@ -228,23 +241,35 @@ func (w *Writer) write(batch []Row, again bool) bool {
 			ids[i] = batch[i].RequestID
 		}
 		n, err := w.store.Present(ctx, w.runID, ids)
-		there = err == nil && n == uint64(len(batch))
+		if err != nil {
+			return w.failed(batch, err)
+		}
+		// One insert is all or none. Were it not so, sending the batch again
+		// would double rows; the count at the end tells what is missing.
+		there = n > 0
 	}
 	if !there {
 		if err := w.store.Insert(ctx, w.runID, batch); err != nil {
-			w.mu.Lock()
-			w.report.Failures++
-			w.report.Error = err.Error()
-			failures, waiting := w.report.Failures, len(w.pending)
-			w.mu.Unlock()
-			w.log.Error("writing truth.auctions failed", "run_id", w.runID, "error", err.Error(),
-				"failures", failures, "rows_waiting", waiting)
-			return false
+			return w.failed(batch, err)
 		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.unsure = 0
 	w.report.Written += uint64(len(batch))
 	w.pending = append(w.pending[:0], w.pending[len(batch):]...)
 	return true
+}
+
+// failed counts a failure and keeps the batch as it is.
+func (w *Writer) failed(batch []Row, err error) bool {
+	w.mu.Lock()
+	w.unsure = len(batch)
+	w.report.Failures++
+	w.report.Error = err.Error()
+	failures, waiting := w.report.Failures, len(w.pending)
+	w.mu.Unlock()
+	w.log.Error("writing truth.auctions failed", "run_id", w.runID, "error", err.Error(),
+		"failures", failures, "rows_waiting", waiting)
+	return false
 }

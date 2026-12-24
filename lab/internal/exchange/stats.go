@@ -92,6 +92,8 @@ type tally struct {
 	Counts
 	latency hist
 	maxLag  time.Duration
+	// Of the lagged ones, those answered and those answered late.
+	lagDone, lagLate uint64
 }
 
 func (t *tally) summary() Summary {

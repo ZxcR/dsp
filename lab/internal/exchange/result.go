@@ -59,6 +59,13 @@ type Example struct {
 	Body      string        `json:"body"`
 }
 
+// TransportError is the requests without an answer for one kind of error.
+type TransportError struct {
+	Kind  string `json:"kind"` // dial, read, write, closed, wait or other
+	Count uint64 `json:"count"`
+	First string `json:"first"` // the first text, without tokens and numbers of the user
+}
+
 // Status of the run.
 type Status struct {
 	State    string `json:"state"`
@@ -90,7 +97,9 @@ type Result struct {
 	Seconds []Second  `json:"seconds"`
 	Ramp    *Ramp     `json:"ramp,omitempty"`
 
-	Truth         truth.Report `json:"truth"`
-	Examples      []Example    `json:"invalid_examples,omitempty"`
-	SkippedFaults []string     `json:"skipped_faults,omitempty"`
+	Truth    truth.Report `json:"truth"`
+	Examples []Example    `json:"invalid_examples,omitempty"`
+	// TransportErrors explain Errors of the counts.
+	TransportErrors []TransportError `json:"transport_errors,omitempty"`
+	SkippedFaults   []string         `json:"skipped_faults,omitempty"`
 }
