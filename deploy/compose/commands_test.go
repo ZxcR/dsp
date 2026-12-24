@@ -1,13 +1,18 @@
 package compose_test
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // fakeDocker runs dc.sh with a docker that prints what it was given.
@@ -225,6 +230,68 @@ func TestFuzzScript(t *testing.T) {
 			if !strings.Contains(string(out), want) {
 				t.Errorf("%v: no %q in %s", c.args, want, out)
 			}
+		}
+	}
+}
+
+// A signal to the script alone, as from timeout or a closed terminal, ends every
+// process it has started, also those that go test started, and removes its files.
+func TestFuzzScriptStops(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		for _, targets := range [][]string{{"p1:A"}, {"p1:A", "p2:B"}} {
+			t.Run(fmt.Sprintf("%v of %d", sig, len(targets)), func(t *testing.T) {
+				dir, tmp := t.TempDir(), t.TempDir()
+				// A go with a test binary of its own, as the real one.
+				script := "#!/bin/sh\nsleep 60 &\necho $$ $! >&3\nwait\n"
+				if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Every process inherits the pipe, so it ends when the last of them has.
+				alive, inherited, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = alive.Close() }()
+				cmd := exec.Command("sh", append([]string{"tools/fuzz.sh"}, targets...)...)
+				cmd.Dir = "../.."
+				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "TMPDIR="+tmp)
+				cmd.ExtraFiles = []*os.File{inherited} // descriptor 3
+				err = cmd.Start()
+				_ = inherited.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := alive.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				lines := bufio.NewReader(alive)
+				for range targets {
+					var pids [2]int
+					if _, err := fmt.Fscanln(lines, &pids[0], &pids[1]); err != nil {
+						_ = cmd.Process.Kill()
+						t.Fatalf("the targets did not start: %v", err)
+					}
+					defer func() {
+						if t.Failed() {
+							_ = syscall.Kill(pids[0], syscall.SIGKILL)
+							_ = syscall.Kill(pids[1], syscall.SIGKILL)
+						}
+					}()
+				}
+				if err := cmd.Process.Signal(sig); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.Copy(io.Discard, lines); err != nil {
+					_ = cmd.Process.Kill()
+					t.Errorf("a process still runs: %v", err)
+				}
+				if err := cmd.Wait(); err == nil {
+					t.Error("the stopped script reports success")
+				}
+				if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+					t.Errorf("left in TMPDIR: %v, %v", left, err)
+				}
+			})
 		}
 	}
 }
