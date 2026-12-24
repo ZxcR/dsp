@@ -24,9 +24,11 @@ import (
 	"dsp-lab/services/bidder/internal/targeting"
 )
 
+// Numbers of the TZ that have no key in the settings are constants: these, and
+// the factor of exploration in price.go (0.7 to 1.3).
 const (
 	// With less time left than this the exact model is not asked: only the
-	// light estimate (TZ 6.1, "Срок"; the number is of the TZ, not a setting).
+	// light estimate (TZ 6.1, "Срок").
 	lightOnlyBelow = 20 * time.Millisecond
 
 	// Attempts to reserve the price for one impression (TZ 6.1, step 9).
@@ -98,7 +100,8 @@ type Bid struct {
 type Candidates struct {
 	Index    int // accepted by the index
 	Domains  int // left by the domain lists
-	Filtered int // left by the filters
+	Filtered int // passed the filters
+	Kept     int // of them left by max_candidates
 	Top      int // taken for the exact model
 	Priced   int // with a price
 }

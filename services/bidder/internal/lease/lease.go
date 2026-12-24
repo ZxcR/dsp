@@ -32,14 +32,18 @@ type Shares interface {
 	State(k Key, now time.Time) (s State, ok bool)
 
 	// Want marks that the campaign fits a request and has no share, or one that
-	// is too small, so that it gets asked for.
-	Want(k Key)
+	// is too small, so that it gets asked for. maxBidMicros is "one bid" of the
+	// campaign (TZ 6.3): a smaller share never passes the filter of the engine,
+	// so no share asked for may be below it, whatever the bids cost.
+	Want(k Key, maxBidMicros int64)
 
 	// Reserve takes the full price of a bid from the share of the day of k and
-	// adds it to the open bids of the second bidMS / 1000. It is atomic: it
-	// refuses when the share is over at the technical time bidMS, is of
-	// another day or has less than the price.
-	Reserve(k Key, priceMicros int64, bidMS uint64) bool
+	// adds it to the open bids of the second now.UnixMilli() / 1000: the engine
+	// stamps the bid with the same now, so this is the number of bid_ms. It is
+	// atomic: it refuses when the share is over at the technical time now, is of
+	// another day or has less than the price. The end of a share is compared by
+	// the monotonic reading of now.
+	Reserve(k Key, priceMicros int64, now time.Time) bool
 }
 
 // Stub gives every campaign a share without a limit.
@@ -51,7 +55,7 @@ func (Stub) State(Key, time.Time) (State, bool) {
 }
 
 // Want implements Shares.
-func (Stub) Want(Key) {}
+func (Stub) Want(Key, int64) {}
 
 // Reserve implements Shares.
-func (Stub) Reserve(_ Key, priceMicros int64, _ uint64) bool { return priceMicros > 0 }
+func (Stub) Reserve(_ Key, priceMicros int64, _ time.Time) bool { return priceMicros > 0 }

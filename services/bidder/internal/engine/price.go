@@ -4,7 +4,8 @@ import "math/bits"
 
 const ppm = 1_000_000
 
-// The bounds of the random factor of exploration, in millionths (TZ 6.1).
+// The bounds of the random factor of exploration, in millionths (TZ 6.1). The
+// TZ gives them no key in the settings.
 const (
 	exploreLowPPM  = 700_000
 	exploreHighPPM = 1_300_000

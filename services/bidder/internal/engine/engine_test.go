@@ -43,7 +43,7 @@ func TestBid(t *testing.T) {
 		b.Quote.ValueMicros != 100_000 || b.PacePPM != 1_000_000 {
 		t.Errorf("bid for the log %+v", b)
 	}
-	if res.Candidates != (Candidates{Index: 1, Domains: 1, Filtered: 1, Top: 1, Priced: 1}) {
+	if res.Candidates != (Candidates{Index: 1, Domains: 1, Filtered: 1, Kept: 1, Top: 1, Priced: 1}) {
 		t.Errorf("candidates %+v", res.Candidates)
 	}
 }
@@ -274,7 +274,11 @@ func TestBudgetFilterAsksForAShare(t *testing.T) {
 		t.Fatalf("%+v", res.Bids)
 	}
 	var wanted []uint32
-	for _, k := range h.shares.wanted {
+	for _, w := range h.shares.wanted {
+		k := w.key
+		if w.maxBid != 200_000 {
+			t.Errorf("campaign %d wanted for a bid of %d, max_bid is 200000", k.CampaignID, w.maxBid)
+		}
 		if k.Day != 20300102 || k.AdvertiserID != 100+k.CampaignID {
 			t.Errorf("key %+v", k)
 		}
@@ -312,7 +316,7 @@ func TestRandomCandidatesAndTopK(t *testing.T) {
 	winners := map[uint32]int{}
 	for range 2000 {
 		res := h.handle(newRequest())
-		if res.Candidates.Filtered != 5 || res.Candidates.Top != 3 {
+		if res.Candidates.Filtered != 20 || res.Candidates.Kept != 5 || res.Candidates.Top != 3 {
 			t.Fatalf("candidates %+v", res.Candidates)
 		}
 		winners[res.Bids[0].Token.CampaignID]++
@@ -769,7 +773,7 @@ func TestBusinessAndTechnicalTime(t *testing.T) {
 		for _, res1 := range h.shares.reserved {
 			for _, b := range res.Bids {
 				if b.Token.CampaignID == res1.key.CampaignID &&
-					(b.Token.BudgetDay != res1.key.Day || b.Token.BidMS/1000 != res1.bidMS/1000 || b.Token.BidPriceMicros != res1.price) {
+					(b.Token.BudgetDay != res1.key.Day || b.Token.BidMS != uint64(res1.at.UnixMilli()) || b.Token.BidPriceMicros != res1.price) {
 					t.Errorf("token %+v, reservation %+v", b.Token, res1)
 				}
 			}
@@ -785,6 +789,107 @@ func TestBusinessAndTechnicalTime(t *testing.T) {
 	check(20300103, 20300102)
 	h.clock.Add(3 * time.Minute) // three business hours
 	check(20300103, 20300103)
+}
+
+// The clock moves while the request is in work: the budget day stays that of
+// the one reading of business time, and the number of the bid has the instant of
+// its reservation.
+func TestTimeMovesInsideARequest(t *testing.T) {
+	// A millisecond before midnight in Moscow, the end of a second too.
+	before := time.Date(2030, 1, 2, 20, 59, 59, 999e6, time.UTC)
+	moscow := func(c *dspv1.Campaign) { c.Timezone = "Europe/Moscow" }
+	for _, where := range []string{"in the model", "after a reservation"} {
+		t.Run(where, func(t *testing.T) {
+			var h *harness
+			h = newHarness(t, campaigns{campaign(1, moscow), campaign(2, moscow)}, func(o *Options) {
+				if where == "in the model" {
+					o.Model = fakeModel{light: func(*model.Input) model.Estimate {
+						h.clock.Add(2 * time.Millisecond)
+						return model.Estimate{}
+					}}
+				}
+			})
+			if where == "after a reservation" {
+				h.shares.after = func() { h.clock.Add(2 * time.Millisecond) }
+			}
+			h.clock.t = before
+			res := h.handle(newRequest(func(r *openrtb.Request) { r.Imps = []openrtb.Imp{imp("1", 0), imp("2", 0)} }))
+			if len(res.Bids) != 2 || len(h.shares.reserved) != 2 || !h.clock.Now().After(before) {
+				t.Fatalf("the test checks nothing: %+v", res)
+			}
+			for _, k := range h.shares.asked {
+				if k.Day != 20300102 {
+					t.Errorf("share of day %d asked", k.Day)
+				}
+			}
+			for i, b := range res.Bids {
+				r := h.shares.reserved[i]
+				if b.Token.BudgetDay != 20300102 || r.key.Day != 20300102 {
+					t.Errorf("bid %d: day %d in the token, %d reserved", i, b.Token.BudgetDay, r.key.Day)
+				}
+				// The second of the open bids is bid_ms / 1000.
+				if b.Token.BidMS != uint64(r.at.UnixMilli()) || !r.at.After(before) && where == "in the model" {
+					t.Errorf("bid %d: bid_ms %d, reserved at %d, started at %d",
+						i, b.Token.BidMS, r.at.UnixMilli(), before.UnixMilli())
+				}
+			}
+		})
+	}
+}
+
+// The share pays the price of the token, the explored one.
+func TestReservationTakesTheFinalPrice(t *testing.T) {
+	h := newHarness(t, campaigns{campaign(1)}, func(o *Options) { o.ExplorePPM = ppm })
+	const limit = 100_000_000
+	h.shares.left[1] = limit
+	var spent int64
+	differ := 0
+	for i := range 100 {
+		b := h.handle(newRequest()).Bids[0]
+		if got := h.shares.reserved[i].price; got != b.Token.BidPriceMicros {
+			t.Fatalf("reserved %d for a bid of %d", got, b.Token.BidPriceMicros)
+		}
+		spent += b.Token.BidPriceMicros
+		if b.Token.BidPriceMicros != b.Quote.PriceMicros {
+			differ++
+		}
+	}
+	if h.shares.left[1] != limit-spent || differ < 90 {
+		t.Errorf("left %d after %d, %d prices explored", h.shares.left[1], spent, differ)
+	}
+}
+
+// The time may run out between the start and the reading of the profile.
+func TestNoProfileCallAfterTheDeadline(t *testing.T) {
+	reads := 0
+	h := newHarness(t, campaigns{campaign(1)}, func(o *Options) {
+		o.Now = func() time.Time {
+			if reads++; reads == 1 {
+				return start
+			}
+			return start.Add(time.Second)
+		}
+	})
+	res, err := h.engine.Handle(context.Background(),
+		&Request{OpenRTB: newRequest(), Deadline: start.Add(45 * time.Millisecond)}, h.fetch)
+	if err != nil || res.Reason != Deadline || h.fetch.calls != 0 {
+		t.Errorf("%+v, %v, %d profile calls", res, err, h.fetch.calls)
+	}
+}
+
+// The share must be of max_bid (TZ 6.1), even when the global cap is below it.
+func TestShareOfMaxBidAboveTheGlobalCap(t *testing.T) {
+	const global, maxBid = 5_000_000, 10_000_000
+	h := newHarness(t, campaigns{campaign(1, func(c *dspv1.Campaign) { c.MaxBidMicros = maxBid })})
+	h.shares.left[1] = maxBid - 1
+	res := h.handle(newRequest())
+	if res.Reason != FilteredBudget || len(h.shares.wanted) != 1 || h.shares.wanted[0].maxBid != maxBid {
+		t.Errorf("a share of %d with the cap %d: %q, wanted %+v", int64(maxBid-1), global, res.Reason, h.shares.wanted)
+	}
+	h.shares.left[1] = maxBid
+	if res = h.handle(newRequest()); len(res.Bids) != 1 {
+		t.Error("a share of max_bid:", res.Reason)
+	}
 }
 
 // Dates and hours of campaigns are of business time.

@@ -3,7 +3,6 @@ package engine
 import (
 	"cmp"
 	"context"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -89,7 +88,8 @@ func (e *Engine) imp(ctx context.Context, q *request, imp *openrtb.Imp) Reason {
 			q.passed[i] = c
 		}
 	}
-	q.res.Candidates.Filtered += len(q.passed)
+	q.res.Candidates.Filtered += seen
+	q.res.Candidates.Kept += len(q.passed)
 	took(&q.res.Stages.Filter)
 	if len(q.passed) == 0 {
 		return reasonOfFilter[furthest]
@@ -201,7 +201,7 @@ func (e *Engine) filter(q *request, imp *openrtb.Imp, n int) (out candidate, sta
 	key := q.key(n)
 	share, ok := e.o.Shares.State(key, q.start)
 	if !ok || share.AvailableMicros < c.GetMaxBidMicros() {
-		e.o.Shares.Want(key)
+		e.o.Shares.Want(key, c.GetMaxBidMicros())
 		return out, failedBudget
 	}
 	if !c.GetPacingAsap() && rand.Uint32N(lease.FullPace) >= share.PacePPM {
@@ -267,7 +267,7 @@ func (e *Engine) reserve(q *request, imp *openrtb.Imp) Reason {
 		// One instant for the reservation and the number of the bid: the second
 		// of the open bids is BidMS / 1000.
 		now := e.o.Now()
-		if !e.o.Shares.Reserve(key, price, uint64(min(max(now.UnixMilli(), 0), math.MaxInt64))) {
+		if !e.o.Shares.Reserve(key, price, now) {
 			q.res.LeaseRejects++
 			attempts++
 			continue

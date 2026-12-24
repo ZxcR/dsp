@@ -41,7 +41,12 @@ func (c *fakeClock) Add(d time.Duration) {
 type reservation struct {
 	key   lease.Key
 	price int64
-	bidMS uint64
+	at    time.Time
+}
+
+type want struct {
+	key    lease.Key
+	maxBid int64
 }
 
 // shares gives every campaign what "left" says, or no limit.
@@ -51,10 +56,12 @@ type shares struct {
 	none     map[uint32]bool   // no live share
 	pace     map[uint32]uint32 // lease.FullPace by default
 	refuse   map[uint32]bool   // State promises, Reserve refuses
-	wanted   []lease.Key
+	wanted   []want
 	asked    []lease.Key
 	reserved []reservation
 	tries    int
+	// after runs at the end of Reserve.
+	after func()
 }
 
 func newShares() *shares {
@@ -78,15 +85,18 @@ func (s *shares) State(k lease.Key, _ time.Time) (lease.State, bool) {
 	return state, true
 }
 
-func (s *shares) Want(k lease.Key) {
+func (s *shares) Want(k lease.Key, maxBid int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.wanted = append(s.wanted, k)
+	s.wanted = append(s.wanted, want{k, maxBid})
 }
 
-func (s *shares) Reserve(k lease.Key, price int64, bidMS uint64) bool {
+func (s *shares) Reserve(k lease.Key, price int64, at time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.after != nil {
+		defer s.after() // only moves the clock of the test
+	}
 	s.tries++
 	if s.refuse[k.CampaignID] {
 		return false
@@ -97,7 +107,7 @@ func (s *shares) Reserve(k lease.Key, price int64, bidMS uint64) bool {
 		}
 		s.left[k.CampaignID] = left - price
 	}
-	s.reserved = append(s.reserved, reservation{k, price, bidMS})
+	s.reserved = append(s.reserved, reservation{k, price, at})
 	return true
 }
 
