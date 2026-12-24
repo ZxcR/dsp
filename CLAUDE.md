@@ -11,10 +11,11 @@
 
 ## Команды
 
-Появятся на этапе 0, полный список в разделе 9.3 ТЗ.
+Полный список в разделе 9.3 ТЗ. `bench`, `seed`, `run`, `ab`, `e2e` появятся на этапе 1, команды кластера на этапе 8.
 
 - Быстрая проверка `make check-fast SVC=bidder`, полная `make check`, границы сервисов `make boundaries`.
 - Один тест: `go test ./services/bidder/internal/engine -run TestName -count=1`.
+- Стенд: `make env` один раз, затем `make up`, `make health`, `make migrate`. Права, сети и папки: `make access`.
 - Поднять всё и сверить деньги: `make e2e`. Обновить один сервис: `make deploy SVC=bidder`.
 - Нагрузка: `make run S=steady RPS=2000`. Сравнить варианты: `make ab S=steady RPS=2000 PAIRS=5 VARIANT="env.bidder.GOGC=400"`.
 - Скрипты бюджета: `make lease-test`.
