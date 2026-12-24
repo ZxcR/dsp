@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -388,6 +389,27 @@ func TestRemovedLockStopsTheRun(t *testing.T) {
 // endless never finishes by itself.
 const endless = "SELECT count() FROM system.numbers"
 
+const runningEndless = "SELECT count() FROM system.processes WHERE startsWith(query, '" + endless + "')"
+
+// expiring is a context whose deadline passes when the test says so.
+type expiring struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c expiring) Done() <-chan struct{} { return c.done }
+
+func (c expiring) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// A cancel and a deadline interrupt the running statement. Both come only when
+// the server shows the statement as running, however long it took to get there.
 func TestCancelAndTimeLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -395,30 +417,56 @@ func TestCancelAndTimeLimit(t *testing.T) {
 	}{{"canceled", context.Canceled}, {"time limit", context.DeadlineExceeded}} {
 		t.Run(tc.name, func(t *testing.T) {
 			admin := server(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			r := newRunner(&messages{})
-			r.limits.run = 20 * time.Second
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
 			if tc.want == context.DeadlineExceeded {
-				r.limits.run = 3 * time.Second
-			} else {
-				r.beforeStatement = func(migration, int) { time.AfterFunc(time.Second, cancel) }
+				done := make(chan struct{})
+				ctx, end = expiring{t.Context(), done}, sync.OnceFunc(func() { close(done) })
+				defer end()
 			}
+			r := newRunner(&messages{})
+			// Far beyond the test: the server derives its own limit from it.
+			r.limits.run = 10 * time.Minute
 			// The lab account may not read system.numbers.
 			cfg := Config{Addr: serverAddr, User: adminUser, Password: adminPassword}
-			err := run(ctx, cfg, files(endless), r)
+			ended := make(chan error, 1)
+			go func() { ended <- run(ctx, cfg, files(endless), r) }()
+
+			poll := time.NewTicker(20 * time.Millisecond)
+			defer poll.Stop()
+			for count(t, admin, runningEndless) == 0 {
+				select {
+				case err := <-ended:
+					t.Fatalf("the run ended before its statement was seen: %v", err)
+				case <-poll.C:
+				}
+			}
+			end()
+			err := <-ended
 			wantError(t, err, "statement 1 of 1")
-			// The server may report its own max_execution_time before the client does.
-			if !errors.Is(err, tc.want) && !strings.Contains(err.Error(), "TIMEOUT_EXCEEDED") {
+			if !errors.Is(err, tc.want) {
 				t.Errorf("want %v, got %v", tc.want, err)
 			}
-			if tc.want == context.Canceled && ctx.Err() == nil {
-				t.Error("returned before the cancel")
+			// The server stops the query too. It needs a moment to see that the
+			// client is gone; if it never does, the time limit of go test ends this.
+			for count(t, admin, runningEndless) != 0 {
+				<-poll.C
 			}
 			if n := count(t, admin, tables+"'migration_lock'"); n != 0 {
 				t.Error("the lock is left")
 			}
 		})
+	}
+}
+
+// limits.run bounds the whole run. It has passed before anything is done here,
+// so the speed of the server does not matter.
+func TestLimitOfTheRun(t *testing.T) {
+	server(t)
+	r := newRunner(&messages{})
+	r.limits.run = time.Nanosecond
+	if err := run(t.Context(), labConfig(), files(twoTables), r); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("want a deadline, got %v", err)
 	}
 }
 
