@@ -50,6 +50,9 @@ type Request struct {
 	AuctionType uint8 // FirstPrice or SecondPrice
 	Imps        []Imp // the impressions to bid on, in the order of the request
 	Skipped     []Skipped
+	// LastSkipped reports that the last impression looked at is in Skipped:
+	// the two lists alone do not keep the order of the request.
+	LastSkipped bool
 
 	// From "site", or from "app" when there is no site.
 	Domain      string
@@ -220,6 +223,7 @@ func Parse(body []byte, ex Exchange, maxImps int) (*Request, error) {
 		if foreign {
 			reason = UnsupportedImp
 		}
+		r.LastSkipped = reason != ""
 		if reason != "" {
 			r.Skipped = append(r.Skipped, Skipped{ImpID: id.ID, Reason: reason})
 			continue

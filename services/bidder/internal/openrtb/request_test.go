@@ -201,3 +201,19 @@ func TestParseSiteOrApp(t *testing.T) {
 		t.Errorf("site goes first: %+v", r)
 	}
 }
+
+// The two lists lose the order of the impressions; the reason of a request
+// without bids is that of the last one (TZ 6.1).
+func TestLastSkipped(t *testing.T) {
+	const good, bad = `{"id":"g","banner":{"w":1,"h":1}}`, `{"id":"b"}`
+	for imps, want := range map[string]bool{
+		good: false, bad: true, bad + "," + good: false, good + "," + bad: true,
+		// Impressions past max_imps are not looked at.
+		good + "," + good + "," + bad: false,
+	} {
+		r, err := Parse([]byte(`{"id":"r","imp":[`+imps+`]}`), Exchange{Number: 1, Currency: "RUB"}, 2)
+		if err != nil || r.LastSkipped != want {
+			t.Errorf("%s: %v, %v", imps, r, err)
+		}
+	}
+}

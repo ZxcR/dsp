@@ -301,6 +301,8 @@ func TestViolations(t *testing.T) {
 			"platform/token/bad_float.go":                   "package token\n\nvar badShare = 1e-1\n\nvar _ = badShare\n",
 			"platform/money/bad_float.go":                   "package money\n\nfunc badRatio(a, b int64) int64 { return int64(float64(a) / float64(b)) }\n",
 			"services/bidder/internal/openrtb/bad_float.go": "package openrtb\n\nconst badShare = 0.5\n",
+			"services/bidder/internal/engine/bad_float.go":  "package engine\n\nconst badShare = 0.5\n",
+			"services/bidder/internal/lease/bad_float.go":   "package lease\n\nconst badShare = 0.5\n",
 			// Tests compare with fractions.
 			"services/billing/fine_test.go": billing("var _ = 0.5"),
 		}
