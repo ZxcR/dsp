@@ -1,9 +1,11 @@
 package compose_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -162,15 +164,14 @@ func TestStepsOfChecks(t *testing.T) {
 		"boundaries": steps("boundaries-imports", "boundaries-db", "boundaries-buf-lint", "boundaries-buf-breaking"),
 		"lint":       steps("lint-go", "lint-own"),
 		// And what the steps run.
-		"fmt":        {"sh tools/fmt.sh"},
-		"vet":        {"go vet"},
-		"lint-go":    {"sh tools/lint.sh\n"},
-		"lint-own":   {"go -C tools/repocheck run . -root ../.."},
-		"lint-ci":    {"sh tools/actionlint.sh\n"},
-		"test-race":  {"go test -race"},
-		"test-tools": {"go -C tools/repocheck test"},
-		"fuzz": {"platform/token:FuzzOpenToken", "services/bidder/internal/openrtb:FuzzParseRequest",
-			"sh tools/fuzz.sh $targets"},
+		"fmt":                     {"sh tools/fmt.sh"},
+		"vet":                     {"go vet"},
+		"lint-go":                 {"sh tools/lint.sh\n"},
+		"lint-own":                {"go -C tools/repocheck run . -root ../.."},
+		"lint-ci":                 {"sh tools/actionlint.sh\n"},
+		"test-race":               {"go test -race"},
+		"test-tools":              {"go -C tools/repocheck test"},
+		"fuzz":                    {"sh tools/fuzz.sh"}, // the targets: TestFuzzTargetsByProgram
 		"vuln":                    {"sh tools/vuln.sh"},
 		"boundaries-imports":      {"go build ./...", "tools/lint.sh --enable-only depguard", "lint-own"},
 		"boundaries-db":           {"deploy/compose/boundaries-db.sh \n"},
@@ -226,6 +227,85 @@ func TestFuzzScript(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Which fuzz targets "make fuzz" runs for SVC, seen from what it runs: a go
+// that lists packages for real and only reports the targets it is asked to fuzz.
+func TestFuzzTargetsByProgram(t *testing.T) {
+	real, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n[ \"$1\" != test ] || { echo 'fuzz: elapsed: 1s'; exit 0; }\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{"platform/token FuzzOpenToken", "services/bidder/internal/openrtb FuzzParseRequest"}
+	// lab may import neither package (.golangci.yml).
+	for svc, want := range map[string]bool{"": true, "bidder": true, "lab": false} {
+		cmd := exec.Command("make", "--no-print-directory", "-C", "../..", "fuzz")
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"MAKEFLAGS=", "MFLAGS=", "MAKELEVEL=", "SVC="+svc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("SVC=%s: %v: %s", svc, err, out)
+		}
+		for _, target := range targets {
+			if strings.Contains(string(out), "== "+target+"\n") != want {
+				t.Errorf("SVC=%s: %s must run: %v:\n%s", svc, target, want, out)
+			}
+		}
+	}
+}
+
+// With SVC the list holds what the tests of the program are built from, and go
+// takes every name of it, also when the tests are in a package of their own.
+func TestScopeWithExternalTests(t *testing.T) {
+	script, err := filepath.Abs("../../tools/scope.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Read here, so that go test does not keep an old result.
+	if _, err := os.ReadFile(script); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":                 "module dsp-lab\n\ngo 1.27\n",
+		"services/a/a.go":        "package a\n",
+		"services/a/a_test.go":   "package a_test\n\nimport (\n\t_ \"dsp-lab/platform/helper\"\n\t_ \"dsp-lab/services/a\"\n)\n",
+		"platform/helper/h.go":   "package helper\n",
+		"platform/unused/u.go":   "package unused\n",
+		"services/other/main.go": "package main\n\nfunc main() {}\n",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(name string, args ...string) string {
+		cmd := exec.Command(name, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "SVC=a", "GOWORK=off", "GOFLAGS=-buildvcs=false")
+		out, err := cmd.Output()
+		if err != nil {
+			var failed *exec.ExitError
+			if errors.As(err, &failed) {
+				out = failed.Stderr
+			}
+			t.Fatalf("%s %v: %v: %s", name, args, err, out)
+		}
+		return string(out)
+	}
+	pkgs := strings.Fields(run("sh", script))
+	if want := []string{"dsp-lab/platform/helper", "dsp-lab/services/a"}; !slices.Equal(pkgs, want) {
+		t.Errorf("packages %q, want %q", pkgs, want)
+	}
+	run("go", append([]string{"list"}, pkgs...)...)
 }
 
 // Without a list of storages the checks cover all three: a shorter default

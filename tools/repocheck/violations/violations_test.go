@@ -292,14 +292,15 @@ func TestViolations(t *testing.T) {
 				"func badField(c config.Budget) { _ = c.PacingStep }"),
 			"services/billing/bad_list.go": billing("import \"dsp-lab/platform/config\"\n\n" +
 				"func badList(c config.Budget) int { return len(c.DayCurve) }"),
-			"services/billing/bad_math.go":      billing("import \"math\"\n\nvar _ = math.Sqrt(4)"),
-			"services/billing/bad_const.go":     billing("import \"math\"\n\nconst badScale = math.Pi"),
-			"services/billing/bad_complex.go":   billing("var _ = complex(1, 2)"),
-			"services/billing/bad_parse.go":     billing("import \"strconv\"\n\nvar _, _ = strconv.ParseFloat(\"1\", 64)"),
-			"services/billing/bad_big.go":       billing("import \"math/big\"\n\nvar _ = new(big.Float)"),
-			"services/budgeter/internal/bad.go": "package internal\n\nconst Share = .25\n",
-			"platform/token/bad_float.go":       "package token\n\nvar badShare = 1e-1\n\nvar _ = badShare\n",
-			"platform/money/bad_float.go":       "package money\n\nfunc badRatio(a, b int64) int64 { return int64(float64(a) / float64(b)) }\n",
+			"services/billing/bad_math.go":                  billing("import \"math\"\n\nvar _ = math.Sqrt(4)"),
+			"services/billing/bad_const.go":                 billing("import \"math\"\n\nconst badScale = math.Pi"),
+			"services/billing/bad_complex.go":               billing("var _ = complex(1, 2)"),
+			"services/billing/bad_parse.go":                 billing("import \"strconv\"\n\nvar _, _ = strconv.ParseFloat(\"1\", 64)"),
+			"services/billing/bad_big.go":                   billing("import \"math/big\"\n\nvar _ = new(big.Float)"),
+			"services/budgeter/internal/bad.go":             "package internal\n\nconst Share = .25\n",
+			"platform/token/bad_float.go":                   "package token\n\nvar badShare = 1e-1\n\nvar _ = badShare\n",
+			"platform/money/bad_float.go":                   "package money\n\nfunc badRatio(a, b int64) int64 { return int64(float64(a) / float64(b)) }\n",
+			"services/bidder/internal/openrtb/bad_float.go": "package openrtb\n\nconst badShare = 0.5\n",
 			// Tests compare with fractions.
 			"services/billing/fine_test.go": billing("var _ = 0.5"),
 		}

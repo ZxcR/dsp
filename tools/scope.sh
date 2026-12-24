@@ -21,5 +21,6 @@ if [ -z "$dir" ]; then
 	exit 1
 fi
 all=$(go list -deps -test -f '{{.ImportPath}}' "./$dir/...")
-# "p [p.test]" and "p.test" are what the tests are built from.
-printf '%s\n' "$all" | sed 's/ \[.*//; /\.test$/d' | grep -E '^dsp-lab(/|$)' | sort -u
+# "p [p.test]" and "p.test" are what the tests are built from. "p_test [p.test]"
+# holds the tests of package p_test: go knows no package of that name.
+printf '%s\n' "$all" | sed '/^\(.*\)_test \[\1\.test\]$/d; s/ \[.*//; /\.test$/d' | grep -E '^dsp-lab(/|$)' | sort -u

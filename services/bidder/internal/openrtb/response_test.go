@@ -200,6 +200,31 @@ func TestResponseSeats(t *testing.T) {
 	}
 }
 
+// The token names the exchange of the request, and an exchange without "burl"
+// still gets the pixel of the show.
+func TestResponseOfAnotherExchange(t *testing.T) {
+	second := Exchange{Number: 2, Currency: "RUB", DefaultAuctionType: FirstPrice}
+	r, err := Parse([]byte(withImp(banner)), second, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid := testBid("1", 1000)
+	bid.Token.ExchangeID = 1 // overwritten
+	out := respond(t, r, bid).SeatBid[0].Bid[0]
+	if out.BURL != "" {
+		t.Errorf("burl: %s", out.BURL)
+	}
+	found := append([]string{out.NURL}, links.FindAllString(out.ADM, -1)...)
+	if len(found) != 3 || !strings.Contains(found[2], "/v1/imp?") {
+		t.Fatalf("links: %v", found)
+	}
+	for _, link := range found {
+		if got := opened(t, link).ExchangeID; got != 2 {
+			t.Errorf("exchange %d in %s", got, link)
+		}
+	}
+}
+
 func TestResponseOptionalFields(t *testing.T) {
 	r := parse(t, withImp(banner))
 	r.Exchange.SendsBurl = false
@@ -252,6 +277,11 @@ func TestBuildRefusesMistakes(t *testing.T) {
 	r := parse(t, withImp(banner))
 	good := testBid("1", 1000)
 	unstamped, otherTime, free, negative := good, good, good, good
+	noDay, noAdvertiser, noCampaign, noCreative := good, good, good, good
+	noDay.Token.BudgetDay = 0
+	noAdvertiser.Token.AdvertiserID = 0
+	noCampaign.Token.CampaignID = 0
+	noCreative.Token.CreativeID = 0
 	unstamped.Token.BidID = [16]byte{}
 	otherTime.Token.BidMS++
 	free.Token.BidPriceMicros = 0
@@ -259,6 +289,8 @@ func TestBuildRefusesMistakes(t *testing.T) {
 	for name, bids := range map[string][]Bid{
 		"no bids": nil, "no number": {unstamped}, "time differs": {otherTime}, "free": {free},
 		"negative": {negative}, "number twice": {good, good},
+		"no budget day": {noDay}, "no advertiser": {noAdvertiser}, "no campaign": {noCampaign},
+		"no creative": {noCreative}, "one bad of two": {testBid("1", 1000), noCampaign},
 	} {
 		if body, err := builder(t).Build(r, bids); err == nil || body != nil {
 			t.Errorf("%s: accepted: %s", name, body)

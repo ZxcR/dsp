@@ -41,8 +41,10 @@ func Stamp(t *token.Token, now time.Time) {
 type Bid struct {
 	ImpID string
 	// Token holds the numbers and the price of the bid; "price", "id", "cid" and
-	// "crid" of the response are taken from it. The engine calls Stamp and fills
-	// the rest; ExchangeID and UserID are overwritten from the Request.
+	// "crid" of the response are taken from it. The engine calls Stamp, which
+	// sets BidID and BidMS, and must fill BudgetDay, AdvertiserID, CampaignID,
+	// CreativeID and BidPriceMicros, all non-zero, and Flags (0 is a valid
+	// value). ExchangeID and UserID are overwritten from the Request.
 	Token token.Token
 
 	// The fields of the creative. They are data of the advertiser.
@@ -128,8 +130,11 @@ type wireExt struct {
 // Build returns the body of the response to req. Bids are grouped by
 // advertiser, seats in the order of their first bid; "bidid" is the number of
 // the first bid. An error means a mistake of the caller: no bids (the answer is
-// then 204), a bid without Stamp, two bids with one number or a price that is
-// not positive.
+// then 204), a bid without Stamp, two bids with one number, a price that is
+// not positive or a zero BudgetDay, AdvertiserID, CampaignID or CreativeID.
+//
+// Never pass one bid to Build a second time: its number is the nonce of its
+// token. Build sees repeats within one call only.
 //
 // The body carries the tokens: do not log it.
 func (b *Builder) Build(req *Request, bids []Bid) ([]byte, error) {
@@ -151,6 +156,10 @@ func (b *Builder) Build(req *Request, bids []Bid) ([]byte, error) {
 		numbers[t.BidID] = true
 		if t.BidPriceMicros <= 0 {
 			return nil, errors.New("openrtb: bid price is not positive")
+		}
+		if t.BudgetDay == 0 || t.AdvertiserID == 0 || t.CampaignID == 0 || t.CreativeID == 0 {
+			// The money of such a bid could not be accounted.
+			return nil, errors.New("openrtb: bid without a budget day, advertiser, campaign or creative")
 		}
 		price, err := money.CPMFromMicros(t.BidPriceMicros)
 		if err != nil {

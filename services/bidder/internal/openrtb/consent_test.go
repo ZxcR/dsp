@@ -119,3 +119,24 @@ func TestStamp(t *testing.T) {
 		}
 	}
 }
+
+// Every bit after the time, but the version and the variant, is random: each of
+// them differs between numbers of one millisecond.
+func TestStampRandomBits(t *testing.T) {
+	now := time.UnixMilli(1_798_012_800_123)
+	var first token.Token
+	Stamp(&first, now)
+	var changed [16]byte
+	// A random bit stays the same all this time once in 2^199.
+	for range 199 {
+		var next token.Token
+		Stamp(&next, now)
+		for i := range changed {
+			changed[i] |= first.BidID[i] ^ next.BidID[i]
+		}
+	}
+	want := [16]byte{6: 0x0f, 7: 0xff, 8: 0x3f, 9: 0xff, 10: 0xff, 11: 0xff, 12: 0xff, 13: 0xff, 14: 0xff, 15: 0xff}
+	if changed != want {
+		t.Errorf("bits that change: %x, want %x", changed, want)
+	}
+}

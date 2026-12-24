@@ -32,6 +32,7 @@ import (
 // moneyPackages keep money: no fractions outside their tests.
 var moneyPackages = []string{
 	"./platform/money/...", "./platform/token/...", "./services/budgeter/...", "./services/billing/...",
+	"./services/bidder/internal/openrtb/...",
 }
 
 func main() {
