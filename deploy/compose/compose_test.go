@@ -24,6 +24,7 @@ type service struct {
 	Entrypoint  []string          `yaml:"entrypoint"`
 	Profiles    []string          `yaml:"profiles"`
 	Cpuset      string            `yaml:"cpuset"`
+	Cpus        string            `yaml:"cpus"`
 	MemLimit    string            `yaml:"mem_limit"`
 	Environment map[string]string `yaml:"environment"`
 	Networks    yaml.Node         `yaml:"networks"`
@@ -318,14 +319,28 @@ func TestContainers(t *testing.T) {
 		"bidder": "0-1", "lab": "2-3",
 		"kafka": "6-7", "clickhouse": "6-7", "prometheus": "6-7", "grafana": "6-7", "pyroscope": "6-7",
 	}
+	pinned, free := envFile(t, "cpus-pinned.env"), envFile(t, "cpus-free.env")
+	// Both files define the same names, and the free one leaves all empty.
+	if a, b := slices.Sorted(maps.Keys(pinned)), slices.Sorted(maps.Keys(free)); !slices.Equal(a, b) {
+		t.Errorf("the files of cores define different names: %v and %v", a, b)
+	}
+	for name, value := range free {
+		if value != "" {
+			t.Errorf("cpus-free.env pins %s=%s", name, value)
+		}
+	}
 	programs := []string{"bidder", "tracker", "budgeter", "profiler", "analytics", "control", "billing", "trainer", "lab"}
 	for name, s := range services(t) {
 		want := cpus[name]
 		if want == "" {
 			want = "4-5"
 		}
-		if s.Cpuset != want {
-			t.Errorf("%s runs on %q, want %q", name, s.Cpuset, want)
+		if got := pinned[referenced(s.Cpuset)]; got != want {
+			t.Errorf("%s runs on %q (%s), want %q", name, got, s.Cpuset, want)
+		}
+		// A limit of processors larger than the machine is refused too.
+		if s.Cpus != "" {
+			t.Errorf("%s: cpus %q is not handled for a small machine", name, s.Cpus)
 		}
 		if slices.Contains(programs, name) || name == "kafkactl" {
 			if !strings.HasPrefix(s.Image, "dsp-"+name+":${IMAGE_VERSION") {

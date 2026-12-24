@@ -2,9 +2,10 @@
 SHELL := /bin/sh
 .SHELLFLAGS := -eu -c
 
-.PHONY: env up down logs health gen migrate boundaries check-fast check image deploy lease-test \
+.PHONY: env up down logs health gen migrate migrate-check access diag build-cache \
+	boundaries check-fast check image deploy lease-test \
 	bench seed run ab e2e kind-e2e cluster-up cluster-down \
-	fmt vet lint lint-go lint-own test-race test-tools fuzz vuln \
+	fmt vet lint lint-go lint-own lint-ci test-race test-tools fuzz vuln \
 	boundaries-imports boundaries-buf-lint boundaries-buf-breaking boundaries-db
 
 # Secrets of Compose; "make env" creates the file.
@@ -13,6 +14,10 @@ ENV_FILE ?= .env
 LIMITS ?= 8gb
 # 0 leaves Prometheus, Grafana and Pyroscope out.
 OBS ?= 1
+# 1 makes "make down" delete the volumes, with all the data of the stand.
+VOLUMES ?=
+# Folder of "make build-cache".
+BUILD_CACHE ?=
 # One program for check-fast, check, image, deploy and logs.
 SVC ?=
 export ENV_FILE LIMITS OBS SVC
@@ -36,10 +41,10 @@ up:
 	$(DC) $(OBS_PROFILE) up -d --no-build --wait --wait-timeout 180
 	$(DC) --profile tools run --rm -T --no-deps kafkactl topics
 
-# Volumes stay. Without the compose file, so that it works without the file of
-# secrets: the containers and networks are found by the name of the project.
+# Volumes stay unless VOLUMES=1. Without the compose file, so that it works
+# without the file of secrets: everything is found by the name of the project.
 down:
-	docker compose -p dsp-lab down --remove-orphans
+	docker compose -p dsp-lab down --remove-orphans $(if $(filter 1,$(VOLUMES)),--volumes)
 
 logs:
 	@test -n "$(SVC)" || { echo "make logs SVC=<name>"; exit 1; }
@@ -57,6 +62,24 @@ migrate:
 	$(DC) run --rm -T --no-deps billing migrate
 	$(DC) run --rm -T --no-deps analytics migrate
 	$(DC) run --rm -T --no-deps lab migrate
+
+# After "make migrate": runs it once more and fails if anything was changed.
+migrate-check:
+	deploy/compose/migrate-check.sh
+
+# Rights in the storages, networks and file folders of the running system, after
+# "make up" and "make migrate".
+access:
+	deploy/compose/check-access.sh
+
+# State of the containers and tails of their logs, with the secrets hidden.
+diag:
+	deploy/compose/diag.sh
+
+# For CI: creates the builder BUILDX_BUILDER and keeps the layers with the Go
+# modules in the folder BUILD_CACHE. The builds that follow use this builder.
+build-cache:
+	deploy/compose/build-cache.sh "$(BUILD_CACHE)"
 
 image:
 	@test -z "$(SVC)" || test -n "$(filter $(SVC),$(IMAGES))" || { echo "unknown SVC=$(SVC): want one of $(IMAGES)"; exit 1; }
@@ -83,6 +106,7 @@ check:
 	@$(STEP) fmt
 	@$(STEP) vet
 	@$(STEP) lint
+	@$(STEP) lint-ci
 	@$(STEP) test-race
 	@$(STEP) test-tools
 	@$(STEP) fuzz
@@ -117,6 +141,10 @@ lint-go:
 # Floating point in money code, nolint, a rule for each service.
 lint-own:
 	go -C tools/repocheck run . -root ../..
+
+# The workflows of GitHub.
+lint-ci:
+	sh tools/actionlint.sh
 
 test-race:
 	pkgs=$$(sh tools/scope.sh); go test -race -count=1 $$pkgs

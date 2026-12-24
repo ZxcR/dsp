@@ -1,11 +1,14 @@
 #!/bin/sh
-# docker compose for this project, with the memory set and the file of secrets.
+# docker compose for this project, with the memory set, the sets of cores and
+# the file of secrets.
 #   LIMITS   8gb (default) or 12gb
 #   ENV_FILE secrets made by "make env", default .env; a relative path counts
 #            from the current folder. A variable of the shell with a name from
 #            this file does not replace its value.
 #   DC_PROJECT  dsp-lab (default) or dsp-lab-check, the project of the checks
-#   DC_FILE     another compose file of the same folder (check-project.sh)
+# Containers are pinned to cores (cpus-pinned.env) only if Docker has at least 8
+# of them, otherwise not at all (cpus-free.env), which "up" and "run" say on
+# stderr.
 set -eu
 here=$(dirname "$0")
 LIMITS=${LIMITS:-8gb}
@@ -19,8 +22,34 @@ if [ ! -f "$ENV_FILE" ]; then
 	echo "no file of secrets $ENV_FILE: run make env" >&2
 	exit 1
 fi
+ncpu=$(docker info --format '{{.NCPU}}') || ncpu=""
+case $ncpu in
+# Without a daemon the CLI prints 0 and succeeds.
+'' | 0 | *[!0-9]*) echo "cannot ask Docker for its number of cores, got '$ncpu'" >&2; exit 1 ;;
+esac
+cpus=$here/cpus-pinned.env
+if [ "$ncpu" -lt 8 ]; then
+	cpus=$here/cpus-free.env
+	# Only where containers start: callers compare the whole output of "exec".
+	value=""
+	for arg in "$@"; do
+		if [ -n "$value" ]; then
+			value=""
+			continue
+		fi
+		case $arg in
+		--profile) value=1 ;;
+		-*) ;;
+		up | run)
+			echo "containers are not pinned to cores (Docker has $ncpu, fewer than 8): measurements here do not count" >&2
+			break
+			;;
+		*) break ;;
+		esac
+	done
+fi
 # Compose prefers the shell to the env files.
-for name in $(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$ENV_FILE"); do
+for name in $(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$cpus" "$ENV_FILE"); do
 	case $name in
 	ENV_FILE | LIMITS | PATH | HOME) ;;
 	*) unset "$name" ;;
@@ -35,4 +64,4 @@ IMAGE_VERSION=${IMAGE_VERSION:-$("$here"/version.sh)}
 export IMAGE_VERSION
 
 exec docker compose -p "$project" --project-directory "$here" \
-	--env-file "$here/limits-$LIMITS.env" --env-file "$ENV_FILE" -f "${DC_FILE:-$here/compose.yaml}" "$@"
+	--env-file "$here/limits-$LIMITS.env" --env-file "$cpus" --env-file "$ENV_FILE" -f "$here/compose.yaml" "$@"

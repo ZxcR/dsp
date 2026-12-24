@@ -1,0 +1,65 @@
+# Checks every push (docs/decisions/009-ci.md). The steps call targets of the
+# Makefile; deploy/ci/workflow_test.go holds the rules of this file.
+# No concurrency group: a later push never cancels the run of an earlier one.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  # "make check" and the script of the leases.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # buf breaking compares with the history
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # Keeps the modules and the build cache of Go between runs.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            tools/*/go.sum
+      - run: make check
+        env:
+          # On main: the state of the branch before this push.
+          BUF_BREAKING_BEFORE: ${{ github.event.before }}
+      - run: make lease-test
+
+  # The images of all programs and the whole system on them, built once.
+  stand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BUILDX_BUILDER: dsp-ci
+      # Without Prometheus, Grafana and Pyroscope: 8 GB of memory.
+      OBS: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/buildkit
+          # No restore-keys: the folder only ever holds the layers of one key.
+          key: buildkit-${{ runner.os }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum', 'deploy/compose/build-cache.sh') }}
+      - run: make build-cache BUILD_CACHE="$RUNNER_TEMP/buildkit"
+      - run: make env
+      - run: make image
+      - run: make up
+      - run: make health
+      - run: make migrate
+      - run: make migrate-check
+      - run: make access
+      - run: make diag
+        if: failure()
+      - run: make down VOLUMES=1
+        if: always()

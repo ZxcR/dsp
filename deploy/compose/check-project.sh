@@ -17,7 +17,6 @@ export DC_PROJECT=dsp-lab-check
 export ENV_FILE="$check_dir/secrets"
 # A tag of its own: the images of the working project keep theirs.
 export IMAGE_VERSION=check
-unset DC_FILE
 
 dc() { "$here"/dc.sh "$@"; }
 
@@ -42,15 +41,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "$here"/env.sh "$ENV_FILE" >/dev/null
-
-# The sets of cores of compose.yaml are made for 8 logical ones: on a smaller
-# machine (CI) Docker refuses to start such a container. CHECK_CPUS overrides
-# the count, to try this.
-cpus=${CHECK_CPUS:-$(docker info --format '{{.NCPU}}')}
-if [ "$cpus" -lt 8 ]; then
-	sed '/^[[:space:]]*cpuset:/d' "$here/compose.yaml" >"$check_dir/compose.yaml"
-	export DC_FILE="$check_dir/compose.yaml"
-fi
 
 # Left by a run that was killed.
 remove_project >/dev/null 2>&1

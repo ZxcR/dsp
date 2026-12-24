@@ -2,10 +2,13 @@
 #   docker build --build-arg SERVICE=bidder -t dsp-bidder:<version> .
 # Base images are pinned by digest. The builder matches the Go version of go.mod.
 
-FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS deps
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+
+# A stage apart from deps, which CI caches (deploy/compose/build-cache.sh).
+FROM deps AS build
 COPY . .
 # Declared here so that the layers above are the same for every image.
 ARG SERVICE

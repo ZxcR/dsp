@@ -69,6 +69,29 @@ func write(t *testing.T, path string, data []byte, mode fs.FileMode) {
 	}
 }
 
+// keepBranches puts HEAD and the local main of the copy back when the test ends,
+// whatever branch the repository under test is on, or none.
+func (r repository) keepBranches(t *testing.T) {
+	t.Helper()
+	git := func(args ...string) string { return strings.TrimSpace(command(t, r.dir, "git", args...)) }
+	head := git("rev-parse", "HEAD")
+	branch := git("rev-parse", "--abbrev-ref", "HEAD") // "HEAD" when detached
+	old := git("for-each-ref", "--format=%(objectname)", "refs/heads/main")
+	t.Cleanup(func() {
+		// Moving HEAD without touching the files.
+		git("update-ref", "--no-deref", "HEAD", head)
+		if old == "" {
+			git("update-ref", "-d", "refs/heads/main")
+		} else {
+			git("update-ref", "refs/heads/main", old)
+		}
+		if branch != "HEAD" {
+			git("symbolic-ref", "HEAD", "refs/heads/"+branch)
+		}
+		git("reset", "--quiet")
+	})
+}
+
 // add writes new files and removes them when the test ends.
 func (r repository) add(t *testing.T, files map[string]string) {
 	t.Helper()
@@ -107,7 +130,9 @@ func (r repository) make(args ...string) (string, error) {
 	// The settings of the make that runs this test must not reach this one.
 	for _, entry := range os.Environ() {
 		switch name, _, _ := strings.Cut(entry, "="); name {
-		case "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "SVC", "ENV_FILE", "STORES":
+		case "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "SVC", "ENV_FILE", "STORES",
+			// Of CI: the copy has its own history.
+			"BUF_BREAKING_BEFORE", "GITHUB_REF":
 		default:
 			cmd.Env = append(cmd.Env, entry)
 		}
@@ -219,8 +244,15 @@ func TestViolations(t *testing.T) {
 				"var Permitted = time.Now //permit:time.Now\n",
 			"services/tracker/internal/bad/main.go": "package bad\n\nimport \"time\"\n\nvar NotAProgram = time.Now\n",
 			"lab/internal/admin/bad_now.go":         "package admin\n\nimport \"time\"\n\nvar badNow = time.Now\n\nvar _ = badNow\n",
-			"lab/internal/admin/bad_now_test.go":    "package admin\n\nimport \"time\"\n\nvar _ = time.Now\n",
-			"platform/money/bad_sleep_test.go":      "package money\n\nimport \"time\"\n\nfunc init() { time.Sleep(0) }\n",
+			// Tests of services and lab may read the clock, but not sleep.
+			"lab/internal/admin/fine_now_test.go": "package admin\n\nimport \"time\"\n\nvar _ = time.Now\n",
+			"services/tracker/internal/bad/fine_now_test.go": "package bad\n\nimport \"time\"\n\n" +
+				"var _, _, _ = time.Now, time.Since, time.Until\n",
+			"services/tracker/internal/bad/sleep_test.go": "package bad\n\nimport \"time\"\n\nfunc init() { time.Sleep(0) }\n",
+			"lab/internal/admin/bad_sleep_test.go":        "package admin\n\nimport \"time\"\n\nfunc init() { time.Sleep(0) }\n",
+			// A name that only looks like a test file.
+			"services/tracker/internal/bad/now_test_helper.go": "package bad\n\nimport \"time\"\n\nvar Helper = time.Now\n",
+			"platform/money/bad_sleep_test.go":                 "package money\n\nimport \"time\"\n\nfunc init() { time.Sleep(0) }\n",
 			// main.go may read the clock, but not sleep.
 			"services/tracker/clock.go": "package main\n\nimport \"time\"\n\nvar _ = time.Now\n",
 		})
@@ -231,14 +263,19 @@ func TestViolations(t *testing.T) {
 			"services/tracker/internal/bad/now.go", "services/tracker/internal/bad/alias.go",
 			"services/tracker/internal/bad/dot.go", "services/tracker/internal/bad/permit.go",
 			"services/tracker/internal/bad/main.go", "services/tracker/clock.go",
-			"lab/internal/admin/bad_now.go", "lab/internal/admin/bad_now_test.go",
+			"lab/internal/admin/bad_now.go", "services/tracker/internal/bad/now_test_helper.go",
 		} {
 			reasons = append(reasons, []string{file, "clock-read:"})
 		}
 		reasons = append(reasons,
 			[]string{"platform/money/bad_sleep_test.go", "sleep:"},
+			[]string{"services/tracker/internal/bad/sleep_test.go", "sleep:"},
+			[]string{"lab/internal/admin/bad_sleep_test.go", "sleep:"},
 			[]string{"services/budgeter/main.go", "sleep:"})
 		out := r.fails(t, reasons, "lint-go")
+		if strings.Contains(out, "fine_now_test.go") {
+			t.Error("a test may read the clock:\n" + out)
+		}
 		for line := range strings.Lines(out) {
 			if strings.Contains(line, "services/budgeter/main.go") && strings.Contains(line, "clock-read:") {
 				t.Error("main.go may hand time.Now to the clocks: " + line)
@@ -312,6 +349,14 @@ func TestViolations(t *testing.T) {
 		r.fails(t, [][]string{{"service reporter has no import rule"}}, "lint-own")
 	})
 
+	t.Run("broken workflow", func(t *testing.T) {
+		r.passes(t, "lint-ci")
+		r.add(t, map[string]string{".github/workflows/bad.yml": "name: bad\non: push\njobs:\n  a:\n" +
+			"    runs-on: ubuntu-24.04\n    needs: missing\n    steps:\n      - run: echo ${{ github.unknown }}\n"})
+		r.fails(t, [][]string{{"bad.yml", `job "a" needs job "missing"`}, {"bad.yml", `property "unknown" is not defined`}},
+			"lint-ci")
+	})
+
 	const events = "api/proto/dsp/v1/events.proto"
 	t.Run("deleted protobuf field", func(t *testing.T) {
 		r.replace(t, events, "string domain = 19;", "reserved 19;\n  reserved \"domain\";")
@@ -328,6 +373,11 @@ func TestViolations(t *testing.T) {
 		const ref = "refs/remotes/origin/main"
 		old := strings.TrimSpace(command(t, r.dir, "git", "for-each-ref", "--format=%(objectname)", ref))
 		command(t, r.dir, "git", "update-ref", ref, "HEAD")
+		// A local main, there if the repository under test is on it, would be
+		// compared first: only origin/main is to have the contracts.
+		r.keepBranches(t)
+		command(t, r.dir, "git", "checkout", "--quiet", "--detach")
+		command(t, r.dir, "git", "update-ref", "-d", "refs/heads/main")
 		t.Cleanup(func() {
 			if old == "" {
 				command(t, r.dir, "git", "update-ref", "-d", ref)
@@ -337,6 +387,17 @@ func TestViolations(t *testing.T) {
 		})
 		r.replace(t, events, "string domain = 19;", "")
 		r.fails(t, [][]string{{"buf breaking: against " + ref}, {`Previously present field "19"`}}, "boundaries-buf-breaking")
+	})
+
+	// The commit on main itself, where comparing with main compares it with
+	// itself. More states of main are in breaking_test.go.
+	t.Run("deleted protobuf field committed on main", func(t *testing.T) {
+		r.keepBranches(t)
+		r.replace(t, events, "string domain = 19;", "")
+		command(t, r.dir, "git", "checkout", "--quiet", "-B", "main")
+		command(t, r.dir, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+			"commit", "--quiet", "--message=delete", "--", events)
+		r.fails(t, [][]string{{events, `Previously present field "19"`, `"BidLog" was deleted`}}, "boundaries-buf-breaking")
 	})
 
 	t.Run("shallow clone without the history", func(t *testing.T) {

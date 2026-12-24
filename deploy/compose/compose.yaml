@@ -27,7 +27,7 @@ services:
     <<: *program
     image: dsp-bidder:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: bidder, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "0-1"
+    cpuset: "${CPUSET_BIDDER?}"
     mem_limit: ${LIMIT_BIDDER:?}
     environment:
       DSP_PROFILE: laptop
@@ -48,7 +48,7 @@ services:
     <<: *program
     image: dsp-tracker:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: tracker, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_TRACKER:?}
     environment:
       DSP_PROFILE: laptop
@@ -66,7 +66,7 @@ services:
     <<: *program
     image: dsp-budgeter:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: budgeter, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_BUDGETER:?}
     environment:
       DSP_PROFILE: laptop
@@ -82,7 +82,7 @@ services:
     <<: *program
     image: dsp-profiler:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: profiler, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_PROFILER:?}
     environment:
       DSP_PROFILE: laptop
@@ -100,7 +100,7 @@ services:
     <<: *program
     image: dsp-analytics:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: analytics, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_ANALYTICS:?}
     environment:
       DSP_PROFILE: laptop
@@ -123,7 +123,7 @@ services:
     <<: *program
     image: dsp-control:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: control, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_CONTROL:?}
     environment:
       DSP_PROFILE: laptop
@@ -146,7 +146,7 @@ services:
     <<: *program
     image: dsp-billing:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: billing, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_BILLING:?}
     environment:
       DSP_PROFILE: laptop
@@ -168,7 +168,7 @@ services:
     <<: *program
     image: dsp-trainer:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: trainer, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_TRAINER:?}
     environment:
       DSP_PROFILE: laptop
@@ -182,7 +182,7 @@ services:
     <<: *program
     image: dsp-lab:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: lab, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "2-3"
+    cpuset: "${CPUSET_LAB?}"
     mem_limit: ${LIMIT_LAB:?}
     environment:
       GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
@@ -200,7 +200,7 @@ services:
   kafka:
     <<: *storage
     image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
-    cpuset: "6-7"
+    cpuset: "${CPUSET_PIPELINE?}"
     mem_limit: ${LIMIT_KAFKA:?}
     environment:
       KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:?}
@@ -236,7 +236,7 @@ services:
   postgres:
     <<: *storage
     image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_POSTGRES:?}
     command: ["postgres", "-c", "shared_buffers=${POSTGRES_SHARED_BUFFERS:?}", "-c", "max_connections=50"]
     environment:
@@ -259,7 +259,7 @@ services:
   clickhouse:
     <<: *storage
     image: clickhouse/clickhouse-server:26.12-alpine@sha256:60f70857aff98cae9ea2ad17b4e9292ebbabcac8eae2f8c664fed24c8736ee15
-    cpuset: "6-7"
+    cpuset: "${CPUSET_PIPELINE?}"
     mem_limit: ${LIMIT_CLICKHOUSE:?}
     environment:
       CLICKHOUSE_ANALYTICS_PASSWORD: ${CLICKHOUSE_ANALYTICS_PASSWORD:?run make env}
@@ -284,7 +284,7 @@ services:
   redis:
     <<: *storage
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_REDIS:?}
     entrypoint: ["sh", "/start.sh"]
     environment:
@@ -305,7 +305,7 @@ services:
   aerospike:
     <<: *storage
     image: aerospike/aerospike-server:8.2.0.2@sha256:efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_AEROSPIKE:?}
     environment:
       AEROSPIKE_FILE_SIZE: ${AEROSPIKE_FILE_SIZE:?}
@@ -329,7 +329,7 @@ services:
     <<: *storage
     profiles: [obs]
     image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
-    cpuset: "6-7"
+    cpuset: "${CPUSET_PIPELINE?}"
     mem_limit: ${LIMIT_PROMETHEUS:?}
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -354,7 +354,7 @@ services:
     <<: *storage
     profiles: [obs]
     image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
-    cpuset: "6-7"
+    cpuset: "${CPUSET_PIPELINE?}"
     mem_limit: ${LIMIT_GRAFANA:?}
     environment:
       GOMEMLIMIT: ${GOMEMLIMIT_GRAFANA:?}
@@ -380,7 +380,7 @@ services:
     <<: *storage
     profiles: [obs]
     image: grafana/pyroscope:2.5.1@sha256:ffa320ec820b7d0b3c4f043d50c322172a7efad3c66a2eb3e2b3d18b9f58ecbd
-    cpuset: "6-7"
+    cpuset: "${CPUSET_PIPELINE?}"
     mem_limit: ${LIMIT_PYROSCOPE:?}
     environment:
       GOMEMLIMIT: ${GOMEMLIMIT_PYROSCOPE:?}
@@ -402,7 +402,7 @@ services:
   redis-lease:
     profiles: [lease]
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_REDIS_LEASE:?}
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     networks: [lease]
@@ -418,7 +418,7 @@ services:
     profiles: [tools]
     image: dsp-kafkactl:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: kafkactl, VERSION: "${IMAGE_VERSION:?set by make}"}}
-    cpuset: "4-5"
+    cpuset: "${CPUSET_SERVICES?}"
     mem_limit: ${LIMIT_KAFKACTL:?}
     environment:
       DSP_PROFILE: laptop

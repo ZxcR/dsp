@@ -107,6 +107,11 @@ linters:
       - linters: [forbidigo]
         text: "clock-read:"
         path: ^(services/[^/]+|lab)/main\.go$
+      # Owner's decision of 2026-12-24: tests may read the clock. Sleep is
+      # forbidden in them too.
+      - linters: [forbidigo]
+        text: "clock-read:"
+        path: _test\.go$
       # A style hint about code that protoc-gen-go-grpc writes.
       - linters: [staticcheck]
         text: "QF1008:"

@@ -11,8 +11,14 @@ import (
 // fakeDocker runs dc.sh with a docker that prints what it was given.
 func fakeDocker(t *testing.T, secrets string, shell ...string) (string, error) {
 	t.Helper()
+	return fakeCompose(t, secrets, []string{"config"}, shell...)
+}
+
+// fakeCompose is fakeDocker with a command of compose of its own.
+func fakeCompose(t *testing.T, secrets string, args []string, shell ...string) (string, error) {
+	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\necho \"args: $*\"\necho \"keys: ${DSP_TOKEN_KEYS-unset}\"\necho \"redis: ${REDIS_LAB_PASSWORD-unset}\"\n"
+	script := "#!/bin/sh\n[ \"$1\" != info ] || { echo \"${FAKE_NCPU-20}\"; exit 0; }\necho \"args: $*\"\necho \"keys: ${DSP_TOKEN_KEYS-unset}\"\necho \"redis: ${REDIS_LAB_PASSWORD-unset}\"\necho \"cpuset: ${CPUSET_BIDDER-unset}\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -20,9 +26,9 @@ func fakeDocker(t *testing.T, secrets string, shell ...string) (string, error) {
 	if err := os.WriteFile(file, []byte(secrets), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sh", "dc.sh", "config")
+	cmd := exec.Command("sh", append([]string{"dc.sh"}, args...)...)
 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"ENV_FILE="+file, "LIMITS=8gb", "IMAGE_VERSION=test", "DC_PROJECT=", "DC_FILE=")
+		"ENV_FILE="+file, "LIMITS=8gb", "IMAGE_VERSION=test", "DC_PROJECT=")
 	cmd.Env = append(cmd.Env, shell...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -52,6 +58,54 @@ func TestProjectOfDc(t *testing.T) {
 	out, err = fakeDocker(t, "", "DC_PROJECT=dsp")
 	if err == nil || !strings.Contains(out, "DC_PROJECT must be") {
 		t.Errorf("another project was accepted: %v: %s", err, out)
+	}
+}
+
+// Docker refuses cores it does not have: a small machine gets no sets of cores,
+// a large one keeps those of TZ 9.1, for both projects. The shell replaces
+// neither.
+func TestCoresByMachine(t *testing.T) {
+	for _, project := range []string{"dsp-lab", "dsp-lab-check"} {
+		for ncpu, file := range map[string]string{
+			"2": "cpus-free.env", "4": "cpus-free.env", "7": "cpus-free.env",
+			"8": "cpus-pinned.env", "20": "cpus-pinned.env",
+		} {
+			out, err := fakeDocker(t, "", "FAKE_NCPU="+ncpu, "DC_PROJECT="+project, "CPUSET_BIDDER=30-31")
+			if err != nil || !strings.Contains(out, "/"+file+" ") || strings.Count(out, "/cpus-") != 1 ||
+				!strings.Contains(out, "cpuset: unset") {
+				t.Errorf("%s, %s cores: want %s: %v: %s", project, ncpu, file, err, out)
+			}
+		}
+	}
+	// A guess would start a small machine with sets it cannot have.
+	for _, answer := range []string{"", "0", "many"} {
+		out, err := fakeDocker(t, "", "FAKE_NCPU="+answer)
+		if err == nil || !strings.Contains(out, "number of cores") || strings.Contains(out, "args:") {
+			t.Errorf("answer %q: %v: %s", answer, err, out)
+		}
+	}
+}
+
+// A small machine is told that nothing is pinned, by the commands that start
+// containers only: check-storage.sh compares what "exec" prints, errors included.
+func TestSmallMachineWarns(t *testing.T) {
+	const warning = "not pinned to cores"
+	for command, warns := range map[string]bool{
+		"up -d": true, "run --rm x migrate": true, "--profile obs --profile tools up": true,
+		"--profile tools run --rm kafkactl health": true,
+		"exec -T redis redis-cli ping":             false, "exec -T clickhouse run up": false, "ps -q up": false,
+		"config --services": false, "--profile obs --profile lease down -v": false, "build -q lab": false,
+	} {
+		for ncpu, small := range map[string]bool{"2": true, "20": false} {
+			out, err := fakeCompose(t, "", strings.Fields(command), "FAKE_NCPU="+ncpu)
+			want := 0
+			if warns && small {
+				want = 1
+			}
+			if err != nil || strings.Count(out, warning) != want {
+				t.Errorf("%s on %s cores: want %d warnings: %v: %s", command, ncpu, want, err, out)
+			}
+		}
 	}
 }
 
@@ -104,7 +158,7 @@ func TestStepsOfChecks(t *testing.T) {
 		return names
 	}
 	for target, want := range map[string][]string{
-		"check":      steps("fmt", "vet", "lint", "test-race", "test-tools", "fuzz", "vuln", "boundaries"),
+		"check":      steps("fmt", "vet", "lint", "lint-ci", "test-race", "test-tools", "fuzz", "vuln", "boundaries"),
 		"boundaries": steps("boundaries-imports", "boundaries-db", "boundaries-buf-lint", "boundaries-buf-breaking"),
 		"lint":       steps("lint-go", "lint-own"),
 		// And what the steps run.
@@ -112,6 +166,7 @@ func TestStepsOfChecks(t *testing.T) {
 		"vet":                     {"go vet"},
 		"lint-go":                 {"sh tools/lint.sh\n"},
 		"lint-own":                {"go -C tools/repocheck run . -root ../.."},
+		"lint-ci":                 {"sh tools/actionlint.sh\n"},
 		"test-race":               {"go test -race"},
 		"test-tools":              {"go -C tools/repocheck test"},
 		"fuzz":                    {"sh tools/fuzz.sh"},
@@ -120,6 +175,12 @@ func TestStepsOfChecks(t *testing.T) {
 		"boundaries-db":           {"deploy/compose/boundaries-db.sh \n"},
 		"boundaries-buf-lint":     {"buf lint"},
 		"boundaries-buf-breaking": {"sh tools/buf-breaking.sh"},
+		// And the targets that only CI and the owner call.
+		"access":        {"deploy/compose/check-access.sh\n"},
+		"migrate-check": {"deploy/compose/migrate-check.sh\n"},
+		"diag":          {"deploy/compose/diag.sh\n"},
+		"build-cache":   {"deploy/compose/build-cache.sh"},
+		"down":          {"down --remove-orphans \n"},
 	} {
 		out := dryRun(target)
 		for _, part := range want {
@@ -151,7 +212,7 @@ func TestStoragesCheckedByDefault(t *testing.T) {
 			cmd := exec.Command("sh", script)
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
 				"DOCKER_LOG="+log, "ENV_FILE="+filepath.Join(dir, "secrets"), "LIMITS=8gb", "IMAGE_VERSION=test",
-				"DC_PROJECT=", "DC_FILE=", "CHECK_CPUS=")
+				"DC_PROJECT=")
 			// Every check fails against the empty answers: the names tell which ran.
 			out, err := cmd.CombinedOutput()
 			if err == nil {
