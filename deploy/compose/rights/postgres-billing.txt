@@ -1,0 +1,8 @@
+PUBLIC may call lo_creat(integer): f
+PUBLIC may call lo_create(oid): f
+PUBLIC may call lo_from_bytea(oid,bytea): f
+default of billing in every schema for f: EXECUTE to billing
+default of billing in public for r: SELECT to lab
+schema in public grant USAGE to PUBLIC grantable=f
+schema in public grant USAGE to lab grantable=f
+table in public grant SELECT to lab grantable=f

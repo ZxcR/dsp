@@ -397,15 +397,14 @@ services:
       start_period: 30s
 
   # Redis of "make lease-test": the test empties the database, so it never gets
-  # the working one. Nothing is saved.
+  # the working one. The test runs in the network namespace of this container,
+  # whose only network leads nowhere. Nothing is saved.
   redis-lease:
     profiles: [lease]
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     cpuset: "4-5"
     mem_limit: ${LIMIT_REDIS_LEASE:?}
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports:
-      - "127.0.0.1:${LEASE_REDIS_PORT:-6399}:6379"
     networks: [lease]
     tmpfs: [/data]
     healthcheck:
@@ -435,7 +434,7 @@ networks:
   redis: {}
   aerospike: {}
   obs: {}
-  lease: {}
+  lease: {internal: true}
 
 volumes:
   # File storage (TZ 3.3): one folder, one writer.

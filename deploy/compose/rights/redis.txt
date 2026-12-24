@@ -1,0 +1,3 @@
+user budgeter on <secret> ~* &* +@all -@dangerous +info
+user default off
+user lab on <secret> %R~* resetchannels -@all +@read +@connection -@dangerous +info

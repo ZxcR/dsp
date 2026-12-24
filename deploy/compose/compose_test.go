@@ -259,10 +259,9 @@ func TestAccess(t *testing.T) {
 		if databases[name] != "" && first != databases[name] {
 			t.Errorf("%s: the network of the highest priority is %q, want %q", name, first, databases[name])
 		}
-		// Only Grafana and the Redis of the lease test are reachable from the
-		// computer, and only from itself.
+		// Only Grafana is reachable from the computer, and only from itself.
 		for _, p := range s.Ports {
-			if !strings.HasPrefix(p, "127.0.0.1:") || (name != "grafana" && name != "redis-lease") {
+			if !strings.HasPrefix(p, "127.0.0.1:") || name != "grafana" {
 				t.Errorf("%s publishes %s", name, p)
 			}
 		}
@@ -468,7 +467,11 @@ func TestRedisKeepsMoney(t *testing.T) {
 		t.Fatal("the script does not end in the server")
 	}
 	command = strings.Join(strings.Fields(command), " ") + " "
-	for _, want := range []string{"--maxmemory-policy noeviction ", "--appendonly yes ", "--appendfsync everysec "} {
+	for _, want := range []string{
+		"--maxmemory-policy noeviction ", "--appendonly yes ", "--appendfsync everysec ",
+		// The file that check-storage.sh compares with the expected users.
+		"--aclfile /data/users.acl ",
+	} {
 		if strings.Count(command, want) != 1 || strings.Count(command, strings.Fields(want)[0]+" ") != 1 {
 			t.Errorf("want %q once in %q", want, command)
 		}

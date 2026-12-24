@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -31,6 +32,8 @@ const (
 var (
 	serverAddr   string
 	containerErr error
+	// Numbers the databases: with -count the same test runs again on the server.
+	databases atomic.Int64
 )
 
 func TestMain(m *testing.M) {
@@ -61,8 +64,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// database creates an empty database and returns how to reach it and a
-// connection of the test to it.
+// database creates an empty database, named after the given name, and returns
+// how to reach it and a connection of the test to it.
 func database(t *testing.T, name string) (config.Postgres, *pgx.Conn) {
 	t.Helper()
 	if testing.Short() {
@@ -83,6 +86,7 @@ func database(t *testing.T, name string) (config.Postgres, *pgx.Conn) {
 		t.Cleanup(func() { _ = conn.Close(context.Background()) })
 		return conn
 	}
+	name = fmt.Sprintf("%s_%d", name, databases.Add(1))
 	if _, err := connect("postgres").Exec(t.Context(), "CREATE DATABASE "+name); err != nil {
 		t.Fatal(err)
 	}

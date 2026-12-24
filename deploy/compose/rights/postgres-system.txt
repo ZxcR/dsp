@@ -1,0 +1,4 @@
+PUBLIC may call lo_creat(integer): t
+PUBLIC may call lo_create(oid): t
+PUBLIC may call lo_from_bytea(oid,bytea): t
+schema in public grant USAGE to PUBLIC grantable=f

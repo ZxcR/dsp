@@ -1,0 +1,113 @@
+# Rules of the repository (TZ 3.2, 4, 7, 10; docs/decisions/008-checks.md). The
+# version of golangci-lint is pinned in tools/lint/go.mod: run it through make.
+# The ban of floating point and of nolint is in tools/repocheck.
+version: "2"
+
+run:
+  relative-path-mode: gomod
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: standard
+  enable:
+    - depguard
+    - forbidigo
+  settings:
+    depguard:
+      rules:
+        # One rule for each service: of this repository it imports only its own
+        # folder, gen/ and platform/. So no other service, not lab, and no shared
+        # code anywhere else.
+        analytics:
+          list-mode: lax
+          files: ["${base-path}/services/analytics/**"]
+          allow: ["dsp-lab/services/analytics/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        bidder:
+          list-mode: lax
+          files: ["${base-path}/services/bidder/**"]
+          allow: ["dsp-lab/services/bidder/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        billing:
+          list-mode: lax
+          files: ["${base-path}/services/billing/**"]
+          allow: ["dsp-lab/services/billing/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        budgeter:
+          list-mode: lax
+          files: ["${base-path}/services/budgeter/**"]
+          allow: ["dsp-lab/services/budgeter/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        control:
+          list-mode: lax
+          files: ["${base-path}/services/control/**"]
+          allow: ["dsp-lab/services/control/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        profiler:
+          list-mode: lax
+          files: ["${base-path}/services/profiler/**"]
+          allow: ["dsp-lab/services/profiler/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        tracker:
+          list-mode: lax
+          files: ["${base-path}/services/tracker/**"]
+          allow: ["dsp-lab/services/tracker/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        trainer:
+          list-mode: lax
+          files: ["${base-path}/services/trainer/**"]
+          allow: ["dsp-lab/services/trainer/", "dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "a service imports only its own folder, gen/ and platform/ (TZ 3.2)"}
+        # The simulator must be wrong independently of the DSP.
+        lab:
+          list-mode: lax
+          files: ["${base-path}/lab/**"]
+          allow:
+            - "dsp-lab/lab$"
+            - "dsp-lab/lab/"
+            - "dsp-lab/gen/"
+            - "dsp-lab/platform/money$"
+          deny:
+            - {pkg: "dsp-lab", desc: "lab imports only lab/, gen/ and platform/money (TZ 7)"}
+        shared:
+          list-mode: lax
+          files: ["${base-path}/platform/**", "${base-path}/gen/**"]
+          allow: ["dsp-lab/gen/", "dsp-lab/platform/"]
+          deny:
+            - {pkg: "dsp-lab", desc: "of this repository platform and gen import only each other (TZ 3.2)"}
+    forbidigo:
+      # By types, so that a renamed or dot-imported time is found too.
+      analyze-types: true
+      exclude-godoc-examples: false
+      forbid:
+        - pattern: ^time\.(Now|Since|Until)$
+          msg: "clock-read: services and lab take time from the clocks they are given (TZ 5)"
+        - pattern: ^time\.Sleep$
+          msg: "sleep: wait for an event, a timer of synctest or a context (TZ 10)"
+  exclusions:
+    # A "Code generated" header must not switch the rules off.
+    generated: disable
+    rules:
+      # The clock is read only by services and lab that the rule is about, and
+      # their main.go hands time.Now to the clocks.
+      - linters: [forbidigo]
+        text: "clock-read:"
+        path-except: ^(services|lab)/
+      - linters: [forbidigo]
+        text: "clock-read:"
+        path: ^(services/[^/]+|lab)/main\.go$
+      # A style hint about code that protoc-gen-go-grpc writes.
+      - linters: [staticcheck]
+        text: "QF1008:"
+        path: ^gen/

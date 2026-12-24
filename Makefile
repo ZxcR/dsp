@@ -1,4 +1,11 @@
-.PHONY: check bench gomod gen env up down logs health migrate image deploy
+# Commands of the project (TZ 9.3). Each recipe stops at the first error.
+SHELL := /bin/sh
+.SHELLFLAGS := -eu -c
+
+.PHONY: env up down logs health gen migrate boundaries check-fast check image deploy lease-test \
+	bench seed run ab e2e kind-e2e cluster-up cluster-down \
+	fmt vet lint lint-go lint-own test-race test-tools fuzz vuln \
+	boundaries-imports boundaries-buf-lint boundaries-buf-breaking boundaries-db
 
 # Secrets of Compose; "make env" creates the file.
 ENV_FILE ?= .env
@@ -6,7 +13,9 @@ ENV_FILE ?= .env
 LIMITS ?= 8gb
 # 0 leaves Prometheus, Grafana and Pyroscope out.
 OBS ?= 1
-export ENV_FILE LIMITS OBS
+# One program for check-fast, check, image, deploy and logs.
+SVC ?=
+export ENV_FILE LIMITS OBS SVC
 
 DC = deploy/compose/dc.sh
 OBS_PROFILE = $(if $(filter 0,$(OBS)),,--profile obs)
@@ -14,6 +23,8 @@ PROGRAMS = bidder tracker budgeter profiler analytics control billing trainer la
 IMAGES = $(PROGRAMS) kafkactl
 # Images are built one at a time: parallel Go builds need too much memory.
 BUILD = for s in $(1); do $(DC) --profile tools build $$s || exit 1; done
+# The steps of check and boundaries run one after another, also with make -j.
+STEP = $(MAKE) --no-print-directory
 
 env:
 	deploy/compose/env.sh "$(ENV_FILE)"
@@ -25,9 +36,10 @@ up:
 	$(DC) $(OBS_PROFILE) up -d --no-build --wait --wait-timeout 180
 	$(DC) --profile tools run --rm -T --no-deps kafkactl topics
 
-# Volumes stay.
+# Volumes stay. Without the compose file, so that it works without the file of
+# secrets: the containers and networks are found by the name of the project.
 down:
-	$(DC) --profile obs --profile lease --profile tools down
+	docker compose -p dsp-lab down --remove-orphans
 
 logs:
 	@test -n "$(SVC)" || { echo "make logs SVC=<name>"; exit 1; }
@@ -56,18 +68,90 @@ deploy:
 	$(DC) build $(SVC)
 	$(DC) up -d --no-build --no-deps --force-recreate --wait --wait-timeout 180 $(SVC)
 
-gomod:
-	@test -f go.mod || { echo "Нет go.mod: Go-модуль ещё не создан, проверять нечего"; exit 1; }
-
-check: gomod
-	@out=$$(gofmt -l .); test -z "$$out" || { echo "Не отформатированы:"; echo "$$out"; exit 1; }
-	go vet ./...
-	golangci-lint run ./...
-	go test -race ./...
-
-bench: gomod
-	go test -run '^$$' -bench . -benchmem ./...
-
-# Tool versions are pinned in tools/go.mod, apart from the dependencies of the programs.
-gen: gomod
+# Tool versions are pinned in tools/*go.mod, apart from the dependencies of the
+# programs.
+gen:
 	go tool -modfile=tools/go.mod buf generate
+
+# gofmt, go vet and the tests that need no containers: up to 30 seconds.
+check-fast:
+	@$(STEP) fmt
+	@$(STEP) vet
+	pkgs=$$(sh tools/scope.sh); go test -short $$pkgs
+
+check:
+	@$(STEP) fmt
+	@$(STEP) vet
+	@$(STEP) lint
+	@$(STEP) test-race
+	@$(STEP) test-tools
+	@$(STEP) fuzz
+	@$(STEP) vuln
+	@$(STEP) boundaries
+
+boundaries:
+	@$(STEP) boundaries-imports
+	@$(STEP) boundaries-db
+	@$(STEP) boundaries-buf-lint
+	@$(STEP) boundaries-buf-breaking
+
+lease-test:
+	deploy/compose/lease-test.sh
+
+# --- Steps of the targets above.
+
+fmt:
+	@sh tools/fmt.sh
+
+vet:
+	pkgs=$$(sh tools/scope.sh); go vet $$pkgs
+	@test -n "$(SVC)" || go -C tools/repocheck vet ./...
+
+lint:
+	@$(STEP) lint-go
+	@$(STEP) lint-own
+
+lint-go:
+	sh tools/lint.sh
+
+# Floating point in money code, nolint, a rule for each service.
+lint-own:
+	go -C tools/repocheck run . -root ../..
+
+test-race:
+	pkgs=$$(sh tools/scope.sh); go test -race -count=1 $$pkgs
+
+# The rules are tried on deliberate violations, in a copy of the repository.
+test-tools:
+	@test -n "$(SVC)" || go -C tools/repocheck test -race -count=1 -timeout 30m ./...
+
+# With SVC only if the program uses the package of the token.
+fuzz:
+	@pkgs=$$(sh tools/scope.sh); \
+	if test -z "$(SVC)" || echo "$$pkgs" | grep -qx dsp-lab/platform/token; then sh tools/fuzz.sh; fi
+
+vuln:
+	sh tools/vuln.sh
+
+# The compiler refuses a foreign internal package, depguard the rest.
+boundaries-imports:
+	go build ./...
+	SVC= sh tools/lint.sh --enable-only depguard
+	@$(STEP) lint-own
+
+boundaries-buf-lint:
+	go tool -modfile=tools/go.mod buf lint
+
+boundaries-buf-breaking:
+	sh tools/buf-breaking.sh
+
+# Rights in the storages; STORES narrows the list.
+boundaries-db:
+	deploy/compose/boundaries-db.sh $(STORES)
+
+# --- Targets of later stages (TZ 12).
+bench seed run ab e2e:
+	@echo "make $@ появится на этапе 1"; exit 1
+
+kind-e2e cluster-up cluster-down:
+	@echo "make $@ появится на этапе 8"; exit 1

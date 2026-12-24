@@ -1,0 +1,12 @@
+database billing grant CONNECT to lab grantable=f
+database billing owner billing
+database control grant CONNECT to lab grantable=f
+database control owner control
+database postgres owner postgres
+database template0 grant CONNECT to PUBLIC grantable=f
+database template0 owner postgres
+database template1 owner postgres
+role billing super=f inherit=t createrole=f createdb=f login=t replication=f bypassrls=f
+role control super=f inherit=t createrole=f createdb=f login=t replication=f bypassrls=f
+role lab super=f inherit=t createrole=f createdb=f login=t replication=f bypassrls=f
+role postgres super=t inherit=t createrole=t createdb=t login=t replication=t bypassrls=t

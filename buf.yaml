@@ -4,3 +4,24 @@ modules:
 lint:
   use:
     - STANDARD
+  # Owner's decision of 2026-12-24: names of the finished contracts that these
+  # four rules refuse stay as they are. Each rule lists only the files that
+  # break it.
+  ignore_only:
+    RPC_RESPONSE_STANDARD_NAME:
+      - api/proto/dsp/v1/analytics.proto
+      - api/proto/dsp/v1/billing.proto
+      - api/proto/dsp/v1/budget.proto
+      - api/proto/dsp/v1/control.proto
+      - api/proto/dsp/v1/profile.proto
+    RPC_REQUEST_STANDARD_NAME:
+      - api/proto/dsp/v1/control.proto
+    RPC_REQUEST_RESPONSE_UNIQUE:
+      - api/proto/dsp/v1/billing.proto
+    SERVICE_SUFFIX:
+      - api/proto/dsp/v1/control.proto
+breaking:
+  # Contracts change only by adding fields (TZ 3.2): FILE refuses every removal,
+  # even with a reserved number, which WIRE_JSON and WIRE would let through.
+  use:
+    - FILE
