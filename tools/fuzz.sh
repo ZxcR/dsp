@@ -1,7 +1,8 @@
 #!/bin/sh
 # 60 seconds of each fuzz target, all at the same time (TZ 10). The arguments are
 # "package:Target". A failing input, which go test writes into the repository,
-# is moved out of it and its path is printed. INT, TERM and HUP stop all that runs.
+# is moved out of it and its path is printed. INT, TERM, HUP and QUIT
+# stop all that runs.
 set -eu
 [ $# -gt 0 ] || { echo "usage: fuzz.sh package:Target..." >&2; exit 2; }
 # Several targets: one run of this script for each. They share the cores, so that
@@ -17,7 +18,7 @@ if [ $# -gt 1 ]; then
 		stopped=1
 		for pid in $pids; do kill -TERM "$pid" 2>/dev/null || :; done
 	}
-	trap stop INT TERM HUP
+	trap stop INT TERM HUP QUIT
 	for t; do
 		sh "$0" "$t" &
 		pids="$pids $!"
@@ -28,7 +29,7 @@ if [ $# -gt 1 ]; then
 		wait "$pid" || status=1
 	done
 	# A signal ends the wait above early.
-	[ -z "$stopped" ] || { wait; status=1; }
+	[ -z "$stopped" ] || { wait || wait || :; status=1; }
 	exit "$status"
 fi
 pkg=${1%:*}
@@ -43,7 +44,7 @@ stop() {
 	stopped=1
 	[ -z "$job" ] || kill -s KILL -- "-$job" 2>/dev/null || kill -KILL "$job" 2>/dev/null || :
 }
-trap stop INT TERM HUP
+trap stop INT TERM HUP QUIT
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 list() { [ ! -d "$corpus" ] || find "$corpus" -type f | sort; }
@@ -77,4 +78,5 @@ if [ "$status" = 0 ] && ! grep -q '^fuzz: elapsed' "$work/log"; then
 	echo "$target did not run" >&2
 	status=1
 fi
+[ -z "$stopped" ] || status=1 # also a signal after go test has passed
 exit "$status"

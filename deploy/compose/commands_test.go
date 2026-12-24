@@ -237,7 +237,7 @@ func TestFuzzScript(t *testing.T) {
 // A signal to the script alone, as from timeout or a closed terminal, ends every
 // process it has started, also those that go test started, and removes its files.
 func TestFuzzScriptStops(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
 		for _, targets := range [][]string{{"p1:A"}, {"p1:A", "p2:B"}} {
 			t.Run(fmt.Sprintf("%v of %d", sig, len(targets)), func(t *testing.T) {
 				dir, tmp := t.TempDir(), t.TempDir()
@@ -293,6 +293,27 @@ func TestFuzzScriptStops(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A signal that comes when go test has already passed fails the step too, or
+// make would go on after Ctrl+C.
+func TestFuzzScriptStopsAfterTheRun(t *testing.T) {
+	dir := t.TempDir()
+	// The first cat is that of the log: it signals the script, its parent.
+	for name, script := range map[string]string{
+		"go":  "#!/bin/sh\necho 'fuzz: elapsed: 1s'\n",
+		"cat": "#!/bin/sh\nkill -TERM $PPID\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("sh", "tools/fuzz.sh", "p1:A")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Errorf("the stopped script reports success: %s", out)
 	}
 }
 
