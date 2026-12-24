@@ -1,5 +1,7 @@
 // Package obs holds what every program exposes about itself: JSON logs,
-// Prometheus metrics, pprof and the health checks on the admin address.
+// Prometheus metrics, pprof, the trace recorder, the profiles sent to Pyroscope
+// and the health checks on the admin address. It also starts and stops the
+// program around its work.
 package obs
 
 import (
@@ -10,6 +12,7 @@ import (
 	"runtime"
 	"runtime/debug"
 
+	profiles "github.com/grafana/pyroscope-go/http/pprof"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -69,7 +72,9 @@ func NewAdminHandler(reg prometheus.Gatherer, ready func() bool) http.Handler {
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	// The profiler that feeds Pyroscope keeps the CPU profile of the runtime
+	// busy, and pprof.Profile would fail. This handler makes it step aside.
+	mux.HandleFunc("/debug/pprof/profile", profiles.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return mux

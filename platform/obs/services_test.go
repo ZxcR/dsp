@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// A program that passes another name to Main would read the settings of its
+// A program that passes another name to Main or MainWith would read the settings of its
 // neighbor and report itself as that service.
 func TestEveryServiceRunsUnderItsFolderName(t *testing.T) {
 	mains, err := filepath.Glob("../../services/*/main.go")
@@ -32,7 +32,7 @@ func TestEveryServiceRunsUnderItsFolderName(t *testing.T) {
 			if !ok || len(call.Args) == 0 {
 				return true
 			}
-			if fun, ok := call.Fun.(*ast.SelectorExpr); !ok || fun.Sel.Name != "Main" {
+			if fun, ok := call.Fun.(*ast.SelectorExpr); !ok || (fun.Sel.Name != "Main" && fun.Sel.Name != "MainWith") {
 				return true
 			}
 			if lit, ok := call.Args[0].(*ast.BasicLit); ok {

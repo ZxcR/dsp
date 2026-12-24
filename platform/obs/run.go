@@ -10,11 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
 
 	"dsp-lab/platform/config"
 )
@@ -40,20 +37,25 @@ type Migrate func(ctx context.Context, cfg *config.Config, log *slog.Logger) err
 // SIGTERM and SIGINT stop it with code 0. A service with a database passes its
 // migrate; see execute for the arguments.
 func Main(service string, migrate ...Migrate) {
+	runMain(service, nil, migrate)
+}
+
+// runMain is Main and MainWith. A nil work is that of a program without any.
+func runMain(service string, work Work, migrate []Migrate) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop) // a second signal kills the process
 
-	code := execute(ctx, service, os.Args[1:], os.Environ(), os.Stdout, os.Stderr, migrate...)
+	code := execute(ctx, service, work, os.Args[1:], os.Environ(), os.Stdout, os.Stderr, migrate...)
 	stop()
 	os.Exit(code)
 }
 
 // execute does what the arguments ask and returns the exit code:
 //
-//	(none)       serve the admin address
+//	(none)       run the program
 //	healthcheck  ask /readyz of the running server
 //	migrate      apply the migrations, if the service has a database
-func execute(ctx context.Context, service string, args, environ []string, stdout, stderr io.Writer, migrate ...Migrate) int {
+func execute(ctx context.Context, service string, work Work, args, environ []string, stdout, stderr io.Writer, migrate ...Migrate) int {
 	command := ""
 	if len(args) > 0 {
 		command = args[0]
@@ -89,7 +91,7 @@ func execute(ctx context.Context, service string, args, environ []string, stdout
 			err = fmt.Errorf("load settings: %w", err)
 		}
 	default:
-		err = Run(ctx, service, environ, stdout)
+		err = run(ctx, service, environ, stdout, work)
 	}
 	if err != nil {
 		NewLogger(stdout, service).Error("program failed", "error", err.Error())
@@ -98,8 +100,13 @@ func execute(ctx context.Context, service string, args, environ []string, stdout
 	return exitOK
 }
 
-// Run loads the settings and serves the admin address until ctx is canceled.
+// Run is RunWith for a program without work of its own: it is ready as soon as
+// it serves the admin address.
 func Run(ctx context.Context, service string, environ []string, logs io.Writer) error {
+	return run(ctx, service, environ, logs, nil)
+}
+
+func run(ctx context.Context, service string, environ []string, logs io.Writer, work Work) error {
 	log := NewLogger(logs, service)
 	cfg, err := config.Load(environ)
 	if err != nil {
@@ -109,7 +116,12 @@ func Run(ctx context.Context, service string, environ []string, logs io.Writer) 
 	if err != nil {
 		return listenError(service, err)
 	}
-	return serve(ctx, listener, NewRegistry(service), log)
+	app := newApp(cfg, service, log)
+	if work == nil {
+		app.SetReady(true) // the settings are read and the port is bound
+		work = idle
+	}
+	return serve(ctx, listener, service, app, work)
 }
 
 // listenError names the setting and the reason. The error of the net package
@@ -125,39 +137,85 @@ func listenError(service string, err error) error {
 	return fmt.Errorf("cannot listen on %s.admin_addr (bidder.admin_addr if it is not set): %w", service, reason)
 }
 
-// serve owns listener. It returns after the server goroutine has stopped.
-func serve(ctx context.Context, listener net.Listener, reg *prometheus.Registry, log *slog.Logger) error {
-	var ready atomic.Bool
+// serve owns listener. It runs work beside the admin server and returns after
+// both and everything it started have stopped.
+func serve(ctx context.Context, listener net.Listener, service string, app *App, work Work) error {
+	// Canceled before the shutdown, so that a long profile or trace request
+	// does not hold it.
+	requests, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
 	server := &http.Server{
-		Handler:           NewAdminHandler(reg, ready.Load),
+		Handler:           app.handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
+		ErrorLog:          slog.NewLogLogger(app.Log.Handler(), slog.LevelError),
+		BaseContext:       func(net.Listener) context.Context { return requests },
 	}
-	ready.Store(true) // the settings are read and the port is bound
-	log.Info("started", "admin_addr", listener.Addr().String())
+	app.Log.Info("started", "admin_addr", listener.Addr().String())
 
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
+	stopProfiles := startProfiles(app, service, profilePeriod)
 
+	// The work is canceled only after /readyz has been turned off.
+	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWork()
+	done := make(chan error, 1)
+	go func() { done <- work(workCtx, app) }()
+
+	var serverErr, workErr error
+	finished := false
 	select {
+	case workErr = <-done:
+		finished = true
+		if workErr == nil && ctx.Err() == nil {
+			workErr = errWorkReturned
+		}
 	case err := <-served:
-		return fmt.Errorf("admin server: %w", err)
+		serverErr = fmt.Errorf("admin server: %w", err)
+		served = nil
 	case <-ctx.Done():
 	}
+	app.stopping.Store(true)
+	if !finished {
+		if serverErr == nil {
+			app.Log.Info("stopping")
+		}
+		cancelWork()
+		for !finished {
+			select {
+			case workErr = <-done:
+				finished = true
+			case err := <-served: // it died while the work was draining
+				serverErr = fmt.Errorf("admin server: %w", err)
+				served = nil
+			}
+		}
+		if errors.Is(workErr, context.Canceled) {
+			workErr = nil
+		}
+	}
 
-	ready.Store(false)
-	log.Info("stopping")
+	cancelRequests()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Warn("closing unfinished admin requests", "error", err.Error())
+		app.Log.Warn("closing unfinished admin requests", "error", err.Error())
 		if err := server.Close(); err != nil {
-			return fmt.Errorf("close admin server: %w", err)
+			serverErr = errors.Join(serverErr, fmt.Errorf("close admin server: %w", err))
 		}
 	}
-	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("admin server: %w", err)
+	if serverErr == nil && served != nil {
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			serverErr = fmt.Errorf("admin server: %w", err)
+		}
 	}
-	log.Info("stopped")
+	// After the server: a CPU profile request would block the profiler.
+	stopProfiles()
+	app.stopTrace()
+
+	if err := errors.Join(workErr, serverErr); err != nil {
+		return err
+	}
+	app.Log.Info("stopped")
 	return nil
 }

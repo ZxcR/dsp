@@ -12,8 +12,9 @@ func TestAdminAddr(t *testing.T) {
 	} {
 		t.Run(program, func(t *testing.T) {
 			env := []string{"DSP_CONFIG_DIR=" + write(t, map[string]string{
-				"default.yaml": `bidder: {admin_addr: ":1"}`,
-			})}
+				"default.yaml": without(t, "bidder.admin_addr"),
+				"p.yaml":       `bidder: {admin_addr: ":1"}`,
+			}), "DSP_PROFILE=p"}
 			cfg, err := Load(env)
 			if err != nil {
 				t.Fatal(err)

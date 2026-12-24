@@ -23,7 +23,7 @@ func TestHealthcheckCommand(t *testing.T) {
 	run := func(addr string) (int, string) {
 		var out, errOut strings.Builder
 		env := []string{"DSP_CONFIG_DIR=../../configs", "DSP_TRACKER_ADMIN_ADDR=" + addr}
-		code := execute(t.Context(), "tracker", []string{"healthcheck"}, env, &out, &errOut)
+		code := execute(t.Context(), "tracker", nil, []string{"healthcheck"}, env, &out, &errOut)
 		if out.Len() != 0 {
 			t.Errorf("stdout: %s", out.String())
 		}
@@ -75,7 +75,7 @@ func TestMigrateCommand(t *testing.T) {
 	env = append(env, "DSP_POSTGRES_USER=control", "DSP_POSTGRES_PASSWORD=pw-123")
 	run := func(args []string, env []string, m ...Migrate) (int, string) {
 		var out, errOut strings.Builder
-		code := execute(t.Context(), "tracker", args, env, &out, &errOut, m...)
+		code := execute(t.Context(), "tracker", nil, args, env, &out, &errOut, m...)
 		return code, out.String() + errOut.String()
 	}
 

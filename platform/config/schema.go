@@ -1,6 +1,6 @@
 // Package config loads the settings of a program: configs/default.yaml, then a
-// profile, then DSP_<SECTION>_<KEY> environment variables. Unknown keys are
-// errors. No setting has a default value in Go code.
+// profile, then DSP_<SECTION>_<KEY> environment variables. Unknown keys and
+// missing keys are errors. No setting has a default value in Go code.
 package config
 
 // Config is the whole settings tree. Every program reads and checks all of it,
@@ -22,20 +22,37 @@ type Config struct {
 	Profile  Profile  `yaml:"profile"`
 	Model    Model    `yaml:"model"`
 
-	// Sections that only profiles define.
-	Kafka    Kafka    `yaml:"kafka"`
-	Seed     Seed     `yaml:"seed"`
-	Goals    Goals    `yaml:"goals"`
-	Replicas Replicas `yaml:"replicas"`
+	// Sections set by variables only.
+	Files Files `yaml:"files"`
+	Obs   Obs   `yaml:"obs"`
+
+	// Sections that only profiles define. Their keys are not required: the code
+	// that needs one checks it.
+	Kafka    Kafka    `yaml:"kafka" optional:"true"`
+	Seed     Seed     `yaml:"seed" optional:"true"`
+	Goals    Goals    `yaml:"goals" optional:"true"`
+	Replicas Replicas `yaml:"replicas" optional:"true"`
 
 	// Storage connections. They are in no file either: each container gets the
 	// address and the account of its own database, and the code that needs one
 	// reports that it is not set.
-	Postgres   Postgres   `yaml:"postgres"`
-	ClickHouse ClickHouse `yaml:"clickhouse"`
+	Postgres   Postgres   `yaml:"postgres" optional:"true"`
+	ClickHouse ClickHouse `yaml:"clickhouse" optional:"true"`
 
 	// Secrets come from environment variables only, never from files.
 	Secrets Secrets `yaml:"-"`
+
+	dir string `yaml:"-"` // where the files were read from
+}
+
+// Files is where programs exchange files (platform/blob).
+type Files struct {
+	Dir string `yaml:"dir" from:"env"` // root of the store; empty means not set
+}
+
+// Obs is the observability section.
+type Obs struct {
+	PyroscopeURL string `yaml:"pyroscope_url" from:"env"` // empty means no profiles are sent
 }
 
 // Program holds the settings every program section accepts.
@@ -70,6 +87,11 @@ type Bidder struct {
 	NobidSampleShare   float64 `yaml:"nobid_sample_share"`
 	BidLogQueue        int     `yaml:"bid_log_queue"`
 	DrainS             int     `yaml:"drain_s"`
+
+	// Set by variables only.
+	EventURL        string  `yaml:"event_url" from:"env"` // start of the links of tracker
+	DebugDelayMS    int     `yaml:"debug_delay_ms" from:"env"`
+	DebugDelayShare float64 `yaml:"debug_delay_share" from:"env"` // 0 to 1
 }
 
 // Tracker is the tracker section.

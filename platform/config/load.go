@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -54,18 +55,19 @@ func Load(environ []string) (*Config, error) {
 	delete(vars, envDir)
 	delete(vars, envProfile)
 
-	cfg := &Config{}
+	cfg := &Config{dir: dir}
 	root := reflect.ValueOf(cfg).Elem()
+	set := map[string]bool{} // variable names of the settings that got a value
 	for _, file := range files {
-		if err := applyFile(root, file); err != nil {
+		if err := applyFile(root, file, set); err != nil {
 			return nil, fmt.Errorf("config file %s: %w", file, err)
 		}
 	}
-	if err := applyEnv(cfg, vars); err != nil {
+	if err := applyEnv(cfg, vars, set); err != nil {
 		return nil, err
 	}
-	if cfg.Bidder.AdminAddr == "" {
-		return nil, errors.New("bidder.admin_addr is not set")
+	if err := validate(cfg, set); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
@@ -97,7 +99,7 @@ func syntaxError(err error) error {
 	return errors.New("invalid YAML")
 }
 
-func applyFile(root reflect.Value, file string) error {
+func applyFile(root reflect.Value, file string, set map[string]bool) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -106,12 +108,12 @@ func applyFile(root reflect.Value, file string) error {
 	if err != nil || node == nil {
 		return err
 	}
-	return apply(root, node, "")
+	return apply(root, node, "", set)
 }
 
 // apply merges node into dst: mappings merge key by key, everything else
-// replaces the previous value.
-func apply(dst reflect.Value, node *yaml.Node, path string) error {
+// replaces the previous value. The settings that got a value are added to set.
+func apply(dst reflect.Value, node *yaml.Node, path string, set map[string]bool) error {
 	if node.Kind == yaml.AliasNode {
 		node = node.Alias
 	}
@@ -125,6 +127,7 @@ func apply(dst reflect.Value, node *yaml.Node, path string) error {
 			return fmt.Errorf("key %q: expected %s", path, dst.Type())
 		}
 		dst.Set(out.Elem())
+		set[envName(path)] = true
 		return nil
 	}
 	if node.Kind != yaml.MappingNode {
@@ -146,7 +149,10 @@ func apply(dst reflect.Value, node *yaml.Node, path string) error {
 			return fmt.Errorf("duplicate key %q", full)
 		}
 		seen[name] = true
-		if err := apply(dst.FieldByIndex(index), node.Content[i+1], full); err != nil {
+		if dst.Type().FieldByIndex(index).Tag.Get("from") == "env" {
+			return fmt.Errorf("key %q is set by %s only, not by a file", full, envName(full))
+		}
+		if err := apply(dst.FieldByIndex(index), node.Content[i+1], full, set); err != nil {
 			return err
 		}
 	}
@@ -163,10 +169,12 @@ func typeMatches(t reflect.Type, node *yaml.Node) bool {
 	case reflect.Slice:
 		return node.Kind == yaml.SequenceNode &&
 			!slices.ContainsFunc(node.Content, func(n *yaml.Node) bool { return !typeMatches(t.Elem(), n) })
-	case reflect.Int, reflect.Int64:
+	case reflect.Int, reflect.Int64, reflect.Uint16:
 		return node.ShortTag() == "!!int"
 	case reflect.Float64:
 		return node.ShortTag() == "!!int" || node.ShortTag() == "!!float"
+	case reflect.Bool:
+		return node.ShortTag() == "!!bool"
 	case reflect.String:
 		return node.Kind == yaml.ScalarNode && node.ShortTag() != "!!null"
 	default:
@@ -194,26 +202,56 @@ func fieldsOf(t reflect.Type) map[string][]int {
 	return fields
 }
 
-// envKeys maps a variable name to the setting it overrides. The name is the
-// key path in upper case, joined with "_"; dots inside a key become "_" too,
-// so kafka.partitions "requests.sample" is DSP_KAFKA_PARTITIONS_REQUESTS_SAMPLE.
-func envKeys(root reflect.Value) map[string]reflect.Value {
-	keys := map[string]reflect.Value{}
-	var walk func(v reflect.Value, name string)
-	walk = func(v reflect.Value, name string) {
+// envName is the variable that overrides the setting with the key path. It is
+// the path in upper case, joined with "_"; dots inside a key become "_" too, so
+// kafka.partitions "requests.sample" is DSP_KAFKA_PARTITIONS_REQUESTS_SAMPLE.
+func envName(path string) string {
+	return envPrefix + strings.ToUpper(strings.ReplaceAll(path, ".", "_"))
+}
+
+// setting is one value of the tree, not a section.
+type setting struct {
+	key      string // the path in the files, for example "model.ftrl.alpha"
+	value    reflect.Value
+	optional bool // may be left unset
+}
+
+// settings lists the values of a tree in the order of the fields.
+func settings(root reflect.Value) []setting {
+	var all []setting
+	var walk func(v reflect.Value, path string, optional bool)
+	walk = func(v reflect.Value, path string, optional bool) {
 		if v.Kind() != reflect.Struct {
-			keys[name] = v
+			all = append(all, setting{path, v, optional})
 			return
 		}
-		for key, index := range fieldsOf(v.Type()) {
-			walk(v.FieldByIndex(index), name+"_"+strings.ToUpper(strings.ReplaceAll(key, ".", "_")))
+		fields := fieldsOf(v.Type())
+		for _, key := range slices.SortedFunc(maps.Keys(fields), func(a, b string) int {
+			return slices.Compare(fields[a], fields[b])
+		}) {
+			tag := v.Type().FieldByIndex(fields[key]).Tag
+			full := key
+			if path != "" {
+				full = path + "." + key
+			}
+			walk(v.FieldByIndex(fields[key]), full,
+				optional || tag.Get("optional") == "true" || tag.Get("from") == "env")
 		}
 	}
-	walk(root, strings.TrimSuffix(envPrefix, "_"))
+	walk(root, "", false)
+	return all
+}
+
+// envKeys maps a variable name to the setting it overrides.
+func envKeys(root reflect.Value) map[string]reflect.Value {
+	keys := map[string]reflect.Value{}
+	for _, s := range settings(root) {
+		keys[envName(s.key)] = s.value
+	}
 	return keys
 }
 
-func applyEnv(cfg *Config, vars map[string]string) error {
+func applyEnv(cfg *Config, vars map[string]string, set map[string]bool) error {
 	secrets := reflect.ValueOf(&cfg.Secrets).Elem()
 	for i := range secrets.NumField() {
 		name := secrets.Type().Field(i).Tag.Get("env")
@@ -236,12 +274,14 @@ func applyEnv(cfg *Config, vars map[string]string) error {
 		}
 		if dst.Kind() == reflect.String {
 			dst.SetString(vars[name]) // taken as is, not parsed as YAML
+			set[name] = true
 			continue
 		}
 		node, err := parse([]byte(vars[name]))
-		if err != nil || node == nil || apply(dst, node, name) != nil {
+		if err != nil || node == nil || apply(dst, node, name, map[string]bool{}) != nil {
 			return fmt.Errorf("environment variable %s: expected %s", name, dst.Type())
 		}
+		set[name] = true
 	}
 	return nil
 }

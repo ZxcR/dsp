@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const repoConfigs = "../../configs"
@@ -25,6 +27,42 @@ func write(t *testing.T, files map[string]string) string {
 	return dir
 }
 
+// without returns the repository default.yaml with the keys removed. A key is a
+// path such as "model.ftrl.alpha".
+func without(t *testing.T, keys ...string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repoConfigs, "default.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		node, names := doc.Content[0], strings.Split(key, ".")
+		for n, name := range names {
+			i := 0
+			for i < len(node.Content) && node.Content[i].Value != name {
+				i += 2
+			}
+			if i >= len(node.Content) {
+				t.Fatalf("default.yaml has no key %q", key)
+			}
+			if n == len(names)-1 {
+				node.Content = slices.Delete(node.Content, i, i+2)
+			} else {
+				node = node.Content[i+1]
+			}
+		}
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
 func TestRepositoryConfigs(t *testing.T) {
 	for _, profile := range []string{"", "laptop", "cluster"} {
 		if _, err := Load([]string{"DSP_CONFIG_DIR=" + repoConfigs, "DSP_PROFILE=" + profile}); err != nil {
@@ -35,13 +73,9 @@ func TestRepositoryConfigs(t *testing.T) {
 
 func TestLayering(t *testing.T) {
 	dir := write(t, map[string]string{
-		"default.yaml": `
-bidder: {admin_addr: ":1", top_k: 10, max_imps: 4, drain_s: 15}
-budget: {day_curve: [0.5, 0.5]}
-model: {ftrl: {alpha: 0.1, beta: 1}}
-`,
+		"default.yaml": without(t),
 		"laptop.yaml": `
-bidder: {top_k: 20, max_imps: 2}
+bidder: {admin_addr: ":1", top_k: 20, max_imps: 2}
 budget: {day_curve: [1]}
 model: {ftrl: {beta: 2}}
 kafka: {partitions: {events: 6, requests.sample: 3}}
@@ -63,7 +97,7 @@ kafka: {partitions: {events: 6, requests.sample: 3}}
 		cfg.Model.FTRL, cfg.Kafka.Partitions.Events, cfg.Kafka.Partitions.RequestsSample,
 		cfg.Lab.RunID, cfg.AdminAddr("tracker"), cfg.AdminAddr("billing"),
 	}
-	want := []any{30, 2, 15, FTRL{Alpha: 0.1, Beta: 2, L1: 3}, 6, 12, "a: [b", ":2", ":1"}
+	want := []any{30, 2, 15, FTRL{Alpha: 0.1, Beta: 2, L1: 3, L2: 1}, 6, 12, "a: [b", ":2", ":1"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -74,6 +108,7 @@ kafka: {partitions: {events: 6, requests.sample: 3}}
 
 func TestErrors(t *testing.T) {
 	const ok = "bidder: {admin_addr: \":1\"}\n"
+	full := without(t)
 	const leak = "hunter2hunter2"
 	tests := []struct {
 		name string
@@ -93,7 +128,7 @@ func TestErrors(t *testing.T) {
 		{"scalar for section", ok + "seed: " + leak, nil, `key "seed": expected a mapping`},
 		{"syntax", ok + "seed: *" + leak, nil, `invalid YAML`},
 		{"two documents", ok + "---\nseed: {}", nil, `more than one YAML document`},
-		{"no admin address", "seed: {}", nil, `bidder.admin_addr is not set`},
+		{"no admin address", "bidder: {admin_addr: \"\"}", nil, `bidder.admin_addr is not set`},
 		{"unknown variable", ok, []string{"DSP_BIDDER_TOPK=" + leak}, `unknown environment variable DSP_BIDDER_TOPK`},
 		{"misspelled secret", ok, []string{"DSP_TOKEN_KEY=" + leak}, `unknown environment variable DSP_TOKEN_KEY`},
 		{"section as variable", ok, []string{"DSP_KAFKA=" + leak}, `unknown environment variable DSP_KAFKA`},
@@ -106,8 +141,8 @@ func TestErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := write(t, map[string]string{"default.yaml": tt.file})
-			env := append([]string{"DSP_CONFIG_DIR=" + dir, "DSP_TOKEN_KEYS=" + leak}, tt.env...)
+			dir := write(t, map[string]string{"default.yaml": full, "p.yaml": tt.file})
+			env := append([]string{"DSP_CONFIG_DIR=" + dir, "DSP_PROFILE=p", "DSP_TOKEN_KEYS=" + leak}, tt.env...)
 			_, err := Load(env)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error %v, want %q", err, tt.want)
@@ -120,7 +155,7 @@ func TestErrors(t *testing.T) {
 }
 
 func TestProfileUnknownKey(t *testing.T) {
-	dir := write(t, map[string]string{"default.yaml": `bidder: {admin_addr: ":1"}`, "p.yaml": "goals: {rps: 1}"})
+	dir := write(t, map[string]string{"default.yaml": without(t), "p.yaml": "goals: {rps: 1}"})
 	_, err := Load([]string{"DSP_CONFIG_DIR=" + dir, "DSP_PROFILE=p"})
 	if err == nil || !strings.Contains(err.Error(), "p.yaml") || !strings.Contains(err.Error(), `"goals.rps"`) {
 		t.Fatalf("got %v", err)

@@ -22,11 +22,15 @@ const helperEnv = "OBS_TEST_MAIN"
 
 // The test binary doubles as a program, so that real signals can be sent to it.
 func TestMain(m *testing.M) {
-	if os.Getenv(helperEnv) != "" {
+	// Main and MainWith end the process.
+	switch os.Getenv(helperEnv) {
+	case "":
+		goleak.VerifyTestMain(m)
+	case "work":
+		MainWith("tracker", drainUntilStdinCloses)
+	default:
 		Main("tracker")
-		os.Exit(0)
 	}
-	goleak.VerifyTestMain(m)
 }
 
 func testEnv() []string {

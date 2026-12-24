@@ -8,8 +8,13 @@ import (
 
 const redacted = "[redacted]"
 
-// Secret is a value that must not reach logs or error texts. Every way of
-// printing or encoding it gives a placeholder; only Reveal returns the value.
+// Secret is a value that must not reach logs or error texts. Printing or
+// encoding it gives a placeholder, and Reveal returns the value.
+//
+// This does not protect a Secret kept in an unexported field of another struct:
+// fmt reads such a field by reflection, calls no method of it and prints the
+// value. Do not log or format such a struct. A conversion to string gives the
+// value too.
 type Secret string
 
 // Secrets is the explicit list of secret settings. Each one is set by the
