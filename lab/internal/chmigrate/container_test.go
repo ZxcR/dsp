@@ -215,5 +215,5 @@ func (m *messages) Write(p []byte) (int, error) {
 }
 
 func newRunner(log *messages) *runner {
-	return &runner{log: slog.New(slog.NewJSONHandler(log, nil)), limits: testLimits()}
+	return &runner{log: slog.New(slog.NewJSONHandler(log, nil)), limits: testLimits(), now: time.Now}
 }

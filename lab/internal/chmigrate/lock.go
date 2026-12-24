@@ -46,9 +46,10 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 	ticker := time.NewTicker(r.limits.lockPoll)
 	defer ticker.Stop()
 	waiting := false
-	gaveUp := func(reason error) error { // reason is never nil
+	// The error of the last query stays: it may not be about the deadline at all.
+	gaveUp := func(err, reason error) error { // reason is never nil
 		return fmt.Errorf("gave up waiting for the lock %s, another lab migrate is still running: %w",
-			lockTable, reason)
+			lockTable, errors.Join(err, reason))
 	}
 	for {
 		err := r.conn.Exec(ctx, "CREATE TABLE "+lockTable+
@@ -59,9 +60,9 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 		case !isCode(err, codeTableExists):
 			// The answer may be lost after the server has made the table.
 			(&lock{r: r, owner: owner, stop: func() {}, done: closed()}).release(ctx)
-			reason := ended(ctx, err)
+			reason := r.ended(ctx, err)
 			if waiting && reason != nil {
-				return nil, gaveUp(reason)
+				return nil, gaveUp(err, reason)
 			}
 			return nil, fmt.Errorf("take the lock %s: %w", lockTable, errors.Join(err, reason))
 		}
@@ -70,9 +71,9 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 		case errors.Is(err, errNoLock):
 			// Released between the two queries: try again on the next tick.
 		case err != nil:
-			reason := ended(ctx, err)
+			reason := r.ended(ctx, err)
 			if waiting && reason != nil {
-				return nil, gaveUp(reason)
+				return nil, gaveUp(err, reason)
 			}
 			return nil, errors.Join(err, reason)
 		case silence > r.limits.staleAfter:
@@ -85,7 +86,7 @@ func (r *runner) lock(ctx context.Context) (*lock, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, gaveUp(ctx.Err())
+			return nil, gaveUp(nil, ctx.Err())
 		case <-ticker.C:
 		}
 	}

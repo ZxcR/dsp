@@ -116,7 +116,7 @@ func migrate(ctx context.Context, environ []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	return chmigrate.Run(ctx, cfg, migrations.Files, log)
+	return chmigrate.Run(ctx, cfg, migrations.Files, log, time.Now)
 }
 
 // checkEnv rejects unknown DSP_LAB_ variables. The error names them and never

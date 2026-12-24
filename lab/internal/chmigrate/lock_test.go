@@ -24,23 +24,28 @@ var socketTimeout = &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExce
 type fakeConn struct {
 	driver.Conn
 	execs, queries []error
+	onFail         func() // called when a call returns a script error
 }
 
-func next(script *[]error, otherwise error) error {
+func (c *fakeConn) next(script *[]error, otherwise error) error {
 	if len(*script) == 0 {
 		return otherwise
 	}
 	err := (*script)[0]
 	*script = (*script)[1:]
+	var exception *clickhouse.Exception
+	if c.onFail != nil && err != nil && (!errors.As(err, &exception) || exception.Code != codeTableExists) {
+		c.onFail()
+	}
 	return err
 }
 
 func (c *fakeConn) Exec(context.Context, string, ...any) error {
-	return next(&c.execs, &clickhouse.Exception{Code: codeTableExists})
+	return c.next(&c.execs, &clickhouse.Exception{Code: codeTableExists})
 }
 
 func (c *fakeConn) Query(context.Context, string, ...any) (driver.Rows, error) {
-	if err := next(&c.queries, nil); err != nil {
+	if err := c.next(&c.queries, nil); err != nil {
 		return nil, err
 	}
 	return &aliveHolder{}, nil
@@ -72,7 +77,7 @@ type lateContext struct{ context.Context }
 func (lateContext) Deadline() (time.Time, bool) { return time.Unix(1, 0), true }
 
 func waitLock(ctx context.Context, conn *fakeConn, wait time.Duration) error {
-	r := &runner{conn: conn, log: slog.New(slog.DiscardHandler), limits: testLimits()}
+	r := &runner{conn: conn, log: slog.New(slog.DiscardHandler), limits: testLimits(), now: time.Now}
 	r.limits.lockWait, r.limits.lockPoll = wait, time.Millisecond
 	_, err := r.lock(ctx)
 	return err
@@ -94,8 +99,8 @@ func TestSocketFiresBeforeTheContext(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := waitLock(lateContext{context.Background()}, &tc.conn, time.Hour)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("not a deadline: %v", err)
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, socketTimeout) {
+				t.Fatalf("want a deadline and the error of the socket: %v", err)
 			}
 			if strings.Contains(err.Error(), "still running") != tc.waiting || strings.Contains(err.Error(), "%!") {
 				t.Errorf("error %q", err)
@@ -109,7 +114,8 @@ func TestTimeoutOfTheConnectionStays(t *testing.T) {
 	far, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	for name, ctx := range map[string]context.Context{"a far deadline": far, "no deadline": context.Background()} {
-		if got := ended(ctx, socketTimeout); got != nil {
+		r := &runner{now: time.Now}
+		if got := r.ended(ctx, socketTimeout); got != nil {
 			t.Errorf("%s: ended gives %v", name, got)
 		}
 	}
@@ -129,6 +135,31 @@ func TestCancelStaysCanceled(t *testing.T) {
 	} {
 		err := waitLock(ctx, conn, time.Hour)
 		if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// An error of the server that comes together with the end of ctx stays visible,
+// also when the run gives up waiting.
+func TestServerErrorStays(t *testing.T) {
+	exists := &clickhouse.Exception{Code: codeTableExists}
+	failure := &clickhouse.Exception{Code: 241, Message: "memory limit"}
+	for name, conn := range map[string]*fakeConn{
+		"create":               {execs: []error{failure}},
+		"create while waiting": {execs: []error{exists, failure}},
+		"read":                 {queries: []error{failure}},
+		"read while waiting":   {queries: []error{nil, failure}},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		conn.onFail = cancel
+		err := waitLock(ctx, conn, time.Hour)
+		cancel()
+		var exception *clickhouse.Exception
+		if !errors.As(err, &exception) || exception.Code != failure.Code || !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if strings.Contains(err.Error(), "still running") != strings.HasSuffix(name, "waiting") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

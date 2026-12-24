@@ -24,7 +24,7 @@ const helperEnv = "CHMIGRATE_TEST_HELPER"
 // with SIGKILL while it holds the lock.
 func helper() {
 	serverAddr = os.Getenv(helperEnv)
-	r := &runner{log: slog.New(slog.DiscardHandler), limits: testLimits()}
+	r := &runner{log: slog.New(slog.DiscardHandler), limits: testLimits(), now: time.Now}
 	r.beforeStatement = func(_ migration, statement int) {
 		if statement == 2 {
 			fmt.Println("holding")
@@ -83,7 +83,7 @@ func TestRealMigrationsTwice(t *testing.T) {
 			cfg.User = user
 
 			first := &messages{}
-			if err := Run(t.Context(), cfg, migrations.Files, slog.New(slog.NewJSONHandler(first, nil))); err != nil {
+			if err := Run(t.Context(), cfg, migrations.Files, slog.New(slog.NewJSONHandler(first, nil)), time.Now); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(first.all.String(), `"migration":"0001_init.sql"`) {
@@ -99,7 +99,7 @@ func TestRealMigrationsTwice(t *testing.T) {
 			before := count(t, admin, records)
 
 			second := &messages{}
-			if err := Run(t.Context(), cfg, migrations.Files, slog.New(slog.NewJSONHandler(second, nil))); err != nil {
+			if err := Run(t.Context(), cfg, migrations.Files, slog.New(slog.NewJSONHandler(second, nil)), time.Now); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(second.all.String(), "no changes") || strings.Contains(second.all.String(), `"msg":"applied"`) {

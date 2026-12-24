@@ -60,14 +60,15 @@ type runner struct {
 	conn   driver.Conn
 	log    *slog.Logger
 	limits limits
+	now    func() time.Time // the clock of the deadlines of ctx
 	// beforeStatement is a hook of the tests, called with the lock held.
 	beforeStatement func(m migration, statement int)
 }
 
-// Run applies the migrations of files that are not applied yet. No error of Run
-// contains the password.
-func Run(ctx context.Context, cfg Config, files fs.FS, log *slog.Logger) error {
-	return run(ctx, cfg, files, &runner{log: log, limits: defaultLimits})
+// Run applies the migrations of files that are not applied yet. now is the clock
+// that the deadline of ctx is read by. No error of Run contains the password.
+func Run(ctx context.Context, cfg Config, files fs.FS, log *slog.Logger, now func() time.Time) error {
+	return run(ctx, cfg, files, &runner{log: log, limits: defaultLimits, now: now})
 }
 
 func run(ctx context.Context, cfg Config, files fs.FS, r *runner) (err error) {
@@ -101,7 +102,7 @@ func run(ctx context.Context, cfg Config, files fs.FS, r *runner) (err error) {
 
 	// The lock and the journal live in truth, so the database comes first.
 	if err := r.conn.Exec(ctx, createDatabase); err != nil {
-		return fmt.Errorf("create database truth: %w", errors.Join(err, ended(ctx, err)))
+		return fmt.Errorf("create database truth: %w", errors.Join(err, r.ended(ctx, err)))
 	}
 	connected.Store(true)
 	lock, err := r.lock(ctx)
@@ -260,7 +261,7 @@ func (r *runner) applyOne(ctx context.Context, m migration, lock *lock) error {
 		}
 		if err := r.conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("migration %s failed at statement %d of %d, the journal %s keeps the mark: %w",
-				m.name, n, len(m.statements), journal, errors.Join(err, ended(ctx, err)))
+				m.name, n, len(m.statements), journal, errors.Join(err, r.ended(ctx, err)))
 		}
 	}
 	return mark(len(m.statements), true)
@@ -270,19 +271,15 @@ func (r *runner) applyOne(ctx context.Context, m migration, lock *lock) error {
 // driver sets the deadline of ctx on the socket, which may fire a moment before
 // ctx itself does. A timeout of the socket before the deadline is the time limit
 // of the connection, not the end of ctx.
-func ended(ctx context.Context, err error) error {
+func (r *runner) ended(ctx context.Context, err error) error {
 	if reason := ctx.Err(); reason != nil {
 		return reason
 	}
 	deadline, ok := ctx.Deadline()
-	if !ok || !errors.Is(err, os.ErrDeadlineExceeded) {
-		return nil
+	if ok && errors.Is(err, os.ErrDeadlineExceeded) && !r.now().Before(deadline) {
+		return context.DeadlineExceeded
 	}
-	// A context made with a deadline that has passed is done at once, any other
-	// is not: this asks whether it has passed.
-	passed, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	return passed.Err()
+	return nil
 }
 
 // redacted hides a secret in the text of an error and keeps errors.Is working.
