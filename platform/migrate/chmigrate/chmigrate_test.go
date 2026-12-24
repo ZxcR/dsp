@@ -161,6 +161,14 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// writerFunc is called with each line of a log.
+type writerFunc func(line string)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	f(string(p))
+	return len(p), nil
+}
+
 func apply(ctx context.Context, out *logBuffer, files fs.FS, lim limits) error {
 	r := &runner{log: slog.New(slog.NewTextHandler(out, nil)), limits: lim}
 	return run(ctx, addr(), analyticsPassword, files, r)
@@ -340,10 +348,17 @@ func TestLock(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "DROP TABLE analytics.migration_lock SYNC") {
 		t.Fatalf("silent holder: %v", err)
 	}
-	lim = testLimits()
-	lim.lockWait = time.Second
-	err = apply(t.Context(), &logBuffer{}, files, lim)
-	if err == nil || !strings.Contains(err.Error(), "another migrate is still running") {
+	// The time of this run ends once it is known to wait, however slow the
+	// server is. lockWait itself is covered by TestLockWaitEnds.
+	ctx := newSocketOnly(t.Context())
+	log := writerFunc(func(line string) {
+		if strings.Contains(line, "waiting") {
+			ctx.expire()
+		}
+	})
+	r := &runner{log: slog.New(slog.NewTextHandler(log, nil)), limits: beyond()}
+	err = run(ctx, addr(), analyticsPassword, files, r)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "another migrate is still running") {
 		t.Fatalf("long holder: %v", err)
 	}
 	if exists(t, conn, "a") || !exists(t, conn, "migration_lock") {
