@@ -153,10 +153,15 @@ test-race:
 test-tools:
 	@test -n "$(SVC)" || go -C tools/repocheck test -race -count=1 -timeout 30m ./...
 
-# With SVC only if the program uses the package of the token.
+# With SVC only the targets whose package the program uses.
+FUZZ = platform/token:FuzzOpenToken services/bidder/internal/openrtb:FuzzParseRequest
+
 fuzz:
-	@pkgs=$$(sh tools/scope.sh); \
-	if test -z "$(SVC)" || echo "$$pkgs" | grep -qx dsp-lab/platform/token; then sh tools/fuzz.sh; fi
+	@pkgs=$$(sh tools/scope.sh); targets=""; \
+	for t in $(FUZZ); do \
+	if test -z "$(SVC)" || echo "$$pkgs" | grep -qx "dsp-lab/$${t%:*}"; then targets="$$targets $$t"; fi; \
+	done; \
+	if test -n "$$targets"; then sh tools/fuzz.sh $$targets; fi
 
 vuln:
 	sh tools/vuln.sh

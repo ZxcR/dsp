@@ -162,14 +162,15 @@ func TestStepsOfChecks(t *testing.T) {
 		"boundaries": steps("boundaries-imports", "boundaries-db", "boundaries-buf-lint", "boundaries-buf-breaking"),
 		"lint":       steps("lint-go", "lint-own"),
 		// And what the steps run.
-		"fmt":                     {"sh tools/fmt.sh"},
-		"vet":                     {"go vet"},
-		"lint-go":                 {"sh tools/lint.sh\n"},
-		"lint-own":                {"go -C tools/repocheck run . -root ../.."},
-		"lint-ci":                 {"sh tools/actionlint.sh\n"},
-		"test-race":               {"go test -race"},
-		"test-tools":              {"go -C tools/repocheck test"},
-		"fuzz":                    {"sh tools/fuzz.sh"},
+		"fmt":        {"sh tools/fmt.sh"},
+		"vet":        {"go vet"},
+		"lint-go":    {"sh tools/lint.sh\n"},
+		"lint-own":   {"go -C tools/repocheck run . -root ../.."},
+		"lint-ci":    {"sh tools/actionlint.sh\n"},
+		"test-race":  {"go test -race"},
+		"test-tools": {"go -C tools/repocheck test"},
+		"fuzz": {"platform/token:FuzzOpenToken", "services/bidder/internal/openrtb:FuzzParseRequest",
+			"sh tools/fuzz.sh $targets"},
 		"vuln":                    {"sh tools/vuln.sh"},
 		"boundaries-imports":      {"go build ./...", "tools/lint.sh --enable-only depguard", "lint-own"},
 		"boundaries-db":           {"deploy/compose/boundaries-db.sh \n"},
@@ -186,6 +187,42 @@ func TestStepsOfChecks(t *testing.T) {
 		for _, part := range want {
 			if !strings.Contains(out, part) {
 				t.Errorf("make %s does not run %q:\n%s", target, part, out)
+			}
+		}
+	}
+}
+
+// Several fuzz targets: one that fails, or that does not exist, fails the whole
+// step, and the output of each is printed.
+func TestFuzzScript(t *testing.T) {
+	dir := t.TempDir()
+	// A go that passes, fails or finds no target, by the name of the package.
+	script := "#!/bin/sh\nfor a; do last=$a; done\ncase $last in\n./ok*) echo 'fuzz: elapsed: 1s';;\n" +
+		"./bad) echo 'fuzz: elapsed: 1s'; echo boom; exit 1;;\n./none) echo 'no fuzz tests to fuzz';;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		ok   bool
+		want []string
+	}{
+		{[]string{"ok1:A", "ok2:B"}, true, []string{"== ok1 A", "== ok2 B"}},
+		{[]string{"bad:A", "ok1:B"}, false, []string{"boom", "== ok1 B"}},
+		{[]string{"ok1:A", "bad:B"}, false, []string{"boom"}},
+		{[]string{"ok1:A", "none:B"}, false, []string{"B did not run"}},
+		{nil, false, []string{"usage"}},
+	} {
+		cmd := exec.Command("sh", append([]string{"tools/fuzz.sh"}, c.args...)...)
+		cmd.Dir = "../.."
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != c.ok {
+			t.Errorf("%v: %v: %s", c.args, err, out)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("%v: no %q in %s", c.args, want, out)
 			}
 		}
 	}
