@@ -280,10 +280,13 @@ func (r *runner) applyOne(ctx context.Context, f parsed, lock *lock) error {
 
 // ended is the reason why ctx ended the query that returned err, or nil. The
 // driver sets the deadline of ctx on the socket, which may fire a moment before
-// ctx itself does.
+// ctx itself does. A socket timeout before that deadline is a time limit of the
+// driver, not the end of ctx.
 func ended(ctx context.Context, err error) error {
 	if ctx.Err() == nil && errors.Is(err, os.ErrDeadlineExceeded) {
-		return context.DeadlineExceeded
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
 	}
 	return ctx.Err()
 }

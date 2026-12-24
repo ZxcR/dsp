@@ -144,34 +144,44 @@ func TestLockQueryEnded(t *testing.T) {
 	for _, q := range interrupted {
 		for name, tc := range map[string]struct {
 			fail        error
+			expired     bool // the deadline of ctx has passed, Err is still nil
 			cancel      bool
 			want, never error
 		}{
-			"socket deadline before that of ctx": {fail: socket, want: context.DeadlineExceeded},
-			"canceled":                           {fail: socket, cancel: true, want: context.Canceled, never: context.DeadlineExceeded},
-			"another failure":                    {fail: broken, want: broken, never: context.DeadlineExceeded},
+			"socket deadline before that of ctx": {fail: socket, expired: true, want: context.DeadlineExceeded},
+			// A time limit of the driver itself, such as that of a connection.
+			"socket timeout long before the deadline": {fail: socket, want: socket, never: context.DeadlineExceeded},
+			"canceled":        {fail: socket, cancel: true, want: context.Canceled, never: context.DeadlineExceeded},
+			"another failure": {fail: broken, want: broken, never: context.DeadlineExceeded},
 		} {
 			t.Run(q.name+", "+name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				lim := testLimits()
+				expire := func() {}
+				if tc.expired {
+					early := newSocketOnly(t.Context())
+					ctx, lim, expire = early, beyond(), early.expire
+				}
 				conn := &hookConn{Conn: heldServer{}, calls: map[string]int{}}
 				conn.before = func(call string, n int) error {
 					if call != q.call || n != q.n {
 						return nil
 					}
+					expire()
 					if tc.cancel {
 						cancel()
 					}
 					return tc.fail
 				}
-				l, err := testRunner(conn, testLimits()).lock(ctx)
+				l, err := testRunner(conn, lim).lock(ctx)
 				if l != nil || !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)
 				}
 				if tc.never != nil && errors.Is(err, tc.never) {
 					t.Errorf("%v must not be %v", err, tc.never)
 				}
-				wantStillRunning(t, err, q.waiting && tc.fail == socket)
+				wantStillRunning(t, err, q.waiting && (tc.expired || tc.cancel))
 			})
 		}
 	}
