@@ -1,0 +1,181 @@
+// Package metrics is what the bidder counts (TZ 6.1). Every series is made at
+// start, so that a request looks up no label, and a label takes only values of
+// closed lists: a name that came with a request never reaches it.
+package metrics
+
+import (
+	"slices"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"dsp-lab/platform/obs"
+	"dsp-lab/services/bidder/internal/admission"
+	"dsp-lab/services/bidder/internal/engine"
+	"dsp-lab/services/bidder/internal/openrtb"
+)
+
+// BadRequest is the reason of a request answered with status 400.
+const BadRequest openrtb.Reason = "bad_request"
+
+// Reasons is the closed list of TZ 6.1.
+var Reasons = []openrtb.Reason{
+	BadRequest, admission.ExchangeOff, openrtb.UnsupportedImp, openrtb.NoSize, engine.BlockedDomain,
+	engine.NoCandidates, engine.FilteredBudget, engine.FilteredPace, engine.FilteredFreq,
+	engine.FilteredFloor, engine.FilteredPolicy, engine.LowValue, engine.Deadline, admission.Shed,
+	admission.StaleSnapshot, admission.KillSwitch,
+}
+
+// UnknownExchange is the label of the requests to a name that no exchange has.
+// The names of exchanges cannot start with "_".
+const UnknownExchange = "_unknown"
+
+var (
+	stages   = []string{"queue", "parse", "profile", "index", "filter", "model", "price", "total"}
+	steps    = []string{"index", "domains", "filtered", "kept", "top", "priced"}
+	outcomes = []engine.ProfileOutcome{
+		engine.ProfileSkipped, engine.ProfileOK, engine.ProfileError, engine.ProfileTimeout,
+	}
+)
+
+// Exchange is the counters of the requests of one exchange. Every request is
+// counted in Requests and then either in Bids, when it is answered with bids, or
+// under one reason: bids are counted in requests, not one by one.
+type Exchange struct {
+	Requests, Bids prometheus.Counter
+	nobid          map[openrtb.Reason]prometheus.Counter
+}
+
+// NoBid counts a request without bids. A reason outside the closed list would be
+// a mistake of the program: it is counted as no_candidates.
+func (e *Exchange) NoBid(reason openrtb.Reason) {
+	c, ok := e.nobid[reason]
+	if !ok {
+		c = e.nobid[engine.NoCandidates]
+	}
+	c.Inc()
+}
+
+// Metrics of the bidder.
+type Metrics struct {
+	Panics, QueueUnknown, LeaseRejects prometheus.Counter
+
+	// Histograms of bidder_engine_seconds: from the arrival of the data to the
+	// handler, the reading and parsing of the body, the steps of the engine and
+	// the whole time inside the bidder up to the answer.
+	Queue, Parse, Total                prometheus.Observer
+	profile, index, filter, mdl, price prometheus.Observer
+
+	candidates []prometheus.Observer // by steps
+	profiles   map[engine.ProfileOutcome]prometheus.Counter
+	exchanges  map[string]*Exchange
+}
+
+// Gauges are read when the metrics are collected.
+type Gauges struct {
+	Inflight                       func() float64
+	SnapshotAge, SnapshotVersion   func() float64
+	ModelVersion, SnapshotRejected func() float64
+}
+
+// New registers the metrics of the exchanges of these names.
+func New(reg prometheus.Registerer, exchanges []string, gauges Gauges) *Metrics {
+	counter := func(name, help string) prometheus.Counter {
+		c := prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: help})
+		reg.MustRegister(c)
+		return c
+	}
+	vec := func(name, help string, labels ...string) *prometheus.CounterVec {
+		c := prometheus.NewCounterVec(prometheus.CounterOpts{Name: name, Help: help}, labels)
+		reg.MustRegister(c)
+		return c
+	}
+	gauge := func(name, help string, value func() float64) {
+		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, value))
+	}
+
+	m := &Metrics{
+		Panics:       counter("bidder_panics_total", "Requests that panicked."),
+		QueueUnknown: counter("bidder_queue_wait_unknown_total", "Requests whose wait in the queue could not be told; taken as 0."),
+		LeaseRejects: counter("bidder_lease_rejects_total", "Reservations in a share of the budget that were refused."),
+		profiles:     map[engine.ProfileOutcome]prometheus.Counter{},
+		exchanges:    map[string]*Exchange{},
+	}
+
+	requests := vec("bidder_requests_total", "Bid requests.", "exchange")
+	bids := vec("bidder_bids_total", "Bid requests answered with bids.", "exchange")
+	nobid := vec("bidder_nobid_total", "Bid requests answered without bids.", "exchange", "reason")
+	for _, name := range append(slices.Clone(exchanges), UnknownExchange) {
+		e := &Exchange{
+			Requests: requests.WithLabelValues(name), Bids: bids.WithLabelValues(name),
+			nobid: map[openrtb.Reason]prometheus.Counter{},
+		}
+		for _, r := range Reasons {
+			e.nobid[r] = nobid.WithLabelValues(name, string(r))
+		}
+		m.exchanges[name] = e
+	}
+
+	seconds := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "bidder_engine_seconds", Help: "Time of the stages of a request.", Buckets: obs.LatencyBuckets,
+	}, []string{"stage"})
+	reg.MustRegister(seconds)
+	stage := make([]prometheus.Observer, len(stages))
+	for i, name := range stages {
+		stage[i] = seconds.WithLabelValues(name)
+	}
+	m.Queue, m.Parse, m.profile, m.index = stage[0], stage[1], stage[2], stage[3]
+	m.filter, m.mdl, m.price, m.Total = stage[4], stage[5], stage[6], stage[7]
+
+	counts := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "bidder_candidates", Help: "Campaigns left after a step, summed over the impressions of a request.",
+		Buckets: []float64{0, 1, 3, 10, 30, 100, 300, 1000, 3000, 10_000, 30_000, 100_000},
+	}, []string{"step"})
+	reg.MustRegister(counts)
+	for _, step := range steps {
+		m.candidates = append(m.candidates, counts.WithLabelValues(step))
+	}
+
+	profiles := vec("bidder_profile_total", "Readings of a profile by outcome.", "result")
+	for _, o := range outcomes {
+		m.profiles[o] = profiles.WithLabelValues(string(o))
+	}
+
+	gauge("bidder_inflight", "Admitted requests in work.", gauges.Inflight)
+	gauge("bidder_snapshot_age_seconds", "Time since the pointer of the snapshot was last read, or since the start without a snapshot.", gauges.SnapshotAge)
+	gauge("bidder_snapshot_version", "Version of the snapshot in use, 0 without one.", gauges.SnapshotVersion)
+	gauge("bidder_snapshot_skipped_campaigns", "Campaigns of the snapshot in use that could not be indexed.", gauges.SnapshotRejected)
+	gauge("bidder_model_version", "Version of the model, 0 without one.", gauges.ModelVersion)
+	return m
+}
+
+// Exchange returns the counters of an exchange, those of UnknownExchange for a
+// name that New was not given.
+func (m *Metrics) Exchange(name string) *Exchange {
+	if e, ok := m.exchanges[name]; ok {
+		return e
+	}
+	return m.exchanges[UnknownExchange]
+}
+
+// Result records what the engine did for one request.
+func (m *Metrics) Result(r *engine.Result) {
+	observe := func(o prometheus.Observer, d time.Duration) { o.Observe(d.Seconds()) }
+	if c, ok := m.profiles[r.Profile]; ok {
+		c.Inc()
+	}
+	if r.Profile != engine.ProfileSkipped {
+		observe(m.profile, r.Stages.Profile)
+	}
+	observe(m.index, r.Stages.Index)
+	observe(m.filter, r.Stages.Filter)
+	observe(m.mdl, r.Stages.Model)
+	observe(m.price, r.Stages.Price)
+	c := r.Candidates
+	for i, n := range [...]int{c.Index, c.Domains, c.Filtered, c.Kept, c.Top, c.Priced} {
+		m.candidates[i].Observe(float64(n))
+	}
+	if r.LeaseRejects > 0 {
+		m.LeaseRejects.Add(float64(r.LeaseRejects))
+	}
+}

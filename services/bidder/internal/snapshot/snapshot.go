@@ -132,3 +132,17 @@ func decompress(data []byte, limit int64) ([]byte, error) {
 	defer d.Close()
 	return d.DecodeAll(data, nil)
 }
+
+// Current returns the version the pointer names, without reading the file of
+// the snapshot, so that a reader can poll for a new one. The errors are those
+// of Load: ErrNone while nothing is published.
+func Current(ctx context.Context, store blob.Store, limits Limits) (uint64, error) {
+	if limits.MaxFileBytes <= 0 {
+		limits.MaxFileBytes = defaultMaxFileBytes
+	}
+	p, err := readPointer(ctx, store, limits.MaxFileBytes)
+	if err != nil {
+		return 0, err
+	}
+	return p.Version, nil
+}

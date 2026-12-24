@@ -1,7 +1,11 @@
 // Command bidder answers the bid requests of exchanges.
-// At stage 0 it only serves the admin address.
 package main
 
-import "dsp-lab/platform/obs"
+import (
+	"time"
 
-func main() { obs.Main("bidder") }
+	"dsp-lab/platform/obs"
+	"dsp-lab/services/bidder/internal/service"
+)
+
+func main() { obs.MainWith("bidder", service.Work(time.Now)) }

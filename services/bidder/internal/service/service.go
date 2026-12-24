@@ -1,0 +1,197 @@
+// Package service is the work of the program bidder: it puts the engine, the
+// admission and the HTTP layer together, keeps the snapshot and stops them.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"runtime"
+	"syscall"
+	"time"
+
+	dspv1 "dsp-lab/gen/dsp/v1"
+	"dsp-lab/platform/bizclock"
+	"dsp-lab/platform/blob"
+	"dsp-lab/platform/config"
+	"dsp-lab/platform/obs"
+	"dsp-lab/platform/token"
+	"dsp-lab/services/bidder/internal/admission"
+	"dsp-lab/services/bidder/internal/engine"
+	"dsp-lab/services/bidder/internal/httpapi"
+	"dsp-lab/services/bidder/internal/lease"
+	"dsp-lab/services/bidder/internal/metrics"
+	"dsp-lab/services/bidder/internal/model"
+	"dsp-lab/services/bidder/internal/openrtb"
+)
+
+const (
+	ppm        = 1_000_000
+	pollerWait = 500 * time.Millisecond
+)
+
+// Work is the work of the bidder; now is the technical clock.
+func Work(now func() time.Time) obs.Work {
+	return func(ctx context.Context, app *obs.App) error { return run(ctx, app, now) }
+}
+
+// check refuses the settings the bidder cannot work with. Those of the engine
+// are checked by engine.New.
+func check(c *config.Config) error {
+	b := c.Bidder
+	switch {
+	case b.HTTPAddr == "":
+		return errors.New("bidder.http_addr is not set")
+	case b.EventURL == "":
+		return errors.New("bidder.event_url is not set: set DSP_BIDDER_EVENT_URL to the address of tracker")
+	case c.Files.Dir == "":
+		return errors.New("files.dir is not set: set DSP_FILES_DIR to the folder of the file storage")
+	case b.MaxImps < 1 || b.MaxInflightPerCPU < 1 || b.TmaxDefaultMS < 1:
+		return errors.New("bidder.max_imps, max_inflight_per_cpu and tmax_default_ms: want 1 or more")
+	case b.NetworkReserveMS < 0 || b.SafetyReserveMS < 0 || b.QueueLimitMS < 0:
+		return errors.New("bidder.network_reserve_ms, safety_reserve_ms and queue_limit_ms: want 0 or more")
+	case c.Snapshot.RebuildIntervalS < 1 || c.Snapshot.MaxAgeS < 1:
+		return errors.New("snapshot.rebuild_interval_s and max_age_s: want 1 or more")
+	case !(b.ExploreShare >= 0 && b.ExploreShare <= 1):
+		return errors.New("bidder.explore_share: want from 0 to 1")
+	}
+	return nil
+}
+
+func millis(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+
+func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
+
+func run(ctx context.Context, app *obs.App, now func() time.Time) error {
+	cfg := app.Config
+	b := cfg.Bidder
+	if err := check(cfg); err != nil {
+		return err
+	}
+	pause, grace, err := drainPlan(seconds(b.DrainS))
+	if err != nil {
+		return err
+	}
+	exchanges, err := cfg.LoadExchanges()
+	if err != nil {
+		return fmt.Errorf("load exchanges: %w", err)
+	}
+	keys, err := token.ParseKeys(cfg.Secrets.TokenKeys.Reveal())
+	if err != nil {
+		return fmt.Errorf("DSP_TOKEN_KEYS: %w", err)
+	}
+	builder, err := openrtb.NewBuilder(keys, b.EventURL, cfg.Budget.BidExpS)
+	if err != nil {
+		return err
+	}
+	clock, err := bizclock.New(now, bizclock.Settings{
+		EpochMS: cfg.Lab.EpochMS, StartedMS: cfg.Lab.StartedMS, TimeScale: cfg.Lab.TimeScale,
+	})
+	if err != nil {
+		return err
+	}
+	core, err := engine.New(engine.Options{
+		Now: now, Clock: clock, Shares: lease.Stub{}, Model: model.Stub{}, Builder: builder,
+		MinTime: millis(b.MinEngineMS), ProfileTimeout: millis(cfg.Profile.TimeoutMS),
+		MaxCandidates: b.MaxCandidates, TopK: b.TopK, ShadingGrid: cfg.Model.ShadingGrid,
+		GlobalMaxBidMicros: b.GlobalMaxBidMicros, ExplorePPM: uint32(b.ExploreShare * ppm),
+	})
+	if err != nil {
+		return err
+	}
+	store, err := blob.NewDir(cfg.Files.Dir)
+	if err != nil {
+		return fmt.Errorf("files.dir: %w", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			app.Log.Warn("closing the file storage", "error", err.Error())
+		}
+	}()
+
+	fresh := admission.NewFreshness(now(), seconds(cfg.Snapshot.MaxAgeS))
+	// GOMAXPROCS is read once: the limit follows the start of the program.
+	gate := admission.NewGate(fresh, b.MaxInflightPerCPU*runtime.GOMAXPROCS(0), millis(b.QueueLimitMS))
+	k := &keeper{
+		store: store, engine: core, fresh: fresh, now: now,
+		every: seconds(cfg.Snapshot.RebuildIntervalS), log: app.Log, errs: app.Errors,
+	}
+	names := make([]string, len(exchanges))
+	for i, e := range exchanges {
+		names[i] = e.Name
+	}
+	counted := metrics.New(app.Metrics, names, metrics.Gauges{
+		Inflight:         func() float64 { return float64(gate.Inflight()) },
+		SnapshotAge:      func() float64 { return fresh.Age(now()).Seconds() },
+		SnapshotVersion:  func() float64 { return float64(k.version.Load()) },
+		SnapshotRejected: func() float64 { return float64(k.skipped.Load()) },
+		ModelVersion:     func() float64 { return float64(model.Stub{}.Version()) },
+	})
+	handler := httpapi.New(httpapi.Options{
+		Now: now, Engine: core, Gate: gate, Metrics: counted, Errors: app.Errors,
+		Exchanges: exchanges, MaxImps: b.MaxImps,
+		TmaxDefault: millis(b.TmaxDefaultMS), NetworkReserve: millis(b.NetworkReserveMS),
+		SafetyReserve: millis(b.SafetyReserveMS),
+		Delay:         millis(b.DebugDelayMS), DelayShare: b.DebugDelayShare,
+	})
+	delay := time.Duration(0)
+	if b.DebugDelayMS > 0 && b.DebugDelayShare > 0 {
+		delay = millis(b.DebugDelayMS)
+		app.Log.Warn("answers are delayed on purpose", "debug_delay_ms", b.DebugDelayMS, "debug_delay_share", b.DebugDelayShare)
+	}
+	k.warm = func(ctx context.Context, s *dspv1.Snapshot) {
+		sent, bids := warmUp(ctx, handler, s, exchanges)
+		app.Log.Info("warmed up", "requests", sent, "with_bids", bids)
+	}
+	k.ready = func() {
+		app.SetReady(true)
+		app.Log.Info("ready")
+	}
+
+	// The trace is always recorded: it is wanted after the spike that was not
+	// expected. At 2000 requests a second on two processors its cost was not
+	// told apart from the noise of the measurement, and its window of 5 s took
+	// 1.2 MB of the 64 MB it may use.
+	if err := app.EnableTrace(); err != nil {
+		return err
+	}
+	listener, err := (&net.ListenConfig{}).Listen(context.WithoutCancel(ctx), "tcp", b.HTTPAddr)
+	if err != nil {
+		return listenError(err)
+	}
+	app.Log.Info("listening", "http_addr", listener.Addr().String())
+
+	// The snapshot is polled until the stop begins, or the server dies.
+	pollCtx, stopPolling := context.WithCancel(ctx)
+	defer stopPolling()
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		k.run(pollCtx)
+	}()
+
+	err = serve(ctx, app.Log, newServer(handler, app.Errors, delay), listener, handler.Drain, pause, grace)
+	stopPolling()
+	// A load that has begun ends on its own: it has pause and grace to do so.
+	wait := time.NewTimer(pollerWait)
+	defer wait.Stop()
+	select {
+	case <-polled:
+	case <-wait.C:
+		err = errors.Join(err, errors.New("the snapshot was still loading"))
+	}
+	return err
+}
+
+// listenError drops the address, which the error of the net package quotes: a
+// secret may have been put there by mistake.
+func listenError(err error) error {
+	reason := errors.New("invalid address")
+	for _, known := range []error{syscall.EADDRINUSE, syscall.EACCES, syscall.EADDRNOTAVAIL} {
+		if errors.Is(err, known) {
+			reason = known
+		}
+	}
+	return fmt.Errorf("cannot listen on bidder.http_addr: %w", reason)
+}
