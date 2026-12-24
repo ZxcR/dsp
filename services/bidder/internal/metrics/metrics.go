@@ -153,7 +153,7 @@ func New(reg prometheus.Registerer, exchanges []string, gauges Gauges) *Metrics 
 	}
 
 	gauge("bidder_inflight", "Admitted requests in work.", gauges.Inflight)
-	gauge("bidder_snapshot_age_seconds", "Time since the pointer of the snapshot was last read, or since the start without a snapshot.", gauges.SnapshotAge)
+	gauge("bidder_snapshot_age_seconds", "Time since the snapshot in use was last confirmed to be the current one, or since the start without a snapshot.", gauges.SnapshotAge)
 	gauge("bidder_snapshot_version", "Version of the snapshot in use, 0 without one.", gauges.SnapshotVersion)
 	gauge("bidder_snapshot_skipped_campaigns", "Campaigns of the snapshot in use that could not be indexed.", gauges.SnapshotRejected)
 	gauge("bidder_model_version", "Version of the model, 0 without one.", gauges.ModelVersion)

@@ -25,7 +25,10 @@ import (
 //
 // The budget of a request is 45 ms with tmax 100. A 1 MB body of 50 000 sizes
 // or 90 000 impressions is still far out.
-const MaxBodyBytes = 64 << 10
+//
+// One byte short of 64 KB: with the byte that finds a longer body the buffer is
+// not over 64 KB and may go back to the pool (TZ 6.1).
+const MaxBodyBytes = 64<<10 - 1
 
 var (
 	errTooLarge = errors.New("body is too large")

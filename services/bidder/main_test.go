@@ -58,6 +58,8 @@ func start(t *testing.T, env ...string) *program {
 		"DSP_BIDDER_HTTP_ADDR=127.0.0.1:0", "DSP_BIDDER_ADMIN_ADDR=127.0.0.1:0",
 		// The shortest drain: a pause of 4.3 s.
 		"DSP_BIDDER_DRAIN_S=13",
+		// A busy machine must not turn the bids of a test into shed.
+		"DSP_BIDDER_QUEUE_LIMIT_MS=3600000",
 	}, env...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {

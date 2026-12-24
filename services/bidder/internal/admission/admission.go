@@ -79,8 +79,8 @@ func (g *Gate) Done() { g.inflight.Add(-1) }
 func (g *Gate) Inflight() int64 { return g.inflight.Load() }
 
 // Freshness is the time since the campaigns were last confirmed: until the
-// heartbeats of stage 2, since the pointer of the snapshot was last read
-// (docs/decisions/011, point 14).
+// heartbeats of stage 2, since the pointer of the snapshot last named the
+// version in use (docs/decisions/011, point 14).
 type Freshness struct {
 	base   time.Time
 	maxAge time.Duration
