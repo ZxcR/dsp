@@ -14,11 +14,16 @@ const (
 	StateFailed    = "failed" // the run could not work, see Error
 )
 
-// Who ended the steps of a ramp, and the verdicts of a step.
+// Who ended the steps of a ramp, and the verdicts of a step. All but ok end the
+// ramp.
 const (
-	VerdictOK        = "ok"
-	VerdictBidder    = "bidder"    // a limit of stop_when is broken
-	VerdictGenerator = "generator" // the generator did not keep its schedule
+	VerdictOK     = "ok"
+	VerdictBidder = "bidder" // a limit of stop_when is broken, the schedule kept
+	// VerdictGenerator: the generator did not keep its schedule, and what left
+	// on time was within the limits.
+	VerdictGenerator = "generator"
+	// VerdictUnclear: the measurement cannot tell who is to blame.
+	VerdictUnclear = "unclear"
 )
 
 // Second is the requests scheduled in one second of a run, whenever their
@@ -44,9 +49,12 @@ type Segment struct {
 
 // Ramp is the finding of load.shape step.
 type Ramp struct {
-	LastOKRPS  int    `json:"last_ok_rps"` // 0 if no step passed
-	StoppedBy  string `json:"stopped_by,omitempty"`
-	StoppedRPS int    `json:"stopped_rps,omitempty"`
+	LastOKRPS int `json:"last_ok_rps"` // 0 if no step passed
+	// LastOKValid: the steps that passed count, whatever makes the run invalid
+	// from the step that stopped it on. LastOKRPS may be reported then.
+	LastOKValid bool   `json:"last_ok_valid"`
+	StoppedBy   string `json:"stopped_by,omitempty"`
+	StoppedRPS  int    `json:"stopped_rps,omitempty"`
 }
 
 // Example is an invalid answer, without tokens and numbers of the user.

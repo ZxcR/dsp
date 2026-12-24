@@ -167,7 +167,7 @@ func TestRampStopsAtBidderLimit(t *testing.T) {
 					return behaviour{}
 				}}
 				res := do(t, config(f, b, &table{}), ramp())
-				if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, StoppedBy: VerdictBidder, StoppedRPS: 300}) {
+				if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, LastOKValid: true, StoppedBy: VerdictBidder, StoppedRPS: 300}) {
 					t.Fatalf("%+v", res.Ramp)
 				}
 				if !res.Valid || res.Stopped {
@@ -193,24 +193,50 @@ func TestRampStopsAtBidderLimit(t *testing.T) {
 	}
 }
 
-// The same steps with a generator that cannot keep up from the third one: it is
-// not taken for a limit of the bidder while the requests that left on time are
-// answered in time, though p99 is broken or those that left late are late too.
+// The same steps with a generator that cannot keep up from the third one. It is
+// never taken for a limit of the bidder: the verdict is the generator if what
+// left on time was within the limits, else nobody can be named.
 func TestRampStopsAtGeneratorLimit(t *testing.T) {
-	for name, delay := range map[string]func(n int, lag time.Duration) time.Duration{
-		"fast bidder": func(int, time.Duration) time.Duration { return 0 },
-		"p99": func(n int, _ time.Duration) time.Duration {
+	// Every half a second the process stands still for 30 ms: some requests are
+	// late. Every 41 ms for 40 ms: nearly all are.
+	some, nearlyAll := [2]time.Duration{500, 30}, [2]time.Duration{41, 40}
+	late := func(lag time.Duration) bool { return lag > lagLimit+time.Millisecond }
+	// after is how long the bidder takes from the third step on.
+	for name, tc := range map[string]struct {
+		stall   [2]time.Duration // ms
+		verdict string
+		after   func(n int, lag time.Duration) behaviour
+	}{
+		"fast bidder": {some, VerdictGenerator, func(int, time.Duration) behaviour { return behaviour{} }},
+		"only the lagged are late": {some, VerdictGenerator, func(_ int, lag time.Duration) behaviour {
+			if late(lag) {
+				return behaviour{delay: 150 * time.Millisecond}
+			}
+			return behaviour{}
+		}},
+		"only the lagged are above p99": {some, VerdictGenerator, func(_ int, lag time.Duration) behaviour {
+			if late(lag) {
+				return behaviour{delay: 60 * time.Millisecond}
+			}
+			return behaviour{}
+		}},
+		"those on time are above p99 too": {some, VerdictUnclear, func(n int, _ time.Duration) behaviour {
 			if n%20 == 0 {
-				return 60 * time.Millisecond
+				return behaviour{delay: 60 * time.Millisecond}
 			}
-			return 0
-		},
-		"only the lagged are late": func(_ int, lag time.Duration) time.Duration {
-			if lag > lagLimit+time.Millisecond {
-				return 150 * time.Millisecond
+			return behaviour{}
+		}},
+		// A generator that is overloaded reads late whatever it sends.
+		"everything is read late": {some, VerdictUnclear, func(int, time.Duration) behaviour {
+			return behaviour{delay: 150 * time.Millisecond}
+		}},
+		"nearly all lag, the few on time are late": {nearlyAll, VerdictUnclear, func(_ int, lag time.Duration) behaviour {
+			if lag <= lagLimit {
+				return behaviour{delay: 150 * time.Millisecond}
 			}
-			return 0
-		},
+			return behaviour{}
+		}},
+		"hung bidder": {some, VerdictUnclear, func(int, time.Duration) behaviour { return behaviour{hang: true} }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bubble(t, func(t *testing.T, f *settings.Files) {
@@ -218,19 +244,20 @@ func TestRampStopsAtGeneratorLimit(t *testing.T) {
 				clock := func() time.Time {
 					now := time.Now()
 					behind := max(0, now.Sub(start)-12*time.Second)
-					return now.Add(behind / (500 * time.Millisecond) * 30 * time.Millisecond)
+					return now.Add(behind / (tc.stall[0] * time.Millisecond) * tc.stall[1] * time.Millisecond)
 				}
 				b := &bidder{start: start, do: func(q *asked, n int, since time.Duration) behaviour {
 					if since < 12*time.Second {
 						return behaviour{}
 					}
-					return behaviour{delay: delay(n, clock().Sub(time.UnixMilli(q.Ext.SentMs)))}
+					return tc.after(n, clock().Sub(time.UnixMilli(q.Ext.SentMs)))
 				}}
 				cfg := config(f, b, &table{})
 				cfg.Now = clock
 				res := do(t, cfg, ramp())
-				if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, StoppedBy: VerdictGenerator, StoppedRPS: 300}) {
-					t.Fatalf("%+v %+v", res.Ramp, res.Segs)
+				want := Ramp{LastOKRPS: 200, LastOKValid: true, StoppedBy: tc.verdict, StoppedRPS: 300}
+				if res.Ramp == nil || *res.Ramp != want {
+					t.Fatalf("%+v %+v", res.Ramp, res.Segs[3])
 				}
 				if res.Valid || !strings.Contains(strings.Join(res.InvalidReasons, ";"), "behind its schedule in step") {
 					t.Error("a step where the generator was behind is valid", res.InvalidReasons)

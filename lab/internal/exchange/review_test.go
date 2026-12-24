@@ -74,7 +74,7 @@ func TestRampAfterTheStepThatStoppedIt(t *testing.T) {
 		cfg := config(f, b, &table{})
 		cfg.Inflight = 400
 		res := do(t, cfg, ramp())
-		if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, StoppedBy: VerdictBidder, StoppedRPS: 300}) {
+		if res.Ramp == nil || *res.Ramp != (Ramp{LastOKRPS: 200, LastOKValid: true, StoppedBy: VerdictBidder, StoppedRPS: 300}) {
 			t.Fatalf("%+v %+v", res.Ramp, res.Segs)
 		}
 		if last := res.Segs[len(res.Segs)-1]; last.Verdict != "" || last.Unsent == 0 {
@@ -333,4 +333,116 @@ func TestRowIsTheAnswer(t *testing.T) {
 			t.Error("outcomes", outcomes)
 		}
 	})
+}
+
+// The bidder hangs and the generator is behind: nobody is named.
+func TestRampWithAHungBidderAndALaggingGenerator(t *testing.T) {
+	bubble(t, func(t *testing.T, f *settings.Files) {
+		start := time.Now()
+		b := &bidder{do: func(*asked, int, time.Duration) behaviour { return behaviour{hang: true} }}
+		cfg := config(f, b, &table{})
+		cfg.Inflight = 100
+		cfg.Now = func() time.Time {
+			now := time.Now()
+			return now.Add(now.Sub(start) / (100 * time.Millisecond) * 20 * time.Millisecond)
+		}
+		req := ramp()
+		req.Set = append(req.Set, "load.step_duration=2s")
+		res := do(t, cfg, req)
+		if res.Ramp == nil || *res.Ramp != (Ramp{StoppedBy: VerdictUnclear, StoppedRPS: 100}) {
+			t.Fatalf("%+v %+v", res.Ramp, res.Segs)
+		}
+		if res.Valid {
+			t.Error("valid")
+		}
+	})
+}
+
+// The steps that passed are not reported when the table of the run is wrong.
+func TestPassedStepsOfABrokenRun(t *testing.T) {
+	bubble(t, func(t *testing.T, f *settings.Files) {
+		b := &bidder{start: time.Now(), do: func(_ *asked, _ int, since time.Duration) behaviour {
+			return behaviour{hang: since >= 12*time.Second}
+		}}
+		res := do(t, config(f, b, &table{fail: func(int) (bool, bool) { return true, false }}), ramp())
+		if res.Ramp == nil || res.Ramp.LastOKRPS != 200 || res.Ramp.LastOKValid {
+			t.Errorf("%+v %+v", res.Ramp, res.Truth)
+		}
+	})
+}
+
+// The verdict of a step by its counts alone.
+func TestVerdictOfAStep(t *testing.T) {
+	limits := &settings.StopWhen{TimeoutShare: 0.01, P99Ms: 45}
+	// sent requests, of them answered, late, lagged, begun; every answer took us.
+	step := func(sent, done, late, lagged, started uint64) tally {
+		s := tally{Counts: Counts{Scheduled: sent, Sent: sent, Won: done, Late: late, Lagged: lagged}, started: started}
+		s.lagDone = min(lagged, done)
+		for i := range done {
+			s.latency.add(1000)
+			if i >= s.lagDone {
+				s.onTime.add(1000)
+			}
+		}
+		return s
+	}
+	unsent := func(s tally, n uint64) tally {
+		s.Unsent, s.Scheduled = n, s.Sent+n
+		return s
+	}
+	for name, tc := range map[string]struct {
+		step tally
+		want string
+	}{
+		"all answered":         {step(1000, 1000, 0, 0, 1000), VerdictOK},
+		"late":                 {step(1000, 1000, 20, 0, 1000), VerdictBidder},
+		"unanswered":           {step(1000, 900, 0, 0, 1000), VerdictBidder},
+		"one of 100 lags":      {step(1000, 1000, 0, 10, 1000), VerdictOK},
+		"lag, on time is fine": {step(1000, 1000, 0, 11, 1000), VerdictGenerator},
+		// The sends that have not begun are behind their schedule, not
+		// requests on time without an answer.
+		"sends not begun":          {step(1000, 700, 0, 0, 700), VerdictGenerator},
+		"not begun, on time waits": {step(1000, 600, 0, 0, 700), VerdictUnclear},
+		"lag and unsent":           {unsent(step(1000, 1000, 0, 100, 1000), 1), VerdictUnclear},
+		"unsent alone":             {unsent(step(1000, 1000, 0, 0, 1000), 500), VerdictUnclear},
+		"unsent and late":          {unsent(step(1000, 500, 0, 0, 1000), 500), VerdictBidder},
+	} {
+		if got := verdictOf(&tc.step, &tc.step, limits); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
+// A log output that hangs does not stop the sending.
+func TestHungLogOutput(t *testing.T) {
+	release, enough := make(chan struct{}), make(chan struct{})
+	b := &bidder{do: func(_ *asked, n int, _ time.Duration) behaviour {
+		if n == 150 {
+			close(enough)
+		}
+		return behaviour{err: errDown}
+	}}
+	cfg := config(files(t), b, &table{})
+	cfg.Log = slog.New(slog.NewJSONHandler(hung{release}, nil))
+	m := NewManager(t.Context(), cfg)
+	defer m.Close()
+	defer close(release)
+	req := steady()
+	req.Set = append(req.Set, "warmup=1ms", "duration=2s")
+	if err := m.Start(req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-enough:
+	case <-time.After(20 * time.Second):
+		t.Error("the sending has stopped")
+	}
+}
+
+// hung is a log output that takes nothing until it is released.
+type hung struct{ release chan struct{} }
+
+func (h hung) Write(p []byte) (int, error) {
+	<-h.release
+	return len(p), nil
 }

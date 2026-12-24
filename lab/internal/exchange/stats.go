@@ -92,8 +92,11 @@ type tally struct {
 	Counts
 	latency hist
 	maxLag  time.Duration
-	// Of the lagged ones, those answered and those answered late.
-	lagDone, lagLate uint64
+	// What the verdict of a step needs: how many sends have begun, of the lagged
+	// ones those answered and answered late, and, in a segment only, the
+	// latencies of those that left on time.
+	started, lagDone, lagLate uint64
+	onTime                    hist
 }
 
 func (t *tally) summary() Summary {

@@ -289,7 +289,7 @@ func (r *run) send(ctx context.Context) error {
 	r.state = StateRunning
 	r.mu.Unlock()
 	r.cfg.Metrics.running.Set(1)
-	r.cfg.Log.Info("run started", "run_id", r.plan.RunID, "scenario", r.plan.Scenario,
+	r.log(slog.LevelInfo, "run started", "run_id", r.plan.RunID, "scenario", r.plan.Scenario,
 		"seed", s.Traffic.Seed, "campaigns", r.campaigns, "start_ms", start.UnixMilli())
 	r.dispatch(ctx)
 	return nil
@@ -406,40 +406,70 @@ func (r *run) schedule(j job, limit int) bool {
 	return send
 }
 
-// judge gives the verdict of a step whose requests are all sent. A request
-// without an answer counts as late and as slower than any limit.
+// judge gives the verdict of the step i, whose requests are all scheduled.
 func (r *run) judge(i int, limits *settings.StopWhen) string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	s := r.segments[i]
-	missing := s.Sent - s.done()
-	late := s.Late + missing
-	p99 := s.latency.percentile(990, missing)
-	// The requests that left on time, without what the lag of the generator may
-	// explain. A request is unsent only while the bidder holds too many others,
-	// so it counts against the bidder.
-	onTime := s.Sent - s.Lagged + s.Unsent
-	onTimeLate := s.Late - s.lagLate + missing - (s.Lagged - s.lagDone) + s.Unsent
-	switch {
-	case float64(onTimeLate) > limits.TimeoutShare*float64(onTime):
-		s.verdict = VerdictBidder
-	case above(s.Lagged, s.Sent):
-		s.verdict = VerdictGenerator
-	case float64(late) > limits.TimeoutShare*float64(s.Sent),
-		p99 < 0, float64(p99) > limits.P99Ms*1000:
-		s.verdict = VerdictBidder
-	default:
-		s.verdict = VerdictOK
+	// A step that could send nothing, because the bound was full, is told by
+	// the last part before it that sent.
+	told := s
+	for k := i - 1; told.Sent == 0 && k >= 0; k-- {
+		told = r.segments[k]
 	}
+	s.verdict = verdictOf(&s.tally, &told.tally, limits)
 	if s.verdict == VerdictOK {
 		r.ramp.LastOKRPS = s.RPS
 	} else {
 		r.ramp.StoppedBy, r.ramp.StoppedRPS = s.verdict, s.RPS
 		r.stoppedAt = s
 	}
-	r.cfg.Log.Info("step judged", "run_id", r.plan.RunID, "rps", s.RPS, "verdict", s.verdict,
-		"sent", s.Sent, "late", late, "p99_us", p99, "lagged", s.Lagged, "unsent", s.Unsent)
-	return s.verdict
+	verdict := s.verdict
+	line := []any{"run_id", r.plan.RunID, "rps", s.RPS, "verdict", verdict,
+		"sent", s.Sent, "late", s.Late, "lagged", s.Lagged, "unsent", s.Unsent}
+	r.mu.Unlock()
+	r.log(slog.LevelInfo, "step judged", line...)
+	return verdict
+}
+
+// log writes from a goroutine of its own, so that an output that hangs does not
+// stop the sending. The end of the run waits for it.
+func (r *run) log(level slog.Level, message string, args ...any) {
+	r.sends.Add(1)
+	go func() {
+		defer r.sends.Done()
+		r.cfg.Log.Log(r.requests, level, message, args...)
+	}()
+}
+
+// verdictOf judges a step by the requests of told, which is the step itself
+// unless it sent none. A request without an answer counts as late and as slower
+// than any limit.
+//
+// A generator that is behind is never taken for a limit of the bidder: it may
+// read answers late and fill the bound of requests by itself. Requests are
+// unsent while too many are without an answer, whoever is the cause.
+func verdictOf(step, told *tally, limits *settings.StopWhen) string {
+	within := func(late, sent uint64, p99 int64) bool {
+		return float64(late) <= limits.TimeoutShare*float64(sent) && p99 >= 0 && float64(p99) <= limits.P99Ms*1000
+	}
+	done := told.done()
+	// A send that has not begun by now is behind its schedule too.
+	if above(told.Lagged+told.Sent-told.started, told.Sent) {
+		onTime := told.started - told.Lagged
+		missing := onTime - (done - told.lagDone)
+		if step.Unsent == 0 && within(told.Late-told.lagLate+missing, onTime, told.onTime.percentile(990, missing)) {
+			return VerdictGenerator
+		}
+		return VerdictUnclear
+	}
+	missing := told.Sent - done
+	switch {
+	case !within(told.Late+missing, told.Sent, told.latency.percentile(990, missing)):
+		return VerdictBidder
+	case above(step.Unsent, step.Scheduled):
+		return VerdictUnclear
+	}
+	return VerdictOK
 }
 
 var buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
@@ -458,6 +488,7 @@ func (r *run) one(j job) {
 	lagged := lag > lagLimit
 	r.mu.Lock()
 	r.count(j, func(t *tally) {
+		t.started++
 		t.maxLag = max(t.maxLag, lag)
 		if lagged {
 			t.Lagged++
@@ -549,6 +580,9 @@ func (r *run) one(j job) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inflight--
+	if !lagged {
+		r.segments[j.seg].onTime.add(latency.Microseconds())
+	}
 	if example != nil && len(r.examples) < maxExamples {
 		r.examples = append(r.examples, *example)
 	}
@@ -605,12 +639,11 @@ func errorKind(err error) string {
 // noAnswer keeps the first text of each kind of error and writes the log at most
 // once a second. The text may quote what the bidder sent, so it is redacted;
 // that is done only when the text is kept, as a hung bidder gives thousands of
-// errors a second.
+// errors a second. Nothing is written under r.mu.
 func (r *run) noAnswer(err error, secrets func() []string) {
 	kind := errorKind(err)
 	now := r.cfg.Now()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	i := slices.IndexFunc(r.transportErrors, func(e TransportError) bool { return e.Kind == kind })
 	first, logged := i < 0, now.Sub(r.errorLogged) >= time.Second
 	if first {
@@ -618,20 +651,25 @@ func (r *run) noAnswer(err error, secrets func() []string) {
 		r.transportErrors = append(r.transportErrors, TransportError{Kind: kind})
 	}
 	r.transportErrors[i].Count++
-	if !logged {
+	silent := r.errorsSilent
+	if logged {
+		r.errorLogged, r.errorsSilent = now, 0
+	} else {
 		r.errorsSilent++
 	}
+	r.mu.Unlock()
 	if !first && !logged {
 		return
 	}
 	text := answer.Redact([]byte(err.Error()), secrets()...)
 	if first {
+		r.mu.Lock()
 		r.transportErrors[i].First = text
+		r.mu.Unlock()
 	}
 	if logged {
-		r.cfg.Log.Warn("requests without an answer", "run_id", r.plan.RunID, "kind", kind, "error", text,
-			"not_logged_before", r.errorsSilent)
-		r.errorLogged, r.errorsSilent = now, 0
+		r.log(slog.LevelWarn, "requests without an answer", "run_id", r.plan.RunID, "kind", kind, "error", text,
+			"not_logged_before", silent)
 	}
 }
 
@@ -780,11 +818,26 @@ func (r *run) result() *Result {
 	}
 	if s.Scenario.Load.Shape == "step" {
 		ramp := r.ramp
+		ramp.LastOKValid = r.passedStepsCount()
 		res.Ramp = &ramp
 	}
 	res.InvalidReasons = r.problems()
 	res.Valid = len(res.InvalidReasons) == 0
 	return res
+}
+
+// passedStepsCount tells whether the steps that passed can be reported. r.mu is
+// held.
+func (r *run) passedStepsCount() bool {
+	if r.ramp.LastOKRPS == 0 || r.err != nil || (r.writer != nil && r.report.Problem() != "") {
+		return false
+	}
+	for _, s := range r.segments {
+		if s.verdict == VerdictOK && above(s.Lagged+s.Unsent, s.Scheduled) {
+			return false
+		}
+	}
+	return true
 }
 
 // problems say why the measurement does not count (TZ 7.1). r.mu is held.
