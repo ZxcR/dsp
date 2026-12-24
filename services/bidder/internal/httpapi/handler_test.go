@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -533,7 +534,7 @@ func TestQueueWait(t *testing.T) {
 		// sent.
 		for i := range 2 {
 			before := time.Now()
-			c.send(rawRequest("lab-main", strings.Replace(goodBody, `"tmax":100`, `"tmax":60000`, 1)))
+			c.send(rawRequest("lab-main", goodBody))
 			c.answer()
 			if left > time.Minute-held+step || left < time.Minute-time.Since(before)-step {
 				t.Fatal("request", i+1, "left", left)
@@ -692,5 +693,105 @@ func TestWarm(t *testing.T) {
 	h.handler.o.Engine = engineFunc(func(context.Context, *engine.Request) (*engine.Result, error) { panic("boom") })
 	if s := h.handler.Warm(ctx, "lab-main", strings.NewReader(goodBody), ""); s != 204 || h.value("bidder_panics_total") != 0 {
 		t.Fatal(s)
+	}
+}
+
+// The requests of the tests do not depend on the speed of the machine: one that
+// takes longer than any tmax of an exchange still bids.
+func TestSlowMachineStillBids(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, func(o *Options) { o.Delay, o.DelayShare = time.Minute, 1 })
+		if w := h.post("lab-main", goodBody); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+	})
+}
+
+func TestContentEncodingCase(t *testing.T) {
+	h := newHarness(t)
+	for encoding, body := range map[string][]byte{
+		"GZip": gzipped([]byte(goodBody)), "GZIP": gzipped([]byte(goodBody)), "Identity": []byte(goodBody),
+	} {
+		w := h.do(http.MethodPost, Path+"lab-main", bytes.NewReader(body), "Content-Encoding", encoding)
+		if w.Code != 200 {
+			t.Error(encoding, w.Code)
+		}
+	}
+}
+
+func TestEngineErrorsAreCounted(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.Engine = engineFunc(func(context.Context, *engine.Request) (*engine.Result, error) {
+			return nil, errors.New("fault")
+		})
+	})
+	h.post("lab-main", goodBody)
+	h.handler.Warm(context.Background(), "lab-main", strings.NewReader(goodBody), "")
+	if n := h.value("bidder_engine_errors_total"); n != 1 || h.value("bidder_panics_total") != 0 {
+		t.Fatal("errors of the engine", n)
+	}
+}
+
+// A zero for a step that did not run would pull the quantiles down.
+func TestStepsThatDidNotRunAreNotObserved(t *testing.T) {
+	all := []string{"index", "domains", "filtered", "kept", "top", "priced"}
+	for name, c := range map[string]struct {
+		body   string
+		stages []string
+		steps  []string
+	}{
+		"no supply": {`{"id":"r","imp":[{"id":"1","banner":{"w":1,"h":1}}]}`, nil, nil},
+		"filtered out": {
+			`{"id":"r","imp":[{"id":"1","bidfloor":1000,"banner":{"w":300,"h":250}}]}`,
+			[]string{"index", "filter"}, all[:4],
+		},
+		"no price": {
+			`{"id":"r","imp":[{"id":"1","bidfloor":150,"banner":{"w":300,"h":250}}]}`,
+			[]string{"index", "filter", "model", "price"}, all,
+		},
+		"bid": {goodBody, []string{"index", "filter", "model", "price"}, all},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.post("lab-main", c.body)
+			for _, stage := range []string{"index", "filter", "model", "price"} {
+				want := 0.0
+				if slices.Contains(c.stages, stage) {
+					want = 1
+				}
+				if got := h.value("bidder_engine_seconds", "stage", stage); got != want {
+					t.Error("stage", stage, got)
+				}
+			}
+			for _, step := range all {
+				want := 0.0
+				if slices.Contains(c.steps, step) {
+					want = 1
+				}
+				if got := h.value("bidder_candidates", "step", step); got != want {
+					t.Error("step", step, got)
+				}
+			}
+		})
+	}
+}
+
+// Real exchanges forbid hundreds of domains: such a request is an ordinary one.
+func TestHundredsOfBlockedDomains(t *testing.T) {
+	domains := make([]string, 1000)
+	for i := range domains {
+		domains[i] = fmt.Sprintf(`"advertiser-%d.example"`, i)
+	}
+	h := newHarness(t)
+	body := strings.Replace(goodBody, `"site"`, `"badv":[`+strings.Join(domains, ",")+`],"site"`, 1)
+	if len(body) < 20<<10 {
+		t.Fatal("a short body", len(body))
+	}
+	if w := h.post("lab-main", body); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	blocked := strings.Replace(body, `"badv":[`, `"badv":["SHOP.example",`, 1)
+	if w := h.post("lab-main", blocked); w.Code != 204 {
+		t.Fatal("a forbidden domain is bid for:", w.Code)
 	}
 }

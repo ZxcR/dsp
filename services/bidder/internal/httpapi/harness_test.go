@@ -33,7 +33,9 @@ import (
 // userID is the number of the user of the requests of the tests.
 const userID = "9b1c0f6ae2f84d0e8e6b5a4c3d2e1f00"
 
-const goodBody = `{"id":"r1","tmax":100,"imp":[{"id":"1","banner":{"w":300,"h":250}}],"site":{"domain":"news.example"},` +
+// goodBody has no tmax, so that its deadline is tmax_default_ms of the test: an
+// hour unless the test is about deadlines.
+const goodBody = `{"id":"r1","imp":[{"id":"1","banner":{"w":300,"h":250}}],"site":{"domain":"news.example"},` +
 	`"user":{"buyeruid":"` + userID + `"}}`
 
 var exchanges = []config.Exchange{

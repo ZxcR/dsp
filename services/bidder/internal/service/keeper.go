@@ -57,9 +57,26 @@ func (k *keeper) run(ctx context.Context) {
 	}
 }
 
+// readTimeout bounds one reading of the storage, so that a hung one does not
+// stop the polling for good. A storage has to honour the context: a directory
+// does so only between its calls.
+const readTimeout = 30 * time.Second
+
+func (k *keeper) current(ctx context.Context) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	return snapshot.Current(ctx, k.store, snapshot.Limits{})
+}
+
+func (k *keeper) load(ctx context.Context) (*dspv1.Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	return snapshot.Load(ctx, k.store, snapshot.Limits{})
+}
+
 func (k *keeper) poll(ctx context.Context) {
 	have := k.version.Load()
-	version, err := snapshot.Current(ctx, k.store, snapshot.Limits{})
+	version, err := k.current(ctx)
 	read := k.now()
 	switch {
 	case ctx.Err() != nil:
@@ -72,16 +89,16 @@ func (k *keeper) poll(ctx context.Context) {
 		return
 	}
 	if version != have {
-		s, err := snapshot.Load(ctx, k.store, snapshot.Limits{})
+		s, err := k.load(ctx)
 		switch {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
+			// Not confirmed: the pointer names another snapshot than the one
+			// in work, which may hold campaigns that were stopped since. It
+			// goes on for max_age_s and no longer (docs/decisions/011,
+			// point 14).
 			k.errs.Error("snapshot cannot be loaded", "error", err.Error())
-			// The pointer was read, so the one in work stays fresh.
-			if have != 0 {
-				k.fresh.Confirm(read)
-			}
 			return
 		}
 		skipped := k.engine.SetSnapshot(s)

@@ -8,6 +8,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"dsp-lab/platform/obs"
@@ -57,12 +61,71 @@ func newServer(h *httpapi.Handler, errs *obs.Throttle, delay time.Duration) *htt
 }
 
 // serverErrors replaces what net/http would log: its texts may name the address
-// of a client (I9).
+// of a client (I9). What is kept is the kind of the error and its cause, from
+// closed lists of constant texts.
 type serverErrors struct{ errs *obs.Throttle }
 
+// Parts of the texts of net/http, and what is logged for them. Each kind has a
+// message of its own, so that a frequent one does not hide the others.
+var serverErrorKinds = []struct{ part, message string }{
+	{"Accept error", "http server cannot accept connections"},
+	{"superfluous response.WriteHeader", "http server: a status written twice"},
+	{"panic serving", "http server: a panic outside the handler of bids"},
+}
+
+// Causes that tell what to do; their texts carry no data.
+var serverErrorCauses = []syscall.Errno{
+	syscall.ENFILE, syscall.EMFILE, // ENFILE first: its text begins with that of EMFILE
+	syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.ECONNRESET,
+}
+
 func (e serverErrors) Write(p []byte) (int, error) {
-	e.errs.Error("http server error")
+	text := string(p)
+	message, cause := "http server error", "other"
+	for _, k := range serverErrorKinds {
+		if strings.Contains(text, k.part) {
+			message = k.message
+			break
+		}
+	}
+	for _, errno := range serverErrorCauses {
+		if strings.Contains(text, errno.Error()) {
+			cause = errno.Error()
+			break
+		}
+	}
+	e.errs.Error(message, "cause", cause)
 	return len(p), nil
+}
+
+// newConns are the connections on which no byte of a request has been read.
+type newConns struct {
+	conns   sync.Map // net.Conn -> nothing
+	closing atomic.Bool
+}
+
+// track is for http.Server.ConnState. It takes no lock for a connection that
+// has left the state.
+func (n *newConns) track(c net.Conn, state http.ConnState) {
+	if state != http.StateNew {
+		n.conns.Delete(c)
+		return
+	}
+	n.conns.Store(c, struct{}{})
+	if n.closing.Load() {
+		_ = c.Close()
+	}
+}
+
+// close closes them, and those accepted from now on.
+func (n *newConns) close() {
+	n.closing.Store(true)
+	n.conns.Range(func(c, _ any) bool {
+		if conn, ok := c.(net.Conn); ok {
+			_ = conn.Close() // the server notices and forgets it
+		}
+		return true
+	})
 }
 
 // serve answers on listener until ctx is canceled, then stops: it takes requests
@@ -71,6 +134,8 @@ func (e serverErrors) Write(p []byte) (int, error) {
 func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listener net.Listener,
 	drain func(), pause, grace time.Duration,
 ) error {
+	var unused newConns
+	server.ConnState = unused.track
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 
@@ -90,6 +155,10 @@ func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listen
 		failed = fmt.Errorf("http server: %w", err)
 		served = nil
 	}
+
+	// Shutdown waits up to 5 s for a connection that has sent nothing yet, and
+	// that must not pass for a request that was cut.
+	unused.close()
 
 	// ctx is canceled: the shutdown needs a context of its own.
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)

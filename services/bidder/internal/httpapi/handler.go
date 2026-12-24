@@ -232,6 +232,9 @@ func (h *Handler) decide(ctx context.Context, ex *exchange, body io.Reader, enco
 	res, err := h.o.Engine.Handle(ctx, &engine.Request{OpenRTB: req, Deadline: deadline}, profile.Stub{})
 	if err != nil {
 		h.o.Errors.Error("engine failed", "error", err.Error())
+		if m != nil {
+			m.EngineErrors.Inc()
+		}
 		return noBid(engine.NoCandidates), deadline
 	}
 	if m != nil {

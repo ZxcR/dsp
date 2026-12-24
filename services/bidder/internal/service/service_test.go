@@ -12,13 +12,17 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
@@ -26,6 +30,8 @@ import (
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/bidder/internal/admission"
+	"dsp-lab/services/bidder/internal/httpapi"
+	"dsp-lab/services/bidder/internal/metrics"
 	"dsp-lab/services/bidder/internal/targeting"
 )
 
@@ -238,25 +244,63 @@ func TestKeeperBrokenAtStart(t *testing.T) {
 	}
 }
 
-func TestKeeperBrokenUpdateKeepsThePrevious(t *testing.T) {
+// The pointer names a snapshot that cannot be loaded: the previous one works for
+// max_age_s and no longer, and the bids return once the file is repaired.
+func TestKeeperBrokenUpdateGoesStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		k := newKeeping(t)
 		publish(t, k.store, 7, campaign(1))
 		k.start(t)
 		publish(t, k.store, 8, campaign(1))
 		put(t, k.store, "snapshots/8.pb.zst", []byte("junk"))
-		next(2 * maxAge)
-		// The pointer is read, so the previous snapshot stays fresh.
-		if k.keeper.version.Load() != 7 || !k.fresh() || len(k.engine.versions) != 1 {
-			t.Fatal(k.keeper.version.Load(), k.fresh())
+		next(maxAge - every)
+		if k.keeper.version.Load() != 7 || !k.fresh() {
+			t.Fatal("stale too early", k.keeper.version.Load(), k.fresh())
+		}
+		next(2 * every)
+		if k.fresh() || len(k.engine.versions) != 1 {
+			t.Fatal("a snapshot that the pointer has left is still fresh")
 		}
 		if log := k.logs.String(); !strings.Contains(log, "snapshot cannot be loaded") {
 			t.Fatal(log)
 		}
-		publish(t, k.store, 9, campaign(1))
+		publish(t, k.store, 8, campaign(1)) // the same version, repaired
 		next(every)
-		if k.keeper.version.Load() != 9 {
+		if k.keeper.version.Load() != 8 || !k.fresh() {
 			t.Fatal("does not recover")
+		}
+	})
+}
+
+// hungStore does not answer the first reading until its context ends.
+type hungStore struct {
+	blob.Store
+	hung atomic.Bool
+}
+
+func (s *hungStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	if s.hung.CompareAndSwap(true, false) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.Store.Open(ctx, key)
+}
+
+func TestKeeperBoundsOneReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := newKeeping(t)
+		publish(t, k.store, 7, campaign(1))
+		store := &hungStore{Store: k.store}
+		store.hung.Store(true)
+		k.keeper.store = store
+		k.start(t)
+		next(readTimeout - time.Second)
+		if k.fresh() || k.logs.String() != "" {
+			t.Fatal("the reading ended early", k.logs.String())
+		}
+		next(time.Second + every)
+		if !k.fresh() || !strings.Contains(k.logs.String(), "cannot be read") {
+			t.Fatal("the polling does not go on:", k.logs.String())
 		}
 	})
 }
@@ -557,4 +601,140 @@ func TestWarmUp(t *testing.T) {
 	if sent, _ := warmUp(ctx, stopped, s, exchanges); sent != 1 {
 		t.Fatal("goes on after the stop", sent)
 	}
+}
+
+// assembled is the server of the program over a handler with no exchanges.
+func assembled(logs io.Writer) *http.Server {
+	handler := httpapi.New(httpapi.Options{
+		Now: time.Now, TmaxDefault: 100 * time.Millisecond,
+		Metrics: metrics.New(prometheus.NewRegistry(), nil, metrics.Gauges{
+			Inflight: zero, SnapshotAge: zero, SnapshotVersion: zero, SnapshotRejected: zero, ModelVersion: zero,
+		}),
+	})
+	return newServer(handler, obs.NewThrottle(slog.New(slog.NewJSONHandler(logs, nil))), 0)
+}
+
+func zero() float64 { return 0 }
+
+// A connection that has sent nothing is no request: it neither holds the stop
+// nor fails it. The connection is real and younger than the 5 s after which
+// Shutdown would drop it by itself.
+func TestStopWithASilentConnection(t *testing.T) {
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	ctx, stop := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- serve(ctx, slog.New(slog.DiscardHandler), assembled(io.Discard), listener,
+			func() {}, time.Millisecond, time.Second)
+	}()
+	silent, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	// Connections are accepted in order: the answer on the next one says that
+	// the silent one has been.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+addr+"/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	stop()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The server of the program bounds slow headers and idle connections.
+func TestServerTimeouts(t *testing.T) {
+	for name, c := range map[string]struct {
+		send     string
+		answered bool
+		want     time.Duration
+	}{
+		"slow headers": {"POST /openrtb/x HTTP/1.1\r\nHost:", false, 5 * time.Second},
+		"idle":         {"GET /x HTTP/1.1\r\nHost: b\r\n\r\n", true, 2 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+				server := assembled(io.Discard)
+				served := make(chan error, 1)
+				go func() { served <- server.Serve(l) }()
+				client, conn := net.Pipe()
+				defer func() {
+					_ = client.Close()
+					_ = server.Close()
+					if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+						t.Error(err)
+					}
+				}()
+				l.conns <- conn
+				if _, err := io.WriteString(client, c.send); err != nil {
+					t.Fatal(err)
+				}
+				r := bufio.NewReader(client)
+				if c.answered {
+					res, err := http.ReadResponse(r, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = res.Body.Close()
+				}
+				start := time.Now()
+				// Far above the limit: a connection that is never closed fails.
+				_ = client.SetReadDeadline(start.Add(time.Hour))
+				if _, err := r.ReadByte(); !errors.Is(err, io.EOF) || time.Since(start) != c.want {
+					t.Fatal(err, "after", time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+// failingListener fails once, as a process out of descriptors does.
+type failingListener struct {
+	*pipeListener
+	failed atomic.Bool
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.failed.CompareAndSwap(false, true) {
+		return nil, &net.OpError{
+			Op: "accept", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 1, 2, 3), Port: 8080},
+			Err: os.NewSyscallError("accept4", syscall.EMFILE),
+		}
+	}
+	return l.pipeListener.Accept()
+}
+
+// The log says what kind of error the server met, and no address (I9).
+func TestServerErrorsKeepTheKind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs lockedBuffer
+		l := &failingListener{pipeListener: &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}}
+		server := assembled(&logs)
+		served := make(chan error, 1)
+		go func() { served <- server.Serve(l) }()
+		next(time.Second) // the server retries after a pause
+		_ = server.Close()
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Error(err)
+		}
+		log := logs.String()
+		if !strings.Contains(log, "cannot accept connections") || !strings.Contains(log, "too many open files") {
+			t.Error("the kind is lost:", log)
+		}
+		if strings.Contains(log, "10.1.2.3") || strings.Contains(log, "8080") {
+			t.Error("an address is logged:", log)
+		}
+	})
 }

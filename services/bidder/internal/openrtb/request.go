@@ -10,6 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"dsp-lab/platform/money"
 	"dsp-lab/platform/token"
@@ -65,8 +68,10 @@ type Request struct {
 	OS         string
 	Language   string
 
+	// The lists of what the exchange forbids are sorted and without repeats:
+	// they are searched for every candidate.
 	BlockedCategories []string // bcat
-	BlockedDomains    []string // badv
+	BlockedDomains    []string // badv, folded by FoldDomain, without empty ones
 
 	// UserID is zero without consent (TZ 5).
 	UserID  token.UserID
@@ -76,7 +81,7 @@ type Request struct {
 // Imp is one banner impression.
 type Imp struct {
 	ID          string
-	Sizes       []Size // never empty, no repeats
+	Sizes       []Size // never empty, sorted by CompareSizes, no repeats
 	FloorMicros int64  // for one impression, never negative
 	Pos         int    // banner.pos, 0 = not given
 }
@@ -193,8 +198,8 @@ func Parse(body []byte, ex Exchange, maxImps int) (*Request, error) {
 		DeviceType:        w.Device.DeviceType,
 		OS:                w.Device.OS,
 		Language:          w.Device.Language,
-		BlockedCategories: w.BCat,
-		BlockedDomains:    w.BAdv,
+		BlockedCategories: sortedSet(w.BCat),
+		BlockedDomains:    domainSet(w.BAdv),
 	}
 	if w.At == FirstPrice || w.At == SecondPrice {
 		r.AuctionType = uint8(w.At)
@@ -232,6 +237,57 @@ func Parse(body []byte, ex Exchange, maxImps int) (*Request, error) {
 		r.Imps = append(r.Imps, imp)
 	}
 	return r, nil
+}
+
+// CompareSizes orders sizes by width, then height.
+func CompareSizes(a, b Size) int { return cmp.Or(cmp.Compare(a.W, b.W), cmp.Compare(a.H, b.H)) }
+
+// FoldDomain returns the form in which domains are compared without regard to
+// case: two names are equal under strings.EqualFold if and only if their forms
+// are equal. A name that is in that form already, as a lower case one, is
+// returned as it is, without an allocation.
+func FoldDomain(domain string) string {
+	// The usual name, without the cost of going through its runes one by one:
+	// with a long badv the engine asks this for every candidate.
+	for i := range len(domain) {
+		if c := domain[i]; c >= utf8.RuneSelf || ('A' <= c && c <= 'Z') {
+			return strings.Map(foldRune, domain)
+		}
+	}
+	return domain
+}
+
+// foldRune picks one rune of those that differ only in case: the lower case one
+// of the smallest, where that is one of them, else the smallest itself.
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		return unicode.ToLower(r)
+	}
+	smallest := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		smallest = min(smallest, f)
+	}
+	lower := unicode.ToLower(smallest)
+	for f := unicode.SimpleFold(smallest); f != smallest; f = unicode.SimpleFold(f) {
+		if f == lower {
+			return lower
+		}
+	}
+	return smallest
+}
+
+// sortedSet sorts the list in place and drops the repeats.
+func sortedSet(list []string) []string {
+	slices.Sort(list)
+	return slices.Compact(list)
+}
+
+// domainSet folds the names, drops the empty ones and makes a sorted set.
+func domainSet(list []string) []string {
+	for i, name := range list {
+		list[i] = FoldDomain(name)
+	}
+	return sortedSet(slices.DeleteFunc(list, func(name string) bool { return name == "" }))
 }
 
 // badRequest keeps the name of the field and drops the rest of the error of
@@ -275,7 +331,7 @@ func parseImp(raw []byte, currency string) (Imp, Reason) {
 		return Imp{}, NoSize
 	}
 	// Sorting keeps the time of a long list of formats from growing as its square.
-	slices.SortFunc(imp.Sizes, func(a, b Size) int { return cmp.Or(cmp.Compare(a.W, b.W), cmp.Compare(a.H, b.H)) })
+	slices.SortFunc(imp.Sizes, CompareSizes)
 	imp.Sizes = slices.Compact(imp.Sizes)
 	return imp, ""
 }

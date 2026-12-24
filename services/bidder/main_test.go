@@ -288,3 +288,53 @@ func TestProcessStopFails(t *testing.T) {
 		t.Fatal(p.logs.String())
 	}
 }
+
+// The program is put together as the settings say: the connection reaches the
+// measure of the queue, the limit of requests in work, both reserves and the
+// delay take effect.
+func TestProcessAssembly(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	publish(t, dir)
+	const delay = 1500 * time.Millisecond // above the write timeout of 1 s
+	p := start(t, "DSP_FILES_DIR="+dir, "GOMAXPROCS=2", "DSP_BIDDER_MAX_INFLIGHT_PER_CPU=1",
+		"DSP_BIDDER_TMAX_DEFAULT_MS=3000000",
+		"DSP_BIDDER_NETWORK_RESERVE_MS=1000000", "DSP_BIDDER_SAFETY_RESERVE_MS=1000000",
+		"DSP_BIDDER_DEBUG_DELAY_MS=1500", "DSP_BIDDER_DEBUG_DELAY_SHARE=1")
+	bid, admin := p.addresses()
+
+	// With tmax of 3000 s something is left after the two reserves of 1000 s,
+	// with 2000 s nothing is: with either reserve lost it would be a bid.
+	c := dial(t, bid)
+	for _, want := range []struct{ tmax, status int }{{3_000_000, http.StatusOK}, {2_000_000, http.StatusNoContent}} {
+		body := fmt.Sprintf(`{"id":"r","tmax":%d,"imp":[{"id":"1","banner":{"w":300,"h":250}}]}`, want.tmax)
+		before := time.Now()
+		c.send(fmt.Sprintf("POST /openrtb/lab-main HTTP/1.1\r\nHost: b\r\nContent-Length: %d\r\n\r\n%s", len(body), body))
+		if res := c.answer(); res.StatusCode != want.status {
+			t.Error("tmax", want.tmax, "status", res.StatusCode)
+		}
+		if took := time.Since(before); took < delay {
+			t.Error("answered after", took, "with a delay of", delay)
+		}
+	}
+
+	// Two processors and one request for each: the third is one too many.
+	dial(t, bid).begin()
+	dial(t, bid).begin()
+	c.send(request)
+	if res := c.answer(); res.StatusCode != http.StatusNoContent {
+		t.Error("the third request:", res.StatusCode)
+	}
+	_, metrics := get(t, admin, "/metrics")
+	for _, want := range []string{
+		`bidder_nobid_total{exchange="lab-main",reason="shed"} 1`,
+		"bidder_inflight 2\n",
+		// Every request came over a socket whose wait was measured.
+		"bidder_queue_wait_unknown_total 0\n",
+		`bidder_engine_seconds_count{stage="queue"} 5`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Error("no", want, "in the metrics")
+		}
+	}
+}

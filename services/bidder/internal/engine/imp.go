@@ -211,9 +211,7 @@ func (e *Engine) filter(q *request, imp *openrtb.Imp, n int) (out candidate, sta
 		return out, failedFloor
 	}
 	creative := slices.IndexFunc(c.GetCreatives(), func(cr *dspv1.Creative) bool {
-		return cr.GetId() != 0 &&
-			slices.Contains(imp.Sizes, openrtb.Size{W: cr.GetWidth(), H: cr.GetHeight()}) &&
-			!blocked(q.in, cr)
+		return cr.GetId() != 0 && accepts(imp, openrtb.Size{W: cr.GetWidth(), H: cr.GetHeight()}) && !blocked(q.in, cr)
 	})
 	if creative < 0 {
 		return out, failedPolicy
@@ -227,22 +225,72 @@ func (e *Engine) filter(q *request, imp *openrtb.Imp, n int) (out candidate, sta
 	return candidate{n: int32(n), creative: int32(creative), pacePPM: share.PacePPM}, passed
 }
 
+// accepts reports that the impression takes the size; its sizes are sorted.
+func accepts(imp *openrtb.Imp, size openrtb.Size) bool {
+	_, found := slices.BinarySearchFunc(imp.Sizes, size, openrtb.CompareSizes)
+	return found
+}
+
+// shortList is the longest list that is walked through: for a few entries, as
+// in an ordinary request, that is cheaper than a binary search.
+const shortList = 8
+
 // blocked applies bcat and badv. A blocked category blocks its subcategories
-// too: "IAB25" covers "IAB25-3".
+// too: "IAB25" covers "IAB25-3". The lists of the request are sorted sets, as
+// openrtb.Parse makes them.
 func blocked(r *openrtb.Request, cr *dspv1.Creative) bool {
-	for _, domain := range r.BlockedDomains {
-		if strings.EqualFold(domain, cr.GetAdomain()) {
+	if bannedDomain(r.BlockedDomains, cr.GetAdomain()) {
+		return true
+	}
+	for _, category := range cr.GetIabCategories() {
+		if bannedCategory(r.BlockedCategories, category) {
 			return true
 		}
 	}
-	for _, banned := range r.BlockedCategories {
-		for _, category := range cr.GetIabCategories() {
+	return false
+}
+
+// listed reports whether the sorted set holds s.
+func listed(set []string, s string) bool {
+	if len(set) <= shortList {
+		return slices.Contains(set, s)
+	}
+	_, found := slices.BinarySearch(set, s)
+	return found
+}
+
+// bannedDomain reports whether the sorted set of folded names holds the domain,
+// whatever its case.
+func bannedDomain(set []string, domain string) bool {
+	if len(set) <= shortList {
+		for _, banned := range set {
+			if strings.EqualFold(banned, domain) {
+				return true
+			}
+		}
+		return false
+	}
+	return listed(set, openrtb.FoldDomain(domain))
+}
+
+// bannedCategory reports whether the sorted set holds the category or one that
+// it is a subcategory of.
+func bannedCategory(set []string, category string) bool {
+	if len(set) <= shortList {
+		for _, banned := range set {
 			if rest, ok := strings.CutPrefix(category, banned); ok && (rest == "" || rest[0] == '-') {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	// The other way round: each of the few such names is searched for.
+	for i := range len(category) {
+		if category[i] == '-' && listed(set, category[:i]) {
+			return true
+		}
+	}
+	return listed(set, category)
 }
 
 // reserve takes the price of the best candidate from its share, or of the next

@@ -38,6 +38,16 @@ var (
 	}
 )
 
+// The places of the steps of bidder_candidates.
+const (
+	stepIndex = iota
+	stepDomains
+	stepFiltered
+	stepKept
+	stepTop
+	stepPriced
+)
+
 // Exchange is the counters of the requests of one exchange. Every request is
 // counted in Requests and then either in Bids, when it is answered with bids, or
 // under one reason: bids are counted in requests, not one by one.
@@ -58,7 +68,7 @@ func (e *Exchange) NoBid(reason openrtb.Reason) {
 
 // Metrics of the bidder.
 type Metrics struct {
-	Panics, QueueUnknown, LeaseRejects prometheus.Counter
+	Panics, EngineErrors, QueueUnknown, LeaseRejects prometheus.Counter
 
 	// Histograms of bidder_engine_seconds: from the arrival of the data to the
 	// handler, the reading and parsing of the body, the steps of the engine and
@@ -96,6 +106,7 @@ func New(reg prometheus.Registerer, exchanges []string, gauges Gauges) *Metrics 
 
 	m := &Metrics{
 		Panics:       counter("bidder_panics_total", "Requests that panicked."),
+		EngineErrors: counter("bidder_engine_errors_total", "Requests that the engine failed on: faults of the program."),
 		QueueUnknown: counter("bidder_queue_wait_unknown_total", "Requests whose wait in the queue could not be told; taken as 0."),
 		LeaseRejects: counter("bidder_lease_rejects_total", "Reservations in a share of the budget that were refused."),
 		profiles:     map[engine.ProfileOutcome]prometheus.Counter{},
@@ -160,20 +171,38 @@ func (m *Metrics) Exchange(name string) *Exchange {
 
 // Result records what the engine did for one request.
 func (m *Metrics) Result(r *engine.Result) {
-	observe := func(o prometheus.Observer, d time.Duration) { o.Observe(d.Seconds()) }
+	// Only the steps that ran are observed: a zero for one that did not would
+	// pull the quantiles down. A step that ran took some time.
+	ran := func(o prometheus.Observer, d time.Duration) bool {
+		if d > 0 {
+			o.Observe(d.Seconds())
+		}
+		return d > 0
+	}
 	if c, ok := m.profiles[r.Profile]; ok {
 		c.Inc()
 	}
 	if r.Profile != engine.ProfileSkipped {
-		observe(m.profile, r.Stages.Profile)
+		m.profile.Observe(r.Stages.Profile.Seconds())
 	}
-	observe(m.index, r.Stages.Index)
-	observe(m.filter, r.Stages.Filter)
-	observe(m.mdl, r.Stages.Model)
-	observe(m.price, r.Stages.Price)
 	c := r.Candidates
-	for i, n := range [...]int{c.Index, c.Domains, c.Filtered, c.Kept, c.Top, c.Priced} {
-		m.candidates[i].Observe(float64(n))
+	count := func(step, n int) { m.candidates[step].Observe(float64(n)) }
+	if ran(m.index, r.Stages.Index) {
+		count(stepIndex, c.Index)
+		count(stepDomains, c.Domains)
+	}
+	if ran(m.filter, r.Stages.Filter) {
+		count(stepFiltered, c.Filtered)
+		count(stepKept, c.Kept)
+	}
+	// The light estimate and the choice of top_k follow the filters when
+	// something passed them.
+	if c.Kept > 0 {
+		count(stepTop, c.Top)
+	}
+	ran(m.mdl, r.Stages.Model)
+	if ran(m.price, r.Stages.Price) {
+		count(stepPriced, c.Priced)
 	}
 	if r.LeaseRejects > 0 {
 		m.LeaseRejects.Add(float64(r.LeaseRejects))

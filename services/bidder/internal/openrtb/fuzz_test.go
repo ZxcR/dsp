@@ -3,6 +3,7 @@ package openrtb
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"dsp-lab/platform/token"
@@ -17,6 +18,7 @@ func FuzzParseRequest(f *testing.F) {
 		withImp(`"banner":{"format":[{"w":1,"h":1},{"w":4294967295,"h":0}]}`),
 		`{"id":"r","cur":["RUB"],"at":2,"tmax":-1,"imp":[{"id":"1",` + banner + `}],"app":{"cat":["IAB1"]},` +
 			`"regs":{"ext":{"gdpr":1}},"user":{"consent":"c","buyeruid":"` + uid + `"},"device":{"lmt":0}}`,
+		`{"id":"r","imp":[{"id":"1",` + banner + `}],"bcat":["b","","a","b"],"badv":["B.x","","a.x","b.X","\u212a"]}`,
 	} {
 		f.Add([]byte(seed))
 	}
@@ -35,6 +37,16 @@ func FuzzParseRequest(f *testing.F) {
 		if n := len(r.Imps) + len(r.Skipped); n == 0 || n > 4 {
 			t.Fatalf("%d impressions", n)
 		}
+		for name, list := range map[string][]string{"bcat": r.BlockedCategories, "badv": r.BlockedDomains} {
+			if !slices.IsSorted(list) || len(slices.Compact(slices.Clone(list))) != len(list) {
+				t.Fatalf("%s is not a sorted set: %q", name, list)
+			}
+		}
+		for _, d := range r.BlockedDomains {
+			if d == "" || d != FoldDomain(d) {
+				t.Fatalf("domain %q", d)
+			}
+		}
 		if r.Consent == (r.UserID == token.UserID{}) {
 			t.Fatal("consent and user number disagree")
 		}
@@ -45,7 +57,7 @@ func FuzzParseRequest(f *testing.F) {
 		}
 		var bids []Bid
 		for _, imp := range r.Imps {
-			if imp.ID == "" || imp.FloorMicros < 0 || len(imp.Sizes) == 0 {
+			if imp.ID == "" || imp.FloorMicros < 0 || len(imp.Sizes) == 0 || !slices.IsSortedFunc(imp.Sizes, CompareSizes) {
 				t.Fatalf("impression: %+v", imp)
 			}
 			bids = append(bids, testBid(imp.ID, max(imp.FloorMicros, 1)))
