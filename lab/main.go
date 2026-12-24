@@ -1,13 +1,19 @@
 // Command lab is the load and verification laboratory of the DSP.
-// At stage 0 it serves the admin address and has two subcommands:
+// It serves the admin address and has these subcommands:
 //
 //	lab              serve the admin address
 //	lab migrate      apply the migrations of the ClickHouse database truth
 //	lab healthcheck  ask /readyz of the running server, exit 0 or 1
+//	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M];
+//	                 settings from DSP_CONFIG_DIR and DSP_PROFILE, files to
+//	                 DSP_LAB_FILES_DIR
 package main
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,15 +22,20 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"dsp-lab/lab/internal/admin"
 	"dsp-lab/lab/internal/chmigrate"
+	"dsp-lab/lab/internal/seed"
 	"dsp-lab/lab/migrations"
 )
 
 const (
 	envPrefix   = "DSP_LAB_"
 	defaultAddr = ":9090"
+
+	filesDirSetting  = "DSP_LAB_FILES_DIR"
+	defaultConfigDir = "configs"
 
 	exitOK    = 0
 	exitError = 1
@@ -40,6 +51,7 @@ var knownEnv = append([]string{
 	"DSP_LAB_TIME_SCALE",
 	"DSP_LAB_EPOCH_MS",
 	"DSP_LAB_STARTED_MS",
+	filesDirSetting,
 }, chmigrate.Settings...)
 
 func main() {
@@ -58,8 +70,15 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	if len(args) > 0 {
 		command = args[0]
 	}
-	if len(args) > 1 || (len(args) == 1 && command != "migrate" && command != "healthcheck") {
-		_, _ = fmt.Fprintf(stderr, "lab: unknown argument %q: want nothing, migrate or healthcheck\n", args[len(args)-1])
+	var sizes seed.Options
+	if command == "seed" {
+		var err error
+		if sizes, err = seedFlags(args[1:]); err != nil {
+			_, _ = fmt.Fprintf(stderr, "lab seed: %v\n", err)
+			return exitUsage
+		}
+	} else if len(args) > 1 || (len(args) == 1 && command != "migrate" && command != "healthcheck") {
+		_, _ = fmt.Fprintf(stderr, "lab: unknown argument %q: want nothing, migrate, healthcheck or seed\n", args[len(args)-1])
 		return exitUsage
 	}
 	if command == "healthcheck" {
@@ -76,6 +95,12 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	case err != nil:
 	case command == "migrate":
 		err = migrate(ctx, environ, log)
+	case command == "seed":
+		sizes.Environ, sizes.NowMs = environ, time.Now().UnixMilli()
+		sizes.ConfigDir = cmp.Or(lookup(environ, "DSP_CONFIG_DIR"), defaultConfigDir)
+		sizes.Profile = lookup(environ, "DSP_PROFILE")
+		sizes.FilesDir = lookup(environ, filesDirSetting)
+		err = seed.Run(sizes, log)
 	default:
 		err = admin.Run(ctx, adminAddr(environ), log)
 	}
@@ -111,15 +136,39 @@ func checkEnv(environ []string) error {
 	return fmt.Errorf("unknown settings: %s", strings.Join(unknown, ", "))
 }
 
+// seedFlags reads the flags of lab seed. A number that is not given is taken
+// from the profile.
+func seedFlags(args []string) (seed.Options, error) {
+	o := seed.Options{Profiles: -1}
+	f := flag.NewFlagSet("seed", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	f.IntVar(&o.Campaigns, "campaigns", 0, "number of campaigns")
+	f.IntVar(&o.Profiles, "profiles", -1, "number of user profiles")
+	if err := f.Parse(args); err != nil {
+		return o, err
+	}
+	if f.NArg() > 0 {
+		return o, fmt.Errorf("unknown argument %q", f.Arg(0))
+	}
+	var wrong error
+	f.Visit(func(fl *flag.Flag) {
+		if (fl.Name == "campaigns" && o.Campaigns <= 0) || (fl.Name == "profiles" && o.Profiles < 0) {
+			wrong = errors.New("--" + fl.Name + ": want a number of records")
+		}
+	})
+	return o, wrong
+}
+
 func adminAddr(environ []string) string {
-	addr := ""
+	return cmp.Or(lookup(environ, admin.AddrSetting), defaultAddr)
+}
+
+func lookup(environ []string, setting string) string {
+	value := ""
 	for _, entry := range environ {
-		if name, value, _ := strings.Cut(entry, "="); name == admin.AddrSetting {
-			addr = value
+		if name, v, _ := strings.Cut(entry, "="); name == setting {
+			value = v
 		}
 	}
-	if addr == "" {
-		return defaultAddr
-	}
-	return addr
+	return value
 }
