@@ -291,7 +291,10 @@ func TestStandOfStage1(t *testing.T) {
 			"DSP_FILES_DIR":         "/var/lib/dsp",
 			"DSP_OBS_PYROSCOPE_URL": "${PYROSCOPE_URL-}",
 		},
-		"lab":      {"DSP_PROFILE": "laptop", "DSP_LAB_BIDDER_URL": "http://bidder:8080"},
+		"lab": {
+			"DSP_PROFILE": "laptop", "DSP_LAB_BIDDER_URL": "http://bidder:8080",
+			"DSP_OBS_PYROSCOPE_URL": "${PYROSCOPE_URL-}",
+		},
 		"lab-seed": {"DSP_PROFILE": "laptop", "DSP_LAB_FILES_DIR": "/var/lib/dsp"},
 	} {
 		for variable, value := range want {

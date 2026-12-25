@@ -46,14 +46,21 @@ var (
 	pinned  = regexp.MustCompile(`^\s*(- )?uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`)
 	usesKey = regexp.MustCompile(`(^|[{,]|-\s)\s*["']?uses["']?\s*:`)
 	// One call of make with its targets and variables, and nothing else.
-	makeCall = regexp.MustCompile(`^make( [a-z][a-z-]*| [A-Z_]+=("\$RUNNER_TEMP/[a-z]+"|[a-z0-9]+))+$`)
+	makeCall = regexp.MustCompile(`^make( [a-z][a-z0-9-]*| [A-Z_]+=("\$RUNNER_TEMP/[a-z]+"|[a-z0-9]+))+$`)
 	// Words that would hide a failure, reach for secrets or write.
 	forbidden = regexp.MustCompile(`continue-on-error|secrets\b|github\.token|GITHUB_TOKEN|[\w-]+:\s*write\b|write-all|\bretry\b`)
 )
 
 // The only steps that may run on a condition; every other step and every job
 // runs, or the run fails.
-var conditions = map[string]string{"make diag": "failure()", "make down VOLUMES=1": "always()"}
+var conditions = map[string]string{
+	`make diag DIAG_FILE="$RUNNER_TEMP/diag"`: "failure()",
+	"make down VOLUMES=1":                     "always()",
+	uploadArtifact:                            "failure()",
+}
+
+// uploadArtifact is the key of that action in conditions.
+const uploadArtifact = "actions/upload-artifact"
 
 // problems returns what breaks the rules in one workflow.
 func problems(data []byte) []string {
@@ -102,7 +109,11 @@ func problems(data []byte) []string {
 			add("%s: no permissions of its own and no reusable workflow", name)
 		}
 		for _, s := range job.Steps {
-			if s.If != nil && (conditions[s.Run] == "" || *s.If != conditions[s.Run]) {
+			key := s.Run
+			if action, _, ok := strings.Cut(s.Uses, "@"); ok && action == uploadArtifact {
+				key = action
+			}
+			if s.If != nil && (conditions[key] == "" || *s.If != conditions[key]) {
 				add("%s: the step %q may not have if: %s", name, s.Run+s.Uses, *s.If)
 			}
 			if s.Run != "" && !makeCall.MatchString(s.Run) {
@@ -152,11 +163,22 @@ func TestTargetsOfCI(t *testing.T) {
 	}
 	for job, want := range map[string]string{
 		"check": "check lease-test",
-		"stand": "build-cache env image up health migrate migrate-check access diag down",
+		"stand": "build-cache env image up health migrate migrate-check access e2e diag down",
 	} {
 		if got := strings.Join(run(job), " "); got != want {
 			t.Errorf("%s runs %q, want %q", job, got, want)
 		}
+	}
+	// What a failed run leaves behind: the journal with the secrets hidden and
+	// the runs, and no other file.
+	var kept []string
+	for _, s := range w.Jobs["stand"].Steps {
+		if strings.HasPrefix(s.Uses, uploadArtifact+"@") && s.If != nil && *s.If == "failure()" {
+			kept = append(kept, strings.Fields(s.With["path"])...)
+		}
+	}
+	if got := strings.Join(kept, " "); got != "runs/ ${{ runner.temp }}/diag" {
+		t.Errorf("stand keeps %q after a failure", got)
 	}
 	// buf breaking needs the whole history.
 	if w.Jobs["check"].Steps[0].With["fetch-depth"] != "0" {

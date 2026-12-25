@@ -41,4 +41,5 @@ hide() {
 	df -h /
 	echo "== logs"
 	docker compose -p dsp-lab logs --no-color --tail=100
-} 2>&1 | hide
+# DIAG_FILE keeps a copy, for the artifact of CI.
+} 2>&1 | hide | tee "${DIAG_FILE:-/dev/null}"

@@ -149,7 +149,6 @@ func TestSeedTarget(t *testing.T) {
 // TZ 12: a target of a later stage says so and fails.
 func TestTargetsOfLaterStages(t *testing.T) {
 	for target, stage := range map[string]string{
-		"run": "1", "ab": "1", "e2e": "1",
 		"kind-e2e": "8", "cluster-up": "8", "cluster-down": "8",
 	} {
 		out, err := exec.Command("make", "--no-print-directory", "-C", "../..", target).CombinedOutput()

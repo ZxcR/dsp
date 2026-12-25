@@ -20,11 +20,24 @@ VOLUMES ?=
 SAVE ?=
 # "make bench" fails on a change for the worse above this many percent.
 BENCH_MAX_SLOWDOWN ?=
+# Of "make run" and "make ab": the scenario, the load, the length of the
+# measurement, the seed, "key=value ..." of --set; the pairs and
+# "key=value ..." of --variant of ab; 1 to check answers only where bidder and lab
+# have no cores of their own.
+S ?=
+RPS ?=
+DURATION ?=
+SEED ?=
+SET ?=
+PAIRS ?=
+VARIANT ?=
+ALLOW_UNPINNED ?=
 # Folder of "make build-cache".
 BUILD_CACHE ?=
 # One program for check-fast, check, image, deploy and logs.
 SVC ?=
 export ENV_FILE LIMITS OBS SVC SAVE BENCH_MAX_SLOWDOWN
+export S RPS DURATION SEED SET PAIRS VARIANT ALLOW_UNPINNED
 
 DC = deploy/compose/dc.sh
 OBS_PROFILE = $(if $(filter 0,$(OBS)),,--profile obs)
@@ -197,11 +210,22 @@ seed:
 bench:
 	sh tools/bench.sh
 
-# --- Targets of later stages (TZ 12).
-# TODO stage 1, task 109 part 2: run, ab and e2e call "lab run" and "lab ab" of
-# task 108.
-run ab e2e:
-	@echo "make $@ появится на этапе 1"; exit 1
+# "lab run" and "lab ab" on the stand that runs; nothing is built. "exec": on
+# Ctrl-C no shell in between dies before lab has brought the services back.
+run:
+	@exec sh deploy/compose/lab.sh run
 
+ab:
+	@exec sh deploy/compose/lab.sh ab
+
+# The whole system and a short run with its checks (TZ 9.3), also in CI. The
+# stand stays up: "make down" stops it.
+e2e:
+	@$(STEP) up
+	@$(STEP) migrate
+	@$(STEP) seed
+	@exec $(STEP) run S=smoke ALLOW_UNPINNED=1 RPS= DURATION= SEED= SET=
+
+# --- Targets of later stages (TZ 12).
 kind-e2e cluster-up cluster-down:
 	@echo "make $@ появится на этапе 8"; exit 1
