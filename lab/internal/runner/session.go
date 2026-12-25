@@ -33,12 +33,16 @@ type session struct {
 	steps   []stepData
 	lab     []idleAt // of the cores of lab, at every look
 	// windows are the readings of the cgroup of lab at the borders of the
-	// windows inside the measurement; borders are those still to come.
-	windows  []labAt
-	borders  []time.Time
-	restarts []string
-	traced   bool
-	others   map[string]record.Service // memory of the other services
+	// windows inside the measurement.
+	windows []labAt
+	// nextBorder is the earliest moment of the next border, zero if there is
+	// none; after lastBorder the rest of the measurement makes no window of
+	// its own.
+	nextBorder time.Time
+	lastBorder time.Time
+	restarts   []string
+	traced     bool
+	others     map[string]record.Service // memory of the other services
 	// idle are the counters of the other containers before the load.
 	idle map[string]host.Cgroup
 	// stopped: lab run itself has stopped the load.
@@ -337,13 +341,11 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 	if v := scenario.Limits.TraceP99Ms; v != nil {
 		limitMs = *v
 	}
-	// Only a constant load is the same in all windows. The rest of a duration
-	// that is no whole number of windows belongs to the last of them.
-	if scenario.Load.Shape == "const" {
-		for k := time.Duration(1); k < time.Duration(scenario.Duration)/record.LabWindow; k++ {
-			s.borders = append(s.borders, measure.Add(k*record.LabWindow))
-		}
-	}
+	// Only a constant load is the same in all windows. A border is a window
+	// after the reading that made the one before, so that a late look makes no
+	// short window. The last window may be short by the lateness of the
+	// readings, up to a poll.
+	s.lastBorder = measure.Add(time.Duration(scenario.Duration) - record.LabWindow + poll)
 	var last *reading // at the start of the step
 	nextStep := measure.Add(step)
 	interrupt := ctx.Done()
@@ -364,8 +366,8 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		if step > 0 {
 			moments = append(moments, nextStep)
 		}
-		if len(s.borders) > 0 {
-			moments = append(moments, s.borders[0])
+		if !s.nextBorder.IsZero() {
+			moments = append(moments, s.nextBorder)
 		}
 		for _, moment := range moments {
 			if moment.After(now) && moment.Before(wake) {
@@ -401,6 +403,9 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 			s.begin = s.read(steady)
 			s.begin.others = s.readOthers(s.running)
 			last = s.begin
+			if scenario.Load.Shape == "const" {
+				s.nextBorder = s.begin.at.Add(record.LabWindow)
+			}
 		}
 		if running && step > 0 && last != nil && !now.Before(nextStep) && !s.stopped {
 			cur := s.read(steady)
@@ -416,11 +421,9 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		if running && s.begin != nil {
 			got, at := s.sample()
 			s.lab = append(s.lab, idleAt{at, s.labIdle(got)})
-			if len(s.borders) > 0 && !at.Before(s.borders[0]) {
+			if !s.nextBorder.IsZero() && !at.Before(s.nextBorder) && !at.After(s.lastBorder) {
 				s.windows = append(s.windows, labAt{at, got})
-				for len(s.borders) > 0 && !at.Before(s.borders[0]) {
-					s.borders = s.borders[1:]
-				}
+				s.nextBorder = at.Add(record.LabWindow)
 			}
 			s.trace(steady, status.RecentP99Us, limitMs)
 		}

@@ -247,9 +247,11 @@ func Compare(base, variant []*Record) (Compared, error) {
 }
 
 // interference looks at the processor time of lab for a request over all runs
-// that take part: lab does the same work in each run of a constant load, so a
-// machine that gave other programs more in one of them shows here. Under a
-// changing load that time depends on the load and on the knee too.
+// that take part: under a constant load lab does the same work in each run, so a
+// machine that gave other programs more in one of them shows here. A variant may
+// change that work too, by the share of bids, of shed or the connections: the
+// figures cannot tell the two apart, and neither is compared. Under a changing
+// load that time depends on the load and on the knee too.
 func (c *Compared) interference(pairs [][2]*Record) {
 	var constant, changing spread
 	var noWindows, noCPU []string
@@ -281,8 +283,8 @@ func (c *Compared) interference(pairs [][2]*Record) {
 	}
 	// The difference is divided by the smallest: exactly the limit passes.
 	if constant.share() > MaxLabSpread {
-		c.Invalid = fmt.Sprintf("процессор `lab` на запрос различается на %.1f %% при пределе %g %%: %s, машине мешали; "+
-			"по прогонам, мкс: %s", 100*constant.share(), 100*MaxLabSpread, constant.ends(), strings.Join(constant.all, "; "))
+		c.Invalid = fmt.Sprintf("процессор `lab` на запрос различается на %.1f %% при пределе %g %%: %s; сравнивать нельзя: "+
+			"машине мешали или вариант сам меняет работу `lab`; по прогонам, мкс: %s", 100*constant.share(), 100*MaxLabSpread, constant.ends(), strings.Join(constant.all, "; "))
 	}
 	if len(changing.all) > 0 {
 		c.Reference = fmt.Sprintf("процессор `lab` на запрос при меняющейся нагрузке различается на %.1f %%: %s; "+

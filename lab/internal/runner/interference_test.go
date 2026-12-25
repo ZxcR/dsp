@@ -148,6 +148,77 @@ func TestTwoAndThreeWindows(t *testing.T) {
 	}
 }
 
+// stalls makes the first status asked for after from answer at until, both of
+// the time since the stand was made. The measurement begins at 35 s.
+func stalls(from, until time.Duration) func(time.Duration) time.Duration {
+	done := false
+	return func(since time.Duration) time.Duration {
+		if done || since < from {
+			return 0
+		}
+		done = true
+		return until - since
+	}
+}
+
+// A look that comes late takes its border then, and the next one a window
+// later. A run that is long enough and has too few windows all the same is not
+// judged, so it does not count.
+func TestLateLooks(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		duration    string
+		from, until time.Duration
+		windows     int
+		refused     bool
+	}{
+		// Borders at 94.6 s, 124.6 s, 154.6 s and 184.6 s: not one of 0.4 s at 95 s.
+		"over two borders": {duration: "3m", from: 60 * time.Second, until: 94600 * time.Millisecond, windows: 5},
+		// Lateness up to a poll costs no window: the last border is at 95.2 s.
+		"a little late": {duration: "90s", from: 94900 * time.Millisecond, until: 95200 * time.Millisecond, windows: 3},
+		"two of three":  {duration: "90s", from: 75 * time.Second, until: 131 * time.Second, windows: 2, refused: true},
+		// At 130 s only 25 s of the measurement are left: they are no window.
+		"past the last border": {duration: "2m", from: 80 * time.Second, until: 130 * time.Second, windows: 2, refused: true},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			s := newStand(t)
+			s.stall = stalls(c.from, c.until)
+			rec := must(t, s.runner(t.TempDir()), long(c.duration))
+			if len(rec.Env.LabWindowsUs) != c.windows || strings.Contains(strings.Join(rec.Notes, "\n"), notChecked) {
+				t.Error(name, rec.Env.LabWindowsUs, rec.Notes)
+			}
+			if !c.refused {
+				if len(rec.Invalid) != 0 {
+					t.Error(name, rec.Invalid)
+				}
+				return
+			}
+			refused(t, rec, "получилось окон 2, а нужно не меньше 3")
+		})
+	}
+}
+
+// A load that someone else stopped fails the run; its windows are not looked at.
+func TestNoWindowsOfAForeignStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t)
+		s.answer = func(n int, _ *asked) reply {
+			if n == 5000 { // 50 s after the start of the load
+				if err := s.manager.Stop(); err != nil {
+					t.Error(err)
+				}
+			}
+			return reply{}
+		}
+		rec := must(t, s.runner(t.TempDir()), long("3m"))
+		refused(t, rec, "нагрузку остановил не lab run")
+		if rec.Env.LabWindowsUs != nil || interference(rec) != "" {
+			t.Error(rec.Env.LabWindowsUs, rec.Invalid)
+		}
+	})
+}
+
 // A load that changes has no windows: its processor time for a request changes
 // with it.
 func TestNoWindowsOfAChangingLoad(t *testing.T) {

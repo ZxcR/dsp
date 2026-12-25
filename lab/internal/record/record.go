@@ -75,8 +75,8 @@ const MaxShedShare = 0.01
 
 // Thresholds of interference during the load, from programs that the checks
 // before and after it do not see: both rules watch the processor time of lab for
-// a request, which a variant of another service does not change. Both are
-// provisional; they stand here because lab compare needs one of them.
+// a request, which follows the machine and not the speed of another service.
+// Both are provisional; they stand here because lab compare needs one of them.
 const (
 	// LabWindow is the part of a run of a constant load that is looked at on its
 	// own: a window has at least this length.

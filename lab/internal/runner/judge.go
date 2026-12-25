@@ -181,12 +181,13 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 }
 
 // judgeWindows looks for interference inside a run of a constant load. A run
-// that was cut short or whose lab was restarted is invalid without it. A run
-// too short to be judged says so in its notes and keeps its verdict.
+// whose load was stopped or whose lab was restarted is invalid without it. A run
+// too short to be judged says so in its notes and keeps its verdict; one that is
+// long enough and has too few windows all the same is invalid.
 func (s *session) judgeWindows(bad func(string, ...any)) {
 	rec := s.rec
 	res := rec.Exchange
-	if res == nil || rec.Shape != "const" || rec.Interrupted || res.Stopped || slices.Contains(s.restarts, "lab") {
+	if res == nil || rec.Shape != "const" || res.Stopped || slices.Contains(s.restarts, "lab") {
 		return
 	}
 	windows, ok := s.labWindows()
@@ -196,10 +197,14 @@ func (s *session) judgeWindows(bad func(string, ...any)) {
 		bad("помехи по ходу нагрузки проверить нечем: процессор lab по окнам не прочитан %s", wholeRun)
 		return
 	}
-	// A short run, or one that was looked at too seldom.
-	if len(windows) < record.MinLabWindows {
+	if planned < record.MinLabWindows {
 		rec.Notes = append(rec.Notes, fmt.Sprintf("помехи внутри прогона не проверялись: нужно окон от %v не меньше %d",
 			record.LabWindow, record.MinLabWindows))
+		return
+	}
+	if len(windows) < record.MinLabWindows {
+		bad("помехи по ходу нагрузки проверить нечем: получилось окон %d, а нужно не меньше %d: "+
+			"lab run читал счётчики с опозданием %s", len(windows), record.MinLabWindows, wholeRun)
 		return
 	}
 	if i, median, spoiled := spoiledWindow(windows); spoiled {

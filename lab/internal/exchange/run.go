@@ -130,6 +130,9 @@ func (c *Config) check(r Request) (plan, error) {
 		}
 		p.EpochMs, p.TimeScale = defaultEpoch.UnixMilli(), 1
 	}
+	if err := settings.CheckLength(r.Scenario, run.Scenario, p.TimeScale); err != nil {
+		return p, err
+	}
 	if _, err := schedule.New(run.Scenario, run.Traffic.DayCurve, time.Time{}, p.TimeScale); err != nil {
 		return p, err
 	}

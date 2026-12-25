@@ -212,7 +212,7 @@ func checkScenario(name string, s *Scenario) error {
 	if p.err != nil {
 		return p.err
 	}
-	return checkLength(name, s)
+	return CheckLength(name, s, s.TimeScale)
 }
 
 const (
@@ -224,9 +224,11 @@ const (
 	LongestOpenRun = 3 * time.Hour
 )
 
-// checkLength refuses a run that would reach the business days of the next one.
-func checkLength(name string, s *Scenario) error {
-	scale := time.Duration(s.TimeScale)
+// CheckLength refuses a run of the scenario at timeScale, at least 1, that would
+// reach the business days of the next one. A request to lab exchange brings a
+// time_scale of its own.
+func CheckLength(name string, s *Scenario, timeScale int) error {
+	scale := time.Duration(timeScale)
 	longest := maxBusinessRun / scale // of the technical time
 	if s.Load.Shape == "step" {
 		if LongestOpenRun > longest {
@@ -239,10 +241,10 @@ func checkLength(name string, s *Scenario) error {
 	switch {
 	case warmup >= longest:
 		return fmt.Errorf("%s.warmup: (warmup + duration) x time_scale may not exceed 7 business days, and with "+
-			"time_scale %d the warm-up alone takes %v of %v", name, s.TimeScale, warmup, longest)
+			"time_scale %d the warm-up alone takes %v of %v", name, timeScale, warmup, longest)
 	case duration > longest-warmup:
 		return fmt.Errorf("%s.duration: (warmup + duration) x time_scale may not exceed 7 business days: "+
-			"with time_scale %d and warmup %v the longest duration is %v", name, s.TimeScale, warmup, longest-warmup)
+			"with time_scale %d and warmup %v the longest duration is %v", name, timeScale, warmup, longest-warmup)
 	}
 	return nil
 }

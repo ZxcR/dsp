@@ -717,6 +717,11 @@ func TestWrongRequests(t *testing.T) {
 		"bad target":   change(func(r *Request) { r.Target = "bidder:8080" }),
 		"scale":        change(func(r *Request) { r.TimeScale = -1 }),
 		"spike is out": {Run: 1, Scenario: "spike", Set: []string{"duration=10s"}},
+		// The scenario allows 3 hours at its own scale, not at that of the request.
+		"too long": change(func(r *Request) {
+			r.Set = append(r.Set, "duration=3h")
+			r.TimeScale, r.EpochMs = 60, 1
+		}),
 	} {
 		m := NewManager(t.Context(), cfg)
 		if err := m.Start(req); err == nil {

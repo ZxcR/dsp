@@ -66,7 +66,7 @@ func TestSpreadOfLabBetweenRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"на 13.3 %", "от 150.0 мкс (прогон 1)", "до 170.0 мкс (прогон 3)", "2: 160.0"} {
+	for _, want := range []string{"на 13.3 %", "сравнивать нельзя: машине мешали или вариант сам меняет работу `lab`", "от 150.0 мкс (прогон 1)", "до 170.0 мкс (прогон 3)", "2: 160.0"} {
 		if !strings.Contains(got.Invalid, want) {
 			t.Errorf("no %q in %s", want, got.Invalid)
 		}

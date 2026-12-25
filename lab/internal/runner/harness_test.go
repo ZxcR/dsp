@@ -56,6 +56,9 @@ type stand struct {
 	failSeed     error
 	hangs        string // the call of the Orchestrator that never returns by itself
 	onStart      func()
+	// stall is how long the status of the exchange takes, by the time since the
+	// stand was made.
+	stall func(since time.Duration) time.Duration
 
 	mu        sync.Mutex
 	started   time.Time
@@ -169,6 +172,11 @@ func (s *stand) admin(req *http.Request) (*http.Response, error) {
 			req.Body = io.NopCloser(bytes.NewReader(data))
 			if s.onStart != nil {
 				s.onStart()
+			}
+		}
+		if s.stall != nil && req.Method == http.MethodGet && req.URL.Path == "/run" {
+			if d := s.stall(time.Since(s.started)); d > 0 {
+				<-time.After(d)
 			}
 		}
 		w := httptest.NewRecorder()
