@@ -149,6 +149,18 @@ func Markdown(res *Result) string {
 		} else {
 			line("| Процессор бидера на запрос | не измерен |")
 		}
+		if v := labUsPerRequest(r); v != nil {
+			line("| Процессор `lab` на запрос | %.1f мкс |", *v)
+		} else {
+			line("| Процессор `lab` на запрос | не измерен |")
+		}
+		for _, name := range others(r) {
+			if v := r.Env.Services[name].CPUSeconds; v != nil {
+				line("| Процессор `%s` за замер | %.2f с |", name, *v)
+			} else {
+				line("| Процессор `%s` за замер | не измерен |", name)
+			}
+		}
 		line("| Доля отказов `shed` | %s |", optional(r.Bidder.ShedShare))
 		for _, name := range slices.Sorted(maps.Keys(r.Env.Services)) {
 			s := r.Env.Services[name]
@@ -199,6 +211,24 @@ func Markdown(res *Result) string {
 		line("Замечание: %s", n)
 	}
 	return b.String()
+}
+
+// labUsPerRequest is the processor time of lab for a request that the bidder
+// counted in the same span; nil if one of the two was not measured.
+func labUsPerRequest(r *Record) *float64 {
+	cpu := r.Env.Services["lab"].CPUSeconds
+	if cpu == nil || r.Bidder.Requests == 0 {
+		return nil
+	}
+	v := *cpu / float64(r.Bidder.Requests) * 1e6
+	return &v
+}
+
+// others are the services of the run besides bidder and lab.
+func others(r *Record) []string {
+	names := slices.AppendSeq(slices.Collect(maps.Keys(r.Images)), maps.Keys(r.Env.Services))
+	slices.Sort(names)
+	return slices.DeleteFunc(slices.Compact(names), func(name string) bool { return name == "bidder" || name == "lab" })
 }
 
 func optional(share *float64) string {

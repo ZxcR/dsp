@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"dsp-lab/lab/internal/market"
+	"dsp-lab/lab/internal/pool"
 	"dsp-lab/lab/internal/record"
 )
 
@@ -24,8 +25,8 @@ var (
 	linkToken = regexp.MustCompile(`(?:\?|&|\\u0026|&amp;)t=[A-Za-z0-9_-]{20,}`)
 )
 
-// searchLogs looks for numbers of users and tokens in the logs of the services
-// (TZ 4, I9). It counts and never keeps what it found.
+// searchLogs looks for what I9 of TZ 4 forbids in the logs of the services:
+// numbers of users, tokens, addresses and full User-Agents of users. It counts and never keeps what it found.
 // The model of the market is built only if a log holds something that may be a
 // number of a user.
 func searchLogs(logs map[string][]byte, build func() (*market.Model, error), users int) ([]record.Leak, error) {
@@ -58,6 +59,7 @@ func searchLogs(logs map[string][]byte, build func() (*market.Model, error), use
 	for service, text := range logs {
 		for kind, re := range map[string]*regexp.Regexp{
 			"номер пользователя на бирже": exchangeUser, "токен": eventToken, "токен в ссылке": linkToken,
+			"IP пользователя": pool.UserAddress, "полный User-Agent": pool.UserAgent,
 		} {
 			if n := len(re.FindAllIndex(text, -1)); n > 0 {
 				found[[2]string{service, kind}] += n

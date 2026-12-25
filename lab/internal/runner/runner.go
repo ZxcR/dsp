@@ -346,7 +346,8 @@ func (r *Runner) Run(ctx context.Context, o Options) (*record.Record, error) {
 	}
 	s := p.settings
 	rec := &record.Record{
-		RunID: strconv.FormatUint(n, 10), Run: n, Scenario: o.Scenario, Seed: p.seed,
+		Format: record.Format,
+		RunID:  strconv.FormatUint(n, 10), Run: n, Scenario: o.Scenario, Seed: p.seed,
 		Shape: s.Scenario.Load.Shape, RPS: max(s.Scenario.Load.RPS, s.Scenario.Load.StartRPS),
 		Sets: p.sets, Variant: o.Variant.Names, Verify: s.Scenario.Verify, Limits: limitsOf(o.Scenario, s.Scenario),
 		StartedMs: r.Now().UnixMilli(), SettingsHash: r.hash(p), Skipped: skipped(s.Scenario),

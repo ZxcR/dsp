@@ -150,7 +150,10 @@ func logs(r *Record) (string, string) {
 	if !r.LogsSearched {
 		return Failed, "логи не просмотрены"
 	}
-	return OK, "номеров пользователей и токенов в логах нет"
+	if r.Format == 0 {
+		return OK, "номеров пользователей и токенов в логах нет; IP и User-Agent в этом прогоне не искались"
+	}
+	return OK, "номеров пользователей, токенов, IP пользователя и полного User-Agent в логах нет"
 }
 
 // latency is the share of timeouts and p99 within the limits of the scenario,

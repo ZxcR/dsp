@@ -26,6 +26,7 @@ type session struct {
 	x    exchangeClient
 
 	ids      map[string]string // containers of bidder and lab
+	running  []orch.Container  // all containers of the run
 	before   *reading          // before the load
 	begin    *reading          // at the end of the warm-up
 	end      *reading          // when the sending has ended
@@ -49,6 +50,9 @@ type reading struct {
 	metrics metrics
 	// ok: the metrics of the bidder were read.
 	ok bool
+	// others are the cgroups of the containers that are not measured, read at
+	// the start and the end of the measurement; what cannot be read is missing.
+	others map[string]host.Cgroup
 }
 
 type stepData struct{ shed, lab *float64 }
@@ -148,6 +152,7 @@ func (s *session) do(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.running = containers
 	rec.Images, s.ids = map[string]record.Image{}, map[string]string{}
 	for _, c := range containers {
 		rec.Images[c.Service] = record.Image{Ref: c.Image, ID: c.ImageID}
@@ -216,8 +221,20 @@ func (s *session) do(ctx context.Context) error {
 }
 
 // otherGroups are the cgroups of the containers that are not measured; what
-// cannot be read is missing.
+// cannot be read is missing and noted.
 func (s *session) otherGroups(list []orch.Container) map[string]host.Cgroup {
+	out := s.readOthers(list)
+	for _, c := range list {
+		if _, ok := out[c.Service]; !ok && c.Service != "bidder" && c.Service != "lab" {
+			s.rec.Notes = append(s.rec.Notes, "память сервиса "+c.Service+" не прочитана")
+		}
+	}
+	return out
+}
+
+// readOthers reads the cgroups of the containers that are not measured. It
+// spoils nothing: no verdict depends on them.
+func (s *session) readOthers(list []orch.Container) map[string]host.Cgroup {
 	out := map[string]host.Cgroup{}
 	for _, c := range list {
 		if c.Service == "bidder" || c.Service == "lab" {
@@ -226,8 +243,6 @@ func (s *session) otherGroups(list []orch.Container) map[string]host.Cgroup {
 		got, _ := s.Host.Read([]string{c.ID})
 		if g, ok := got.Groups[c.ID]; ok {
 			out[c.Service] = g
-		} else {
-			s.rec.Notes = append(s.rec.Notes, "память сервиса "+c.Service+" не прочитана")
 		}
 	}
 	return out
@@ -357,6 +372,7 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		running := status.State == exchange.StateRunning || status.State == exchange.StatePreparing
 		if running && s.begin == nil && !now.Before(measure) && !s.stopped {
 			s.begin = s.read(steady)
+			s.begin.others = s.readOthers(s.running)
 			last = s.begin
 		}
 		if running && step > 0 && last != nil && !now.Before(nextStep) && !s.stopped {
@@ -377,6 +393,7 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		}
 		if !running && s.begin != nil && s.end == nil {
 			s.end = s.read(steady)
+			s.end.others = s.readOthers(s.running)
 		}
 		switch status.State {
 		case exchange.StateDone, exchange.StateFailed:

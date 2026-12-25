@@ -2,6 +2,7 @@ package pool
 
 import (
 	"encoding/json"
+	"regexp"
 	"strconv"
 
 	"dsp-lab/lab/internal/choices"
@@ -99,6 +100,24 @@ type (
 	}
 )
 
+// The parts of the personal values of a request that no log may hold (TZ 4,
+// I9): device.ip and device.ua. The generator builds them and the search of the
+// logs finds them by these same parts.
+const (
+	// addressNet is a documentation network (RFC 5737), so no address of a
+	// container is taken for that of a user.
+	addressNet = "198.51.100."
+	agentHead  = "Mozilla/5.0 ("
+	agentTail  = "; lab) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+)
+
+var (
+	// UserAddress finds the address of a user in a text.
+	UserAddress = regexp.MustCompile(regexp.QuoteMeta(addressNet) + `[0-9]{1,3}`)
+	// UserAgent finds the full User-Agent of a user in a text.
+	UserAgent = regexp.MustCompile(regexp.QuoteMeta(agentHead) + `[A-Za-z0-9 ._-]{1,40}` + regexp.QuoteMeta(agentTail))
+)
+
 // device chooses the OS and the language of a user.
 func device(code int, r *rng.R) (os, language string) {
 	list := choices.OSByDevice[code]
@@ -133,9 +152,8 @@ func request(m *market.Model, x settings.Exchange, e *Entry, v market.Visit, r *
 			Publisher: publisher{ID: publisherID, Name: "Publisher " + publisherID, Domain: domain},
 		},
 		Device: dev{
-			UA: "Mozilla/5.0 (" + v.OS + "; lab) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
-			// Addresses of a documentation network (RFC 5737).
-			IP:         "198.51.100." + strconv.Itoa(1+r.IntN(254)),
+			UA:         agentHead + v.OS + agentTail,
+			IP:         addressNet + strconv.Itoa(1+r.IntN(254)),
 			Geo:        geo{Country: "RUS", Region: market.RegionName(e.Region), Type: 2},
 			DeviceType: int(e.Device), OS: v.OS, Language: v.Language,
 		},

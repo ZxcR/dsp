@@ -15,8 +15,14 @@ import (
 // File of a record in the folder of its run.
 const File = "run.json"
 
+// Format is the format of the records that are written now. In a record without
+// it the logs were not searched for addresses and User-Agents, and the
+// processor time of the services besides bidder and lab was not read.
+const Format = 1
+
 // Record of one run.
 type Record struct {
+	Format   int    `json:"format,omitempty"`
 	RunID    string `json:"run_id"`
 	Run      uint64 `json:"run"`
 	Scenario string `json:"scenario"`
@@ -106,9 +112,11 @@ type Env struct {
 
 // Service is what one container used.
 type Service struct {
-	CPUSeconds  float64 `json:"cpu_seconds"` // in the measurement
-	MemoryBytes int64   `json:"memory_bytes"`
-	PeakBytes   int64   `json:"memory_peak_bytes,omitempty"` // since the start of the container
+	// CPUSeconds is the processor time in the measurement; nil if it could not
+	// be read.
+	CPUSeconds  *float64 `json:"cpu_seconds,omitempty"`
+	MemoryBytes int64    `json:"memory_bytes"`
+	PeakBytes   int64    `json:"memory_peak_bytes,omitempty"` // since the start of the container
 }
 
 // Bidder is what the metrics of the bidder say of the measurement.
@@ -159,6 +167,15 @@ func Read(runs, runID string) (*Record, error) {
 	r := &Record{}
 	if err := json.Unmarshal(data, r); err != nil {
 		return nil, fmt.Errorf("record of run %s: %w", runID, err)
+	}
+	if r.Format == 0 {
+		// An old record has a zero where nothing was read.
+		for name, s := range r.Env.Services {
+			if name != "bidder" && name != "lab" {
+				s.CPUSeconds = nil
+				r.Env.Services[name] = s
+			}
+		}
 	}
 	return r, nil
 }

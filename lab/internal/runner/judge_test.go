@@ -256,14 +256,16 @@ func leaky(t *testing.T) (logs map[string]string, secrets []string) {
 	user := m.UserID(uint32(run.Traffic.Users - 1))
 	token := "EAGT8vDB0nw6i05fanuMnQ528BYHoUZdtw4PiefIholy6mtDvXm27OVqOGKPrb61ObukWcqUAiCgksB6p1wHsbkgelfj52fy2xdHmg6xFtxgV5D83A"
 	cut := "FQGT8vDB03__gAAAAAAAAP8VjQG2"
+	ips, agents := personal(t, 1)
 	logs = map[string]string{
 		"bidder": `{"msg":"bad request","user":"` + strings.ToUpper(user) + `"}` + "\n" +
+			`{"msg":"bad request","ip":"` + ips[0] + `","ua":"` + agents[0] + `"}` + "\n" +
 			`{"msg":"panic","token":"` + token + `"}` + "\n",
 		"lab": "buyer exch-user-4211 from https://t.example/v1/click?t=" + cut + "\n" +
 			// Neither a user nor a token: an id of a request and a revision.
 			`{"id":"00000000000000010000000000000002","version":"6d1b74a0000000000000000000000000000000000"}` + "\n",
 	}
-	return logs, []string{user, strings.ToUpper(user), token, cut, "exch-user-4211"}
+	return logs, []string{user, strings.ToUpper(user), token, cut, "exch-user-4211", ips[0], agents[0]}
 }
 
 func TestLeaksAreFoundAndNotPrinted(t *testing.T) {
@@ -274,7 +276,9 @@ func TestLeaksAreFoundAndNotPrinted(t *testing.T) {
 		s.logs = logs
 		rec := must(t, s.runner(runs), options())
 		want := []record.Leak{
+			{Service: "bidder", Kind: "IP пользователя", Count: 1},
 			{Service: "bidder", Kind: "номер пользователя", Count: 1},
+			{Service: "bidder", Kind: "полный User-Agent", Count: 1},
 			{Service: "bidder", Kind: "токен", Count: 1},
 			{Service: "lab", Kind: "номер пользователя на бирже", Count: 1},
 			{Service: "lab", Kind: "токен в ссылке", Count: 1},

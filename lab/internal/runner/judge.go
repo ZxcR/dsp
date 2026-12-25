@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dsp-lab/lab/internal/exchange"
+	"dsp-lab/lab/internal/host"
 	"dsp-lab/lab/internal/record"
 )
 
@@ -113,6 +114,10 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 	rec.Env.ContainerSwapPages = map[string]uint64{}
 	rec.Env.Services = map[string]record.Service{}
 	maps.Copy(rec.Env.Services, s.others)
+	for name, service := range rec.Env.Services {
+		service.CPUSeconds = s.cpuSeconds(name, name, s.begin.others, end.others)
+		rec.Env.Services[name] = service
+	}
 	var used time.Duration
 	for _, name := range []string{"bidder", "lab"} {
 		id := s.ids[name]
@@ -122,7 +127,9 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 			bad("контейнер %s упёрся в предел памяти %s", name, wholeRun)
 		}
 		used += to.CPU - b.CPU
-		rec.Env.Services[name] = record.Service{CPUSeconds: (to.CPU - b.CPU).Seconds(), MemoryBytes: to.Memory, PeakBytes: to.Peak}
+		rec.Env.Services[name] = record.Service{
+			CPUSeconds: s.cpuSeconds(name, id, s.begin.host.Groups, last.Groups), MemoryBytes: to.Memory, PeakBytes: to.Peak,
+		}
 	}
 	if rec.Exchange != nil {
 		if pages, sent := swapPagesOfTheRule(rec.Env), rec.Exchange.Total.Sent; swapSpoils(pages, sent) {
@@ -170,6 +177,19 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 			bad("ядра lab заняты на %.0f %% на ступени %d", 100**step.lab, i+1)
 		}
 	}
+}
+
+// cpuSeconds is the processor time of a service between two readings of its
+// cgroup, found by key. It is nil if one of them is missing, the counter went
+// back or the container is not the one it was: that is no zero.
+func (s *session) cpuSeconds(service, key string, from, to map[string]host.Cgroup) *float64 {
+	a, okA := from[key]
+	b, okB := to[key]
+	if !okA || !okB || b.CPU < a.CPU || slices.Contains(s.restarts, service) {
+		return nil
+	}
+	v := (b.CPU - a.CPU).Seconds()
+	return &v
 }
 
 // swapPagesOfTheRule are the swapped pages that can make a run invalid: those of
