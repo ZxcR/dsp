@@ -81,6 +81,9 @@ const (
 	// LabWindow is the part of a run of a constant load that is looked at on its
 	// own: a window has at least this length.
 	LabWindow = 30 * time.Second
+	// MinLabWindows is the fewest windows that are judged: the median of two is
+	// their mean and tells nothing about which of them was disturbed.
+	MinLabWindows = 3
 	// MaxLabWindowExcess: a window above the median of the windows of its run by
 	// more than this makes the run invalid.
 	MaxLabWindowExcess = 0.15

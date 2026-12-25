@@ -50,6 +50,9 @@ type Compared struct {
 	Warnings []string
 	// Invalid is why the comparison as a whole concludes nothing, "" if it may.
 	Invalid string
+	// Reference is the spread of lab over the runs of a changing load: it is
+	// printed and judges nothing.
+	Reference string
 	// Unchecked is what could not be looked at for interference.
 	Unchecked []string
 	Used      []string // "base/variant"
@@ -244,47 +247,76 @@ func Compare(base, variant []*Record) (Compared, error) {
 }
 
 // interference looks at the processor time of lab for a request over all runs
-// that take part: lab does the same work in each of them, so a machine that gave
-// other programs more in one of them shows here.
+// that take part: lab does the same work in each run of a constant load, so a
+// machine that gave other programs more in one of them shows here. Under a
+// changing load that time depends on the load and on the knee too.
 func (c *Compared) interference(pairs [][2]*Record) {
-	var all []string
+	var constant, changing spread
 	var noWindows, noCPU []string
-	var least, most float64
-	var leastRun, mostRun string
 	for _, p := range pairs {
 		for _, r := range p {
-			// A run of a changing load has no windows by the rule itself.
-			if r.Shape == "const" && len(r.Env.LabWindowsUs) < 2 {
-				noWindows = append(noWindows, r.RunID)
+			of := &changing
+			if r.Shape == "const" {
+				of = &constant
+				// A run of a changing load has no windows by the rule itself.
+				if len(r.Env.LabWindowsUs) < MinLabWindows {
+					noWindows = append(noWindows, r.RunID)
+				}
 			}
 			v := labUsPerRequest(r)
 			if v == nil || *v <= 0 {
 				noCPU = append(noCPU, r.RunID)
 				continue
 			}
-			all = append(all, fmt.Sprintf("%s: %.1f", r.RunID, *v))
-			if leastRun == "" || *v < least {
-				least, leastRun = *v, r.RunID
-			}
-			if mostRun == "" || *v > most {
-				most, mostRun = *v, r.RunID
-			}
+			of.add(r.RunID, *v)
 		}
 	}
 	if len(noWindows) > 0 {
-		c.Unchecked = append(c.Unchecked, fmt.Sprintf("внутри прогонов %s: в записи нет процессора `lab` хотя бы по двум окнам",
-			strings.Join(noWindows, ", ")))
+		c.Unchecked = append(c.Unchecked, fmt.Sprintf("внутри прогонов %s: в записи нет процессора `lab` хотя бы по %d окнам",
+			strings.Join(noWindows, ", "), MinLabWindows))
 	}
 	if len(noCPU) > 0 {
 		c.Unchecked = append(c.Unchecked, fmt.Sprintf("между прогонами %s и остальными: процессор `lab` на запрос не измерен",
 			strings.Join(noCPU, ", ")))
 	}
 	// The difference is divided by the smallest: exactly the limit passes.
-	if leastRun != "" && (most-least)/least > MaxLabSpread {
-		c.Invalid = fmt.Sprintf("процессор `lab` на запрос различается на %.1f %% при пределе %g %%: от %.1f мкс (прогон %s) "+
-			"до %.1f мкс (прогон %s), машине мешали; по прогонам, мкс: %s",
-			100*(most-least)/least, 100*MaxLabSpread, least, leastRun, most, mostRun, strings.Join(all, "; "))
+	if constant.share() > MaxLabSpread {
+		c.Invalid = fmt.Sprintf("процессор `lab` на запрос различается на %.1f %% при пределе %g %%: %s, машине мешали; "+
+			"по прогонам, мкс: %s", 100*constant.share(), 100*MaxLabSpread, constant.ends(), strings.Join(constant.all, "; "))
 	}
+	if len(changing.all) > 0 {
+		c.Reference = fmt.Sprintf("процессор `lab` на запрос при меняющейся нагрузке различается на %.1f %%: %s; "+
+			"по прогонам, мкс: %s", 100*changing.share(), changing.ends(), strings.Join(changing.all, "; "))
+	}
+}
+
+// spread is the smallest and the largest processor time of lab for a request.
+type spread struct {
+	all               []string // "run: time"
+	least, most       float64
+	leastRun, mostRun string
+}
+
+func (s *spread) add(run string, v float64) {
+	if len(s.all) == 0 || v < s.least {
+		s.least, s.leastRun = v, run
+	}
+	if len(s.all) == 0 || v > s.most {
+		s.most, s.mostRun = v, run
+	}
+	s.all = append(s.all, fmt.Sprintf("%s: %.1f", run, v))
+}
+
+// share is how far the largest is above the smallest; 0 without runs.
+func (s *spread) share() float64 {
+	if len(s.all) == 0 {
+		return 0
+	}
+	return (s.most - s.least) / s.least
+}
+
+func (s *spread) ends() string {
+	return fmt.Sprintf("от %.1f мкс (прогон %s) до %.1f мкс (прогон %s)", s.least, s.leastRun, s.most, s.mostRun)
 }
 
 // Concluded: every main figure has a verdict.
@@ -330,6 +362,9 @@ func (c Compared) Markdown() string {
 	}
 	if c.Invalid != "" {
 		line("**Сравнение недействительно:** %s", c.Invalid)
+	}
+	if c.Reference != "" {
+		line("Справочно: %s", c.Reference)
 	}
 	for _, u := range c.Unchecked {
 		line("Проверить помехи нельзя %s", u)

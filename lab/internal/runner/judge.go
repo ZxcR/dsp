@@ -181,7 +181,8 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 }
 
 // judgeWindows looks for interference inside a run of a constant load. A run
-// that was cut short or whose lab was restarted is invalid without it.
+// that was cut short or whose lab was restarted is invalid without it. A run
+// too short to be judged says so in its notes and keeps its verdict.
 func (s *session) judgeWindows(bad func(string, ...any)) {
 	rec := s.rec
 	res := rec.Exchange
@@ -189,11 +190,18 @@ func (s *session) judgeWindows(bad func(string, ...any)) {
 		return
 	}
 	windows, ok := s.labWindows()
-	if !ok {
+	rec.Env.LabWindowsUs = windows
+	planned := int(time.Duration(s.plan.settings.Scenario.Duration) / record.LabWindow)
+	if planned >= record.MinLabWindows && !ok {
 		bad("помехи по ходу нагрузки проверить нечем: процессор lab по окнам не прочитан %s", wholeRun)
 		return
 	}
-	rec.Env.LabWindowsUs = windows
+	// A short run, or one that was looked at too seldom.
+	if len(windows) < record.MinLabWindows {
+		rec.Notes = append(rec.Notes, fmt.Sprintf("помехи внутри прогона не проверялись: нужно окон от %v не меньше %d",
+			record.LabWindow, record.MinLabWindows))
+		return
+	}
 	if i, median, spoiled := spoiledWindow(windows); spoiled {
 		bad("процессор lab на запрос в окне %d из %d выше медианы прогона на %.1f %% (%.1f против %.1f мкс) при пределе %g %%: "+
 			"машине мешали %s", i+1, len(windows), 100*(windows[i]-median)/median, windows[i], median,
@@ -236,9 +244,10 @@ func sentBetween(seconds []exchange.Second, from, to time.Duration) float64 {
 }
 
 // spoiledWindow is the worst window and the median of all, and whether the worst
-// is above the median by more than the limit. One window is its own median.
+// is above the median by more than the limit. Fewer than record.MinLabWindows
+// windows are not judged.
 func spoiledWindow(windows []float64) (worst int, median float64, spoiled bool) {
-	if len(windows) < 2 {
+	if len(windows) < record.MinLabWindows {
 		return 0, 0, false
 	}
 	sorted := slices.Sorted(slices.Values(windows))

@@ -25,6 +25,9 @@ func more(from, to time.Duration) func(*machineState, time.Duration) {
 	}
 }
 
+// notChecked is what a run too short to be judged says.
+const notChecked = "помехи внутри прогона не проверялись"
+
 // long is a run of 3 minutes: six windows.
 func long(duration string) Options {
 	o := options()
@@ -64,6 +67,9 @@ func TestWindowsOfAQuietRun(t *testing.T) {
 			if !strings.Contains(report, "по окнам от 30s, мкс |") {
 				t.Error(report)
 			}
+			if strings.Contains(report, notChecked) != (windows < 3) {
+				t.Error(duration, rec.Notes)
+			}
 		})
 	}
 }
@@ -84,6 +90,62 @@ func TestDisturbedWindow(t *testing.T) {
 			t.Error(rec.Invalid)
 		}
 	})
+}
+
+// Two windows are recorded and not judged, three are. The same disturbance, half
+// of lab's time more in the second window.
+func TestTwoAndThreeWindows(t *testing.T) {
+	t.Parallel()
+	const stat = "sys/fs/cgroup/docker/lab1/cpu.stat"
+	disturbed := func(m *machineState, since time.Duration) {
+		m.cpu["lab1"] += min(max(since-65*time.Second, 0), 30*time.Second) / 10
+	}
+	// The counter of lab goes back at the border at 65 s.
+	unread := func(m *machineState, since time.Duration) {
+		if since > 64*time.Second && since < 66*time.Second {
+			m.cpu["lab1"] = 0
+		}
+	}
+	gone := func(m *machineState, since time.Duration) {
+		if since > 64*time.Second && since < 66*time.Second {
+			m.missing = stat
+		}
+	}
+	for name, c := range map[string]struct {
+		duration string
+		machine  func(*machineState, time.Duration)
+		windows  int
+		refused  string
+	}{
+		"two, disturbed":    {duration: "60s", machine: disturbed, windows: 2},
+		"two, just short":   {duration: "89s", machine: disturbed, windows: 2},
+		"three, disturbed":  {duration: "90s", machine: disturbed, windows: 3, refused: "в окне 2 из 3"},
+		"two, gone back":    {duration: "60s", machine: unread},
+		"three, gone back":  {duration: "90s", machine: unread, refused: "проверить нечем"},
+		"two, never looked": {duration: "60s", machine: gone},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			s := newStand(t)
+			s.machine = c.machine
+			rec := must(t, s.runner(t.TempDir()), long(c.duration))
+			if len(rec.Env.LabWindowsUs) != c.windows {
+				t.Error(name, rec.Env.LabWindowsUs)
+			}
+			noted := strings.Contains(strings.Join(rec.Notes, "\n"), notChecked)
+			if noted != (c.refused == "") {
+				t.Error(name, rec.Notes)
+			}
+			switch {
+			case c.refused != "":
+				refused(t, rec, c.refused)
+			case interference(rec) != "":
+				t.Error(name, rec.Invalid)
+			// A source that was not read spoils the run by itself.
+			case name != "two, never looked" && !record.Verify(rec, "").Passed():
+				t.Error(name, rec.Invalid)
+			}
+		})
+	}
 }
 
 // A load that changes has no windows: its processor time for a request changes
@@ -206,8 +268,7 @@ func TestSpoiledWindow(t *testing.T) {
 		{[]float64{116, 100, 100}, 0, 100, true},
 		{[]float64{100, 100, 50}, 0, 100, false}, // a cheaper window spoils nothing
 		{[]float64{90, 110, 100, 130}, 3, 105, true},
-		{[]float64{100, 136}, 1, 118, true},
-		{[]float64{100, 135}, 1, 117.5, false},
+		{[]float64{100, 200}, 0, 0, false}, // two are not judged
 		{[]float64{500}, 0, 0, false},
 		{nil, 0, 0, false},
 	} {
@@ -280,7 +341,7 @@ func TestInterferenceBetweenTheRunsOfAB(t *testing.T) {
 					slower = 5 * c.lab // 25 % more
 				}
 			}
-			got, err := s.runner(runs).AB(t.Context(), long("1m"), 3, variant)
+			got, err := s.runner(runs).AB(t.Context(), long("90s"), 3, variant)
 			if err != nil || got.Failed() {
 				t.Fatal(name, err, got.Base, got.Compared)
 			}
