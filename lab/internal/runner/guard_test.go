@@ -27,8 +27,10 @@ func run(t *testing.T, prepare func(s *stand), check func(t *testing.T, s *stand
 
 // A bidder that bids on nothing answers fast and does no work.
 func TestNoBidsDoNotPass(t *testing.T) {
+	t.Parallel()
 	for name, what := range map[string]reply{"204": {nobid: true}, "shed": {shed: true}} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			run(t, func(s *stand) { s.answer = func(int, *asked) reply { return what } },
 				func(t *testing.T, _ *stand, rec *record.Record) {
 					checks := record.Verify(rec, "")
@@ -46,6 +48,7 @@ func TestNoBidsDoNotPass(t *testing.T) {
 
 // Another one stops the load: a part of the run was measured.
 func TestForeignStop(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.answer = func(n int, _ *asked) reply {
@@ -63,10 +66,12 @@ func TestForeignStop(t *testing.T) {
 
 // No call of the Orchestrator holds lab run for ever.
 func TestHangingCallsReturn(t *testing.T) {
+	t.Parallel()
 	for call, want := range map[string]string{
 		"containers": "docker compose", "run": "write the snapshot", "restart": "restart the services", "logs": "логи bidder не прочитаны",
 	} {
 		t.Run(call, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				s, runs := newStand(t), t.TempDir()
 				s.hangs = call
@@ -94,6 +99,7 @@ func TestHangingCallsReturn(t *testing.T) {
 
 // The replacements of a killed run are not undone over what was deployed since.
 func TestRestoreLeavesANewDeployment(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		variant []string
 		now     deployed
@@ -107,6 +113,7 @@ func TestRestoreLeavesANewDeployment(t *testing.T) {
 		"variables as the run left it":  {[]string{"env.bidder.GOGC=400"}, deployed{image: "dsp-bidder:v1", mark: "1"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				s, runs := newStand(t), t.TempDir()
 				// The restart of the variant fails and so does the way back, as
@@ -142,8 +149,10 @@ func TestRestoreLeavesANewDeployment(t *testing.T) {
 
 // A table with a row or a won row less than the exchange says.
 func TestRowsAgainstTheExchange(t *testing.T) {
+	t.Parallel()
 	for _, hide := range []string{"row", "won"} {
 		t.Run(hide, func(t *testing.T) {
+			t.Parallel()
 			run(t, func(s *stand) { s.table.hide = hide }, func(t *testing.T, _ *stand, rec *record.Record) {
 				refused(t, rec, "не сходятся с биржей")
 			})
@@ -153,6 +162,7 @@ func TestRowsAgainstTheExchange(t *testing.T) {
 
 // bidder on a thread and lab on the other thread of one physical core.
 func TestSiblingsAreNotApart(t *testing.T) {
+	t.Parallel()
 	run(t, func(s *stand) {
 		s.machine = func(m *machineState, since time.Duration) {
 			m.bidderCPUs, m.labCPUs = "0", "1"
@@ -169,6 +179,7 @@ func TestSiblingsAreNotApart(t *testing.T) {
 
 // The columns of user time miss half of what the containers used; idle does not.
 func TestTicksThatMissTime(t *testing.T) {
+	t.Parallel()
 	missing := func(foreign time.Duration) func(s *stand) {
 		return func(s *stand) {
 			s.machine = func(m *machineState, since time.Duration) {
@@ -194,6 +205,7 @@ func TestTicksThatMissTime(t *testing.T) {
 
 // A source that says less than nothing is broken, not quiet.
 func TestBrokenSources(t *testing.T) {
+	t.Parallel()
 	// The containers used more than their cores were busy.
 	run(t, func(s *stand) {
 		s.machine = func(m *machineState, since time.Duration) { m.cpu["bidder1"] = since * 3 / 2 }
@@ -210,6 +222,7 @@ func TestBrokenSources(t *testing.T) {
 
 // Other programs of the machine swap: the number is told, the run counts.
 func TestSwapOfTheMachineAlone(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		s.machine = func(m *machineState, since time.Duration) {
@@ -237,6 +250,7 @@ func TestSwapOfTheMachineAlone(t *testing.T) {
 // steady fails when more than a hundredth of the requests are shed; spike and
 // the rest only show the share.
 func TestShedLimitOfSteady(t *testing.T) {
+	t.Parallel()
 	sheds := func(every int) func(int, *asked) reply {
 		return func(n int, _ *asked) reply { return reply{shed: n%every == 0} }
 	}
@@ -276,6 +290,7 @@ func TestShedLimitOfSteady(t *testing.T) {
 
 // A storage at its limit is warned about and does not spoil the run.
 func TestMemoryLimitOfAnotherService(t *testing.T) {
+	t.Parallel()
 	run(t, func(s *stand) {
 		s.machine = func(m *machineState, since time.Duration) { m.atLimit["kafka1"] = uint64(since / (40 * time.Second)) }
 	}, func(t *testing.T, _ *stand, rec *record.Record) {
@@ -288,6 +303,7 @@ func TestMemoryLimitOfAnotherService(t *testing.T) {
 
 // The market is made only when the logs hold something that may be a user.
 func TestMarketIsBuiltOnDemand(t *testing.T) {
+	t.Parallel()
 	build := func() (*market.Model, error) { return nil, errors.New("built") }
 	logs := map[string][]byte{"bidder": []byte("nothing here 0123abc\n")}
 	if leaks, err := searchLogs(logs, build, 10); err != nil || len(leaks) != 0 {
@@ -301,6 +317,7 @@ func TestMarketIsBuiltOnDemand(t *testing.T) {
 
 // Two pairs say nothing about a difference: lab ab fails like lab compare.
 func TestABWithoutAConclusion(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		variant, err := ParseVariant([]string{"env.bidder.GOGC=400"})
@@ -320,6 +337,7 @@ func TestABWithoutAConclusion(t *testing.T) {
 // A build after "make up" has moved the tag of the running image: the run, and
 // the way back, restart the image that runs and not the new one.
 func TestRestartsTheImageThatRuns(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.built = map[string]string{"dsp-bidder:v1": "sha256:newer", "dsp-lab:v1": "sha256:newer-lab"}
@@ -342,6 +360,7 @@ func TestRestartsTheImageThatRuns(t *testing.T) {
 
 // The tag moved between the run and the way back after a kill.
 func TestRestoreOfAMovedTag(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		s.failRestart = func([]orch.Service) error { return errors.New("docker compose up: exit status 1") }
@@ -357,11 +376,57 @@ func TestRestoreOfAMovedTag(t *testing.T) {
 	})
 }
 
-// An image of the variant that is not there is told before the stand is touched.
-func TestMissingImageOfTheVariant(t *testing.T) {
+// The image to go back to was pruned: the error says which file holds the run
+// back and what to do.
+func TestRestoreWithoutTheOldImage(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
-		s.absent = "dsp-bidder:pgo"
+		s.failRestart = func([]orch.Service) error { return errors.New("docker compose up: exit status 1") }
+		o := options()
+		var err error
+		if o.Variant, err = ParseVariant([]string{"image.bidder=pgo"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.runner(runs).Run(t.Context(), o); err == nil {
+			t.Fatal("no error")
+		}
+		s.failRestart, s.restarts = nil, nil
+		path := filepath.Join(runs, replacedFile)
+		// Pruned with its tag, and pruned after its tag moved to a new build.
+		for _, gone := range []struct {
+			absent []string
+			built  map[string]string
+		}{
+			{absent: []string{"dsp-bidder:v1", "sha256:bidder"}},
+			{absent: []string{"sha256:bidder"}, built: map[string]string{"dsp-bidder:v1": "sha256:newer"}},
+		} {
+			s.absent, s.built = gone.absent, gone.built
+			_, err := s.runner(runs).Run(t.Context(), options())
+			if err == nil {
+				t.Fatal("no error without", gone.absent)
+			}
+			for _, part := range []string{path, "make deploy SVC=bidder", "delete", "sha256:bidder"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("%q does not say %q", err, part)
+				}
+			}
+			if len(s.restarts) != 0 {
+				t.Error("restarted", s.restarts)
+			}
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Error("the replacements are forgotten", err)
+		}
+	})
+}
+
+// An image of the variant that is not there is told before the stand is touched.
+func TestMissingImageOfTheVariant(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, runs := newStand(t), t.TempDir()
+		s.absent = []string{"dsp-bidder:pgo"}
 		o := options()
 		variant, err := ParseVariant([]string{"image.bidder=pgo"})
 		if err != nil {

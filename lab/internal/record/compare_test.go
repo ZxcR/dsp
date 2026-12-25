@@ -167,6 +167,17 @@ func TestCompareWantsAlikeRuns(t *testing.T) {
 			}
 		}
 	}
+	// The same image under another reference: its tag has moved since.
+	moved, other := pairs(r, 3, 1)
+	for i, run := range append(append([]*Record{}, moved...), other...) {
+		run.Images = map[string]Image{"bidder": {Ref: "b:v1", ID: "1"}}
+		if i%2 == 1 {
+			run.Images["bidder"] = Image{Ref: "sha256:1", ID: "1"}
+		}
+	}
+	if c, err := Compare(moved, other); err != nil || len(c.Used) != 3 {
+		t.Error("a moved tag:", err, c)
+	}
 	// Base and variant may differ from each other: that is what is compared.
 	base, variant := pairs(r, 3, 1)
 	for _, run := range variant {

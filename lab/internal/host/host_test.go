@@ -101,7 +101,7 @@ func TestControl(t *testing.T) {
 	if err != nil {
 		t.Skip("the test may not choose its core here: ", err)
 	}
-	if rate != controlChunk || time.Duration(reads.Load()-1)*time.Second != controlSpan {
+	if rate != (Speed{Rate: controlChunk, Median: controlChunk}) || time.Duration(reads.Load()-1)*time.Second != controlSpan {
 		t.Error(rate, reads.Load())
 	}
 	if _, err := Control(t.Context(), nil, time.Now); err == nil {
@@ -140,7 +140,7 @@ func TestControlRateSeesASlowdown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return r
+		return r.Rate
 	}
 	base := rate(4*time.Millisecond, 4*time.Millisecond)
 	if base != 2*controlChunk/0.004 {
@@ -153,6 +153,11 @@ func TestControlRateSeesASlowdown(t *testing.T) {
 	one := rate(4*time.Millisecond, 5*time.Millisecond)
 	if diff := (base - one) / base; diff < 0.099 || diff > 0.101 {
 		t.Error("one core of two slower by 25 %:", diff)
+	}
+	// The percentile and the median are told apart.
+	uneven, err := controlRate([][]time.Duration{{2 * time.Millisecond, 4 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}})
+	if err != nil || uneven != (Speed{Rate: controlChunk / 0.004, Median: controlChunk / 0.005}) {
+		t.Error(uneven, err)
 	}
 	if _, err := controlRate([][]time.Duration{nil}); err == nil {
 		t.Error("no chunks")

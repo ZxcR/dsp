@@ -22,6 +22,7 @@ import (
 // The exchange that could not send on schedule, here because too many requests
 // wait for an answer, gives no measurement.
 func TestLaggingGenerator(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t, func(c *exchange.Config) { c.Inflight = 5 })
 		s.answer = func(int, *asked) reply { return reply{delay: 90 * time.Millisecond} }
@@ -33,6 +34,7 @@ func TestLaggingGenerator(t *testing.T) {
 // Without cores of their own the answers are still checked; the latency is only
 // printed and the run takes part in no comparison.
 func TestUnpinnedAllowed(t *testing.T) {
+	t.Parallel()
 	unpinned := func(m *machineState, _ time.Duration) { m.bidderCPUs, m.labCPUs = "0-7", "0-7" }
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
@@ -75,6 +77,7 @@ func TestUnpinnedAllowed(t *testing.T) {
 }
 
 func TestTraceOnce(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		s.answer = func(int, *asked) reply { return reply{delay: 60 * time.Millisecond} }
@@ -115,6 +118,7 @@ func sheds(capacity, every int) func(int, *asked) reply {
 }
 
 func TestRampStopsWhereTheBidderSheds(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.answer = sheds(350, 10)
@@ -135,6 +139,7 @@ func TestRampStopsWhereTheBidderSheds(t *testing.T) {
 
 // A busy lab makes the last step unclear and leaves the steps before it.
 func TestRampWithBusyLab(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.answer = sheds(350, 10)
@@ -156,6 +161,7 @@ func TestRampWithBusyLab(t *testing.T) {
 }
 
 func TestRampWithoutShedSeries(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.noShedSeries = true
@@ -175,6 +181,7 @@ func TestRampWithoutShedSeries(t *testing.T) {
 }
 
 func TestStepEnd(t *testing.T) {
+	t.Parallel()
 	share := func(v float64) *float64 { return &v }
 	for _, tc := range []struct {
 		step record.Step
@@ -201,6 +208,7 @@ func TestStepEnd(t *testing.T) {
 // Spike: the answers come late for 15 seconds after the spike, so the way back
 // to normal is too long.
 func TestSpikeRun(t *testing.T) {
+	t.Parallel()
 	spike := Options{Scenario: "spike", RPS: 100, Duration: "40s", Set: []string{
 		"warmup=5s", "seed.campaigns=100", "seed.advertisers=10", "load.spike_at=10s", "load.spike_duration=5s",
 	}}
@@ -259,6 +267,7 @@ func leaky(t *testing.T) (logs map[string]string, secrets []string) {
 }
 
 func TestLeaksAreFoundAndNotPrinted(t *testing.T) {
+	t.Parallel()
 	logs, secrets := leaky(t)
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
@@ -293,6 +302,7 @@ func TestLeaksAreFoundAndNotPrinted(t *testing.T) {
 // The base and the variant alternate, a pair has one seed, and nothing of the
 // variant is left.
 func TestAB(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		s.answer = func(int, *asked) reply { return reply{delay: time.Millisecond} }
@@ -354,6 +364,7 @@ func (s *stand) gogc(run uint64) bool {
 }
 
 func TestABStops(t *testing.T) {
+	t.Parallel()
 	variant := Variant{Env: map[string]map[string]string{"bidder": {"GOGC": "400"}}, Names: []string{"env.bidder.GOGC=400"}}
 	left := func(t *testing.T, s *stand, runs string) {
 		t.Helper()
@@ -366,6 +377,7 @@ func TestABStops(t *testing.T) {
 		}
 	}
 	t.Run("interrupt", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			s, runs := newStand(t), t.TempDir()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -385,6 +397,7 @@ func TestABStops(t *testing.T) {
 		})
 	})
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			s, runs := newStand(t), t.TempDir()
 			s.failRestart = func(services []orch.Service) error {
@@ -404,6 +417,7 @@ func TestABStops(t *testing.T) {
 
 // What spoils the whole run spoils the steps that passed too.
 func TestRampOfASpoiledRun(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		s.answer = sheds(350, 10)
@@ -418,6 +432,7 @@ func TestRampOfASpoiledRun(t *testing.T) {
 
 // What stage 1 does not do is named, not counted as done.
 func TestSkippedIsNamed(t *testing.T) {
+	t.Parallel()
 	files, err := settings.Load(configs, "laptop", nil)
 	if err != nil {
 		t.Fatal(err)

@@ -26,6 +26,7 @@ func must(t *testing.T, r *Runner, o Options) *record.Record {
 }
 
 func TestGoodRun(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		rec := must(t, s.runner(runs), options())
@@ -67,6 +68,10 @@ func TestGoodRun(t *testing.T) {
 		if rec.CPUModel != "Fake CPU" || rec.Images["kafka"].Ref != "dsp-kafka:v1" || len(rec.SettingsHash) != 16 {
 			t.Errorf("%q %+v %q", rec.CPUModel, rec.Images, rec.SettingsHash)
 		}
+		if e := rec.Env; e.ControlBefore != 1000 || e.ControlAfter != 1000 || e.ControlBeforeMedian != 500 ||
+			e.ControlAfterMedian != 500 {
+			t.Error("control", e.ControlBefore, e.ControlBeforeMedian, e.ControlAfter, e.ControlAfterMedian)
+		}
 		if f := rec.Env.ForeignShare; f == nil || *f > 0.01 {
 			t.Error("foreign", f)
 		}
@@ -84,6 +89,10 @@ func TestGoodRun(t *testing.T) {
 				t.Error(err)
 			}
 		}
+		result, err := os.ReadFile(filepath.Join(runs, rec.RunID, record.ResultFile))
+		if err != nil || !strings.Contains(string(result), `"control_after_median": 500`) {
+			t.Error(err, string(result))
+		}
 		read, err := record.Read(runs, rec.RunID)
 		if err != nil || !record.Verify(read, "").Passed() {
 			t.Error(err)
@@ -92,7 +101,8 @@ func TestGoodRun(t *testing.T) {
 		if err != nil || !strings.Contains(string(report), "**Итог: ПРОЙДЕН.**") ||
 			!strings.Contains(string(report), "пропущена: проверка этапа 4") ||
 			!strings.Contains(string(report), record.Rubles(rec.Truth.SpendMicros)) ||
-			!strings.Contains(string(report), "faults.dup_share") {
+			!strings.Contains(string(report), "faults.dup_share") ||
+			!strings.Contains(string(report), "| Тот же расчёт по медиане, справочно | 500 / 500 |") {
 			t.Error(err, string(report))
 		}
 	})
@@ -101,6 +111,7 @@ func TestGoodRun(t *testing.T) {
 // Each reason alone, from one faked source: the run is invalid and fails, and
 // compare does not take it.
 func TestEveryReasonInvalidates(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		fault func(s *stand)
 		want  string
@@ -163,6 +174,7 @@ func TestEveryReasonInvalidates(t *testing.T) {
 		}, "нет своих ядер"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				s, runs := newStand(t), t.TempDir()
 				tc.fault(s)
@@ -198,6 +210,7 @@ func refused(t *testing.T, rec *record.Record, want string) {
 }
 
 func TestInterrupt(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		ctx, cancel := context.WithCancel(t.Context())
@@ -226,6 +239,7 @@ func TestInterrupt(t *testing.T) {
 }
 
 func TestFailureKeepsNoReplacement(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		broken := true
@@ -264,6 +278,7 @@ func TestFailureKeepsNoReplacement(t *testing.T) {
 }
 
 func TestVariantReachesTheServices(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		o := options("limits.p99_ms_max=20", "bidder.debug_delay_ms=0")
@@ -304,6 +319,7 @@ func TestVariantReachesTheServices(t *testing.T) {
 }
 
 func TestWrongRequestTouchesNothing(t *testing.T) {
+	t.Parallel()
 	for _, o := range []Options{
 		{Scenario: "nothing"}, {}, options("bidder.no_such_key=1"), options("nowhere.x=1"), options("load.nope=1"),
 		{Scenario: "ramp", RPS: 100},
@@ -319,6 +335,7 @@ func TestWrongRequestTouchesNothing(t *testing.T) {
 }
 
 func TestVariantParsing(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{
 		"x", "a=", "env.bidder=1", "env.redis.X=1", "env.bidder.lower=1", "env.bidder.DSP_TOKEN_KEYS=1:abc",
 		"env.lab.DSP_LAB_CLICKHOUSE_PASSWORD=hunter2", "env.bidder.DSP_LAB_RUN_ID=3", "image.kafka=1",
@@ -337,6 +354,7 @@ func TestVariantParsing(t *testing.T) {
 // The number grows past the folders that were deleted, and one folder of runs
 // takes one command at a time.
 func TestNumberAndLock(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
 		r := s.runner(runs)
@@ -383,6 +401,7 @@ func TestNumberAndLock(t *testing.T) {
 
 // A day starts at midnight.
 func TestDayStartsAtMidnight(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := newStand(t)
 		o := options()

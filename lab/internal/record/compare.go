@@ -123,7 +123,9 @@ func alike(side string, runs []*Record) error {
 		names := slices.Concat(slices.Collect(maps.Keys(first.Images)), slices.Collect(maps.Keys(r.Images)))
 		slices.Sort(names)
 		for _, name := range slices.Compact(names) {
-			if r.Images[name] != first.Images[name] {
+			// By the id alone: a tag that moved during lab ab leaves the run the
+			// same image under another reference.
+			if r.Images[name].ID != first.Images[name].ID {
 				return fmt.Errorf("compare: у прогонов %s разные образы %s: %q у %s и %q у %s",
 					side, name, first.Images[name].Ref+" "+first.Images[name].ID, first.RunID,
 					r.Images[name].Ref+" "+r.Images[name].ID, r.RunID)

@@ -37,8 +37,9 @@ const (
 	// 337 MB of heap, 383 MB of stacks (46 558 goroutines), 137 MB of kernel
 	// memory and 132 MB of sockets. With this bound the peak is to stay under
 	// about 850 MB. It is no limit of a working run, where 10 000 requests a
-	// second answered in 120 ms are about 1200 waiting: a request above it is not
-	// sent, is counted and makes the run invalid.
+	// second answered in 120 ms are about 1200 waiting. A request above it is
+	// not sent and is counted: the run is invalid when more than 1 % of the
+	// scheduled requests were not sent or were sent late.
 	maxInflight = 8_000
 	// maxAnswer is the largest body that is read.
 	maxAnswer = 64 << 10

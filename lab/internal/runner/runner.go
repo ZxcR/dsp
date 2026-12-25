@@ -80,7 +80,7 @@ type Runner struct {
 	Environ   []string
 	Orch      orch.Orchestrator
 	Host      host.Host
-	Control   func(ctx context.Context, cores []int) (float64, error)
+	Control   func(ctx context.Context, cores []int) (host.Speed, error)
 	Now       func() time.Time
 	HTTP      *http.Client
 	Exchange  string // the admin address of lab exchange
@@ -244,6 +244,11 @@ func (r *Runner) restore(ctx context.Context) (said string, err error) {
 			image := s.Before
 			if id, err := r.stand().ImageID(ctx, s.Before); s.BeforeID != "" && (err != nil || id != s.BeforeID) {
 				image = s.BeforeID
+			}
+			if _, gone := r.stand().ImageID(ctx, image); gone != nil {
+				return "", fmt.Errorf("return the services to their settings: the image %s that %s ran before run %s "+
+					"cannot be found: deploy the service anew (make deploy SVC=%s) or, if it already is as it "+
+					"should be, delete %s: %w", image, s.Name, file.Run, s.Name, path, gone)
 			}
 			back = append(back, orch.Service{Name: s.Name, Image: image})
 		}

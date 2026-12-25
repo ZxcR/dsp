@@ -95,10 +95,13 @@ type Env struct {
 	// LabBusyShare is the busiest window of the cores of lab.
 	LabBusyShare *float64 `json:"lab_busy_share,omitempty"`
 	// Control calculation before and after the load, blocks a second.
-	ControlBefore float64            `json:"control_before"`
-	ControlAfter  float64            `json:"control_after"`
-	ControlDiff   *float64           `json:"control_diff,omitempty"`
-	Services      map[string]Service `json:"services,omitempty"`
+	ControlBefore float64  `json:"control_before"`
+	ControlAfter  float64  `json:"control_after"`
+	ControlDiff   *float64 `json:"control_diff,omitempty"`
+	// The same two by the median chunk. No verdict depends on them.
+	ControlBeforeMedian float64            `json:"control_before_median"`
+	ControlAfterMedian  float64            `json:"control_after_median"`
+	Services            map[string]Service `json:"services,omitempty"`
 }
 
 // Service is what one container used.

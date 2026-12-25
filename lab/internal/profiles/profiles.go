@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -109,34 +111,46 @@ func (s *Sender) work(runID string) {
 }
 
 // profile starts the library with the labels of a run; stop sends the rest.
+//
+// The first heap profile of a new session holds all that was allocated since the
+// start of the process, the past runs included. It is taken at once and thrown
+// away: the next ones hold the difference to it. The garbage collections make
+// the heap profile of the runtime complete at both ends; they are between runs,
+// not in a measurement.
 func (s *Sender) profile(runID string) (stop func()) {
 	tags := map[string]string{"service": service, "version": s.version}
 	if runID != "" {
 		tags["run_id"] = runID
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	requests := &client{ctx: ctx, http: &http.Client{
+		Timeout:       timeout,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	requests.discard.Store(true)
 	profiler, err := pyroscope.Start(pyroscope.Config{
 		ApplicationName: service,
 		Tags:            tags,
 		ServerAddress:   s.url,
 		UploadRate:      period,
-		// A garbage collection forced for a heap profile would be in the
-		// latency that is measured.
+		// A garbage collection forced for a heap profile every period would
+		// be in the latency that is measured.
 		DisableGCRuns: true,
 		ProfileTypes:  pyroscope.DefaultProfileTypes, // CPU and heap
 		Logger:        logger{s},
-		HTTPClient: &client{ctx: ctx, http: &http.Client{
-			Timeout:       timeout,
-			Transport:     &http.Transport{DisableKeepAlives: true},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}},
+		HTTPClient:    requests,
 	})
 	if err != nil {
 		cancel()
 		s.failed("cannot start the profiler") // the error may quote the address
 		return func() {}
 	}
+	runtime.GC()
+	profiler.Flush(true) // the baseline
+	requests.discard.Store(false)
 	return func() {
+		runtime.GC()
 		timer := time.AfterFunc(stopGrace, cancel)
 		defer timer.Stop()
 		defer cancel()
@@ -160,6 +174,8 @@ func (s *Sender) failed(problem string) {
 type client struct {
 	ctx  context.Context
 	http *http.Client
+	// discard: the requests are taken for sent and go nowhere.
+	discard atomic.Bool
 }
 
 type statusError int
@@ -167,6 +183,9 @@ type statusError int
 func (e statusError) Error() string { return fmt.Sprintf("the server answered %d", int(e)) }
 
 func (c *client) Do(req *http.Request) (*http.Response, error) {
+	if c.discard.Load() {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}
 	resp, err := c.http.Do(req.WithContext(c.ctx))
 	if err != nil {
 		return nil, err

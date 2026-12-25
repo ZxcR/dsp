@@ -165,7 +165,8 @@ func (s *session) do(ctx context.Context) error {
 	s.before = &reading{at: at, host: first}
 	s.idle = s.otherGroups(containers)
 	cores := s.cores()
-	rec.Env.ControlBefore = s.control(ctx, cores)
+	before := s.control(ctx, cores)
+	rec.Env.ControlBefore, rec.Env.ControlBeforeMedian = before.Rate, before.Median
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -200,7 +201,8 @@ func (s *session) do(ctx context.Context) error {
 		s.fail("truth.auctions не прочитана: %v", err)
 	}
 	if ctx.Err() == nil {
-		rec.Env.ControlAfter = s.control(ctx, cores)
+		after := s.control(ctx, cores)
+		rec.Env.ControlAfter, rec.Env.ControlAfterMedian = after.Rate, after.Median
 	}
 	after, err := s.stand().Containers(steady)
 	if err != nil {
@@ -265,12 +267,12 @@ func (s *session) cores() []int {
 	return slices.Compact(cores)
 }
 
-func (s *session) control(ctx context.Context, cores []int) float64 {
-	rate, err := s.Control(ctx, cores)
+func (s *session) control(ctx context.Context, cores []int) host.Speed {
+	speed, err := s.Control(ctx, cores)
 	if err != nil && ctx.Err() == nil {
 		s.fail("контрольный расчёт не выполнен: %v", err)
 	}
-	return rate
+	return speed
 }
 
 func (s *session) searchLogs(ctx context.Context, since time.Time) {

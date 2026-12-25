@@ -29,11 +29,18 @@ const (
 	controlChunk = 100 // blocks, a few milliseconds of one core
 )
 
-// Control returns the speed of the cores together in blocks a second. The clock
-// is read by the cores at once.
-func Control(ctx context.Context, cores []int, now func() time.Time) (float64, error) {
+// Speed is that of the cores together, in blocks a second.
+type Speed struct {
+	Rate float64 // by the 25th percentile: the one that is judged
+	// Median is by the median chunk, for a person to compare.
+	Median float64
+}
+
+// Control measures the speed of the cores. The clock is read by the cores at
+// once.
+func Control(ctx context.Context, cores []int, now func() time.Time) (Speed, error) {
 	if len(cores) == 0 {
-		return 0, errors.New("control calculation: no cores")
+		return Speed{}, errors.New("control calculation: no cores")
 	}
 	chunks := make([][]time.Duration, len(cores))
 	failed := make([]error, len(cores))
@@ -44,25 +51,26 @@ func Control(ctx context.Context, cores []int, now func() time.Time) (float64, e
 	}
 	all.Wait()
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return Speed{}, err
 	}
 	if err := errors.Join(failed...); err != nil {
-		return 0, fmt.Errorf("control calculation: %w", err)
+		return Speed{}, fmt.Errorf("control calculation: %w", err)
 	}
 	return controlRate(chunks)
 }
 
 // controlRate turns the chunk times of each core into blocks a second.
-func controlRate(cores [][]time.Duration) (float64, error) {
-	var rate float64
+func controlRate(cores [][]time.Duration) (Speed, error) {
+	var out Speed
 	for _, chunks := range cores {
 		sorted := slices.Sorted(slices.Values(chunks))
 		if len(sorted) == 0 || sorted[len(sorted)/4] <= 0 {
-			return 0, errors.New("control calculation: the clock did not move")
+			return Speed{}, errors.New("control calculation: the clock did not move")
 		}
-		rate += controlChunk / sorted[len(sorted)/4].Seconds()
+		out.Rate += controlChunk / sorted[len(sorted)/4].Seconds()
+		out.Median += controlChunk / sorted[len(sorted)/2].Seconds()
 	}
-	return rate, nil
+	return out, nil
 }
 
 // work hashes on one core and returns the time of each chunk. Its goroutine is

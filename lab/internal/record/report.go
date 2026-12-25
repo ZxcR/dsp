@@ -190,6 +190,7 @@ func Markdown(res *Result) string {
 	line("| Занятость ядер lab, худшее окно | %s |", optional(r.Env.LabBusyShare))
 	line("| Контрольный расчёт до / после | %.0f / %.0f |", r.Env.ControlBefore, r.Env.ControlAfter)
 	line("| Расхождение расчёта | %s |", optional(r.Env.ControlDiff))
+	line("| Тот же расчёт по медиане, справочно | %.0f / %.0f |", r.Env.ControlBeforeMedian, r.Env.ControlAfterMedian)
 	if r.Trace != "" {
 		line("| Трасса бидера | `%s` |", r.Trace)
 	}

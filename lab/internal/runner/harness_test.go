@@ -67,7 +67,7 @@ type stand struct {
 	traces    int
 	deployed  map[string]deployed // what runs after a restart or a deployment
 	built     map[string]string   // references that name another image now
-	absent    string              // a reference the machine has no image of
+	absent    []string            // references the machine has no image of
 	exchanges []exchange.Request
 }
 
@@ -118,15 +118,15 @@ func newStand(t *testing.T, change ...func(*exchange.Config)) *stand {
 func (s *stand) runner(runs string) *Runner {
 	return &Runner{
 		Runs: runs, ConfigDir: configs, Profile: "laptop", Orch: s, Host: host.Host{FS: s}, Now: time.Now,
-		Control: func(context.Context, []int) (float64, error) {
+		Control: func(context.Context, []int) (host.Speed, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			v := s.control[min(s.controls, len(s.control)-1)]
 			s.controls++
 			if v < 0 {
-				return 0, fmt.Errorf("no affinity")
+				return host.Speed{}, fmt.Errorf("no affinity")
 			}
-			return v, nil
+			return host.Speed{Rate: v, Median: v / 2}, nil
 		},
 		HTTP:     &http.Client{Transport: roundTrip(s.admin)},
 		Exchange: "http://exchange:9090", Bidder: "http://bidder:9090", Log: slog.New(slog.DiscardHandler),
@@ -301,7 +301,7 @@ func imageID(ref string) string {
 func (s *stand) ImageID(_ context.Context, ref string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ref == s.absent {
+	if slices.Contains(s.absent, ref) {
 		return "", fmt.Errorf("no image %s on this machine", ref)
 	}
 	if id, ok := s.built[ref]; ok {

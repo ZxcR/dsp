@@ -61,7 +61,7 @@ func (c *cli) runner() (*runner.Runner, func()) {
 		Runs: c.runs(), ConfigDir: cmp.Or(lookup(c.environ, "DSP_CONFIG_DIR"), defaultConfigDir),
 		Profile: cmp.Or(lookup(c.environ, "DSP_PROFILE"), defaultProfile), Environ: c.environ,
 		Host: host.Host{FS: os.DirFS("/")},
-		Control: func(ctx context.Context, cores []int) (float64, error) {
+		Control: func(ctx context.Context, cores []int) (host.Speed, error) {
 			return host.Control(ctx, cores, c.now)
 		},
 		Now: c.now, HTTP: &http.Client{Transport: transport},
