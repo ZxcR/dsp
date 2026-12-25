@@ -1,0 +1,348 @@
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  152558	      7675 ns/op	    7739 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    8826	    114957 ns/op	         1.000 bids/op	       293.0 matches/op	    3437 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/badv_distinct-20         	     855	   1367271 ns/op	  711128 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/bcat-20                  	    1258	    958250 ns/op	 1575912 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20         	     904	   1341906 ns/op	  711048 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/sizes-20                 	     764	   1388158 ns/op	  292305 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/imps-20                  	     720	   1722760 ns/op	  725979 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/everything-20            	     306	   3940234 ns/op	  506766 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20              	    5500	    221612 ns/op	   23842 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20    	    3459	    367913 ns/op	  247819 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=290/badv_capitals-20         	     979	   1175158 ns/op	 1329646 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20           	    1453	    834082 ns/op	 1230986 B/op	     193 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                   	     133	   8987526 ns/op	  693600 B/op	     147 allocs/op
+BenchmarkWorstBody/matching=290/badv-20                  	    1234	    955134 ns/op	 1576074 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20             	    1123	   1092546 ns/op	   24146 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                 	     644	   1821560 ns/op	 1575932 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20   	     988	   1223866 ns/op	  247836 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                 	     654	   1904470 ns/op	 1575869 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20        	     416	   3067294 ns/op	  711207 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                  	     120	   9954518 ns/op	  696341 B/op	     146 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                	     518	   2339454 ns/op	  293693 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20        	     403	   2971855 ns/op	  711254 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20        	     558	   2071993 ns/op	 1329710 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20          	     733	   1680579 ns/op	 1231268 B/op	     192 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                 	     477	   2480836 ns/op	  728253 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20           	     219	   5438965 ns/op	  506294 B/op	    6671 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  127041	      8342 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  475462	      2735 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  263474	      4124 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	   85350	     11872 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	  103230	     12054 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   56454	     22315 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      24	  45790373 ns/op	        20.33 index-MiB	28476676 B/op	  575303 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  164454	      7289 ns/op	    7748 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    9880	    111810 ns/op	         1.000 bids/op	       293.0 matches/op	    3436 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/sizes-20         	     866	   1365063 ns/op	  292038 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/imps-20          	     694	   1735003 ns/op	  725962 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/everything-20    	     307	   3907503 ns/op	  506765 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/badv-20          	    1266	    967370 ns/op	 1576086 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20         	    3076	    362159 ns/op	  247816 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20                	    1251	    833374 ns/op	 1230938 B/op	     193 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                        	     134	   9082469 ns/op	  692182 B/op	     147 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20                   	    4820	    220969 ns/op	   23832 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv_distinct-20              	     855	   1409132 ns/op	  711119 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/badv_capitals-20              	    1038	   1145882 ns/op	 1329547 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=290/bcat-20                       	    1243	    951258 ns/op	 1576173 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20              	     903	   1354186 ns/op	  711038 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                      	     584	   1882668 ns/op	 1575891 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20             	     387	   2979904 ns/op	  711225 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                      	     628	   1803762 ns/op	 1575911 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20        	    1028	   1237012 ns/op	  247885 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20             	     386	   3037185 ns/op	  711051 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20               	     714	   1716596 ns/op	 1230913 B/op	     191 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                       	     122	   9764294 ns/op	  694091 B/op	     145 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                     	     508	   2378185 ns/op	  292679 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                      	     486	   2635021 ns/op	  728212 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20                	     217	   5473938 ns/op	  506813 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20                  	    1002	   1111341 ns/op	   24392 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20             	     576	   2025069 ns/op	 1329837 B/op	   16403 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  133452	      8617 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  440534	      2745 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  292464	      4142 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	  102915	     11420 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	   94323	     12077 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   45268	     24493 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      26	  45237678 ns/op	        20.34 index-MiB	28475061 B/op	  575301 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  153388	      7354 ns/op	    7729 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    9315	    110998 ns/op	         1.000 bids/op	       293.0 matches/op	    3435 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/sizes-20         	     828	   1392884 ns/op	  292552 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/everything-20    	     296	   3962839 ns/op	  506426 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20      	    5943	    210064 ns/op	   23846 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20         	    3567	    361370 ns/op	  247809 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=290/badv_capitals-20              	    1057	   1159257 ns/op	 1329740 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20              	     871	   1408476 ns/op	  710957 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/imps-20                       	     706	   1700472 ns/op	  725882 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/badv-20                       	    1226	    948245 ns/op	 1576108 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/badv_distinct-20              	     864	   1390566 ns/op	  711071 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/bcat-20                       	    1240	    975700 ns/op	 1576141 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20                	    1234	    845499 ns/op	 1230660 B/op	     193 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                        	     130	   9259307 ns/op	  694507 B/op	     148 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                      	     621	   1974090 ns/op	 1576010 B/op	      69 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20             	     394	   3345718 ns/op	  711235 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                     	     409	   3059301 ns/op	  293194 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20        	     903	   1343107 ns/op	  247856 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20             	     364	   3366262 ns/op	  711320 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20               	     681	   1742473 ns/op	 1231182 B/op	     192 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                       	     100	  10026835 ns/op	  694872 B/op	     146 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                      	     474	   2595187 ns/op	  727712 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20                	     220	   5376857 ns/op	  506774 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20                  	    1093	   1087975 ns/op	   24150 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                      	     691	   1916120 ns/op	 1575761 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20             	     540	   2131468 ns/op	 1329638 B/op	   16403 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  135309	      8514 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  457201	      2858 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  279189	      4409 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	   93823	     12950 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	   84924	     14029 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   45392	     26811 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      24	  47430681 ns/op	        20.33 index-MiB	28475281 B/op	  575301 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  152902	      7441 ns/op	    7734 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    9835	    114065 ns/op	         1.000 bids/op	       293.0 matches/op	    3435 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/sizes-20         	     856	   1415988 ns/op	  292677 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/badv-20          	    1299	    941137 ns/op	 1575961 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20 	     913	   1351497 ns/op	  711105 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/imps-20          	     696	   1774540 ns/op	  726273 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/everything-20    	     278	   4032181 ns/op	  506770 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20      	    5784	    220348 ns/op	   23853 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20         	    3363	    357997 ns/op	  247838 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=290/badv_distinct-20              	     882	   1386343 ns/op	  711138 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/badv_capitals-20              	     985	   1182746 ns/op	 1329686 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=290/bcat-20                       	    1195	    983512 ns/op	 1576052 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20                	    1336	    849100 ns/op	 1230944 B/op	     193 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                        	     130	   9111923 ns/op	  693358 B/op	     147 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20                  	    1044	   1113752 ns/op	   24163 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20        	     994	   1234404 ns/op	  247890 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                      	     643	   1899805 ns/op	 1575898 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20             	     403	   2978511 ns/op	  711150 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20               	     672	   1677555 ns/op	 1230855 B/op	     191 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                       	     100	  10242205 ns/op	  694502 B/op	     145 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                     	     504	   2407965 ns/op	  292570 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                      	     475	   2538021 ns/op	  727191 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                      	     638	   1781299 ns/op	 1575962 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20             	     400	   3047231 ns/op	  711267 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20             	     586	   2133454 ns/op	 1329666 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20                	     223	   5359999 ns/op	  506811 B/op	    6671 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  140572	      8340 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  475152	      2719 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  285472	      4263 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	   97633	     11830 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	   94764	     11804 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   55738	     22285 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      25	  46468651 ns/op	        20.33 index-MiB	28476402 B/op	  575302 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  142018	      7486 ns/op	    7751 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    9790	    111896 ns/op	         1.000 bids/op	       293.0 matches/op	    3436 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/badv_capitals-20         	     960	   1183241 ns/op	 1329642 B/op	   16404 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20         	     910	   1339833 ns/op	  710998 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20           	    1357	    856526 ns/op	 1230862 B/op	     194 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                   	     130	   9068994 ns/op	  693748 B/op	     147 allocs/op
+BenchmarkWorstBody/matching=290/badv_distinct-20         	     841	   1396233 ns/op	  711095 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/bcat-20                  	    1046	    980219 ns/op	 1576152 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/sizes-20                 	     848	   1388142 ns/op	  292459 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/imps-20                  	     667	   1752436 ns/op	  725959 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/everything-20            	     302	   3885648 ns/op	  506732 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20              	    5821	    214663 ns/op	   23838 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv-20                  	    1182	    952993 ns/op	 1576026 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20    	    3328	    363832 ns/op	  247864 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                 	     654	   1848678 ns/op	 1575898 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20          	     710	   1702638 ns/op	 1231513 B/op	     192 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                  	     121	   9900039 ns/op	  694292 B/op	     146 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                 	     423	   2615231 ns/op	  728213 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20             	    1173	   1061000 ns/op	   24131 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20   	     976	   1219264 ns/op	  247772 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20        	     403	   2992917 ns/op	  711104 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20        	     568	   2058608 ns/op	 1329665 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20        	     416	   2927137 ns/op	  711193 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                	     507	   2365632 ns/op	  293361 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20           	     210	   5506405 ns/op	  506343 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                 	     662	   1833083 ns/op	 1575982 B/op	      68 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  142134	      8393 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  453326	      2731 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  275215	      4173 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	  102632	     11962 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	  103777	     11594 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   55502	     22467 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      24	  49267222 ns/op	        20.33 index-MiB	28475079 B/op	  575301 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/lab/internal/exchange
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkRequest-20    	  149824	      7493 ns/op	    7753 B/op	      58 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/engine
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkHandle-20    	    9781	    114547 ns/op	         1.000 bids/op	       293.0 matches/op	    3435 B/op	      26 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/httpapi
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkWorstBody/matching=290/bcat-20         	    1118	    965834 ns/op	 1575979 B/op	      69 allocs/op
+BenchmarkWorstBody/matching=290/sizes-20        	     926	   1378061 ns/op	  292609 B/op	     219 allocs/op
+BenchmarkWorstBody/matching=290/ordinary-20     	    5870	    220736 ns/op	   23900 B/op	     128 allocs/op
+BenchmarkWorstBody/matching=290/badv-20         	    1200	    946755 ns/op	 1576070 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=290/badv_of_near_names-20         	    3414	    358723 ns/op	  247832 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=290/bcat_distinct-20              	     916	   1348894 ns/op	  711037 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/long_domain-20                	    1368	    860165 ns/op	 1231301 B/op	     194 allocs/op
+BenchmarkWorstBody/matching=290/cat-20                        	     134	   8868943 ns/op	  693115 B/op	     147 allocs/op
+BenchmarkWorstBody/matching=290/imps-20                       	     702	   1742370 ns/op	  726410 B/op	   12024 allocs/op
+BenchmarkWorstBody/matching=290/everything-20                 	     306	   3900101 ns/op	  506806 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=290/badv_distinct-20              	     829	   1420978 ns/op	  711131 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=290/badv_capitals-20              	     920	   1172552 ns/op	 1329707 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=2000/everything-20                	     217	   5356747 ns/op	  506772 B/op	    6671 allocs/op
+BenchmarkWorstBody/matching=2000/badv_distinct-20             	     400	   3030936 ns/op	  711240 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/badv_capitals-20             	     535	   2071544 ns/op	 1329715 B/op	   16403 allocs/op
+BenchmarkWorstBody/matching=2000/bcat-20                      	     604	   1938471 ns/op	 1575956 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/long_domain-20               	     712	   1657828 ns/op	 1231144 B/op	     192 allocs/op
+BenchmarkWorstBody/matching=2000/sizes-20                     	     514	   2361770 ns/op	  292641 B/op	     217 allocs/op
+BenchmarkWorstBody/matching=2000/imps-20                      	     487	   2558189 ns/op	  728414 B/op	   12023 allocs/op
+BenchmarkWorstBody/matching=2000/ordinary-20                  	    1086	   1110645 ns/op	   24156 B/op	     126 allocs/op
+BenchmarkWorstBody/matching=2000/badv-20                      	     632	   1832788 ns/op	 1576025 B/op	      68 allocs/op
+BenchmarkWorstBody/matching=2000/badv_of_near_names-20        	    1003	   1218334 ns/op	  247877 B/op	      64 allocs/op
+BenchmarkWorstBody/matching=2000/bcat_distinct-20             	     406	   3041748 ns/op	  711206 B/op	    9561 allocs/op
+BenchmarkWorstBody/matching=2000/cat-20                       	     121	   9999424 ns/op	  695447 B/op	     146 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/openrtb
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkParse-20    	  141382	      8546 ns/op	    1426 B/op	      22 allocs/op
+BenchmarkBuild-20    	  445603	      2692 ns/op	    2828 B/op	      20 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: dsp-lab/services/bidder/internal/targeting
+cpu: 12th Gen Intel(R) Core(TM) i9-12900H
+BenchmarkSearch/segments=0/match-20         	  239924	      4208 ns/op	       249.4 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=0/match+domains-20 	  100767	     12031 ns/op	       181.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match-20        	   88129	     11783 ns/op	       302.6 matches/op	       0 B/op	       0 allocs/op
+BenchmarkSearch/segments=60/match+domains-20         	   48777	     23228 ns/op	       219.8 matches/op	       0 B/op	       0 allocs/op
+BenchmarkBuild-20                                    	      26	  45001656 ns/op	        20.34 index-MiB	28476127 B/op	  575302 allocs/op
+PASS
