@@ -226,7 +226,16 @@ func TestBenchRun(t *testing.T) {
 		}
 	}
 
-	out, code := run(machine(t, 0, 1), "SAVE=1")
+	// A package whose tests do not start is not left out in silence.
+	out, code := run(machine(t, 0, 1), "SAVE=1", "BENCH_TEST_BROKEN=1")
+	if code == 0 || !strings.Contains(out, "bench/two do not start") {
+		t.Errorf("broken tests: code %d: %s", code, out)
+	}
+	if _, err := os.Stat(baseline); err == nil {
+		t.Fatal("a baseline without a package was written")
+	}
+
+	out, code = run(machine(t, 0, 1), "SAVE=1")
 	if code != 0 {
 		t.Fatalf("save: code %d: %s", code, out)
 	}

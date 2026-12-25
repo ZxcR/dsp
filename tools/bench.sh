@@ -117,7 +117,10 @@ if [ -z "$new" ]; then
 		[ -n "$pkg" ] || continue
 		n=$((n + 1))
 		go test -c -o "$tmp/$n.test" "$pkg"
-		if "$tmp/$n.test" -test.list '^Benchmark' | grep -q '^Benchmark'; then
+		# Tests that do not start are an error, not a package without benchmarks.
+		(cd "$dir" && exec "$tmp/$n.test" -test.list '^Benchmark') >"$tmp/list" 2>&1 </dev/null ||
+			{ echo "FAIL the tests of $pkg do not start:"; cat "$tmp/list"; exit 1; } >&2
+		if grep -q '^Benchmark' "$tmp/list"; then
 			echo "$n $dir" >>"$tmp/benchmarked"
 		fi
 	done <"$tmp/packages"
