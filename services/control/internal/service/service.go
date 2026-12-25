@@ -49,8 +49,11 @@ func check(cfg *config.Config) error {
 		return errors.New("control.http_addr is not set")
 	case c.MaxBodyBytes < 1 || c.MaxUploadBytes < 1:
 		return errors.New("control.max_body_bytes and max_upload_bytes: want 1 or more")
-	case c.PageSize < 1 || c.ImportBatch < 1 || c.DrainS < 1:
-		return errors.New("control.page_size, import_batch and drain_s: want 1 or more")
+	case c.PageSize < 1 || c.ImportBatch < 1:
+		return errors.New("control.page_size and import_batch: want 1 or more")
+	// A stop must outlast a client that has gone silent.
+	case time.Duration(c.DrainS)*time.Second <= api.IOTimeout:
+		return fmt.Errorf("control.drain_s: want more than %d", api.IOTimeout/time.Second)
 	}
 	if key := cfg.Secrets.ControlAdminKey.Reveal(); key != "" && len(key) < minAdminKey {
 		return fmt.Errorf("DSP_CONTROL_ADMIN_KEY: want at least %d characters", minAdminKey)
@@ -150,9 +153,12 @@ func newServer(h http.Handler, errs *obs.Throttle) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
-		MaxHeaderBytes:    maxHeaderBytes,
-		ErrorLog:          log.New(serverErrors{errs}, "", 0),
+		// For every request, also one that is refused without reading its body.
+		// An upload moves it on itself.
+		ReadTimeout:    api.IOTimeout,
+		IdleTimeout:    idleTimeout,
+		MaxHeaderBytes: maxHeaderBytes,
+		ErrorLog:       log.New(serverErrors{errs}, "", 0),
 	}
 }
 

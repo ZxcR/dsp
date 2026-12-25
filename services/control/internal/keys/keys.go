@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -61,7 +60,7 @@ WHERE key_sha256 = $1 AND revoked_at IS NULL`, Hash(key)).Scan(&p.KeyID, &p.Role
 		return Principal{}, ErrUnknown
 	}
 	if err != nil {
-		return Principal{}, fmt.Errorf("read api_key: %w", err)
+		return Principal{}, db.Step("read api_key", err)
 	}
 	return p, nil
 }
@@ -75,7 +74,7 @@ func SetAdmin(ctx context.Context, pool *pgxpool.Pool, key string) error {
 	}
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", adminLock); err != nil {
-			return fmt.Errorf("lock: %w", err)
+			return db.Step("lock", err)
 		}
 		if err := revoke(ctx, tx, `role = 'admin' AND key_sha256 IS DISTINCT FROM $1`, hash); err != nil &&
 			!errors.Is(err, ErrUnknown) {
@@ -92,7 +91,7 @@ WHERE api_key.role = 'admin' AND api_key.revoked_at IS NOT NULL RETURNING id`, h
 			return nil // already in force
 		}
 		if err != nil {
-			return fmt.Errorf("write api_key: %w", err)
+			return db.Step("write api_key", err)
 		}
 		return journal.Audit(ctx, tx, journal.Entry{Action: "create", Entity: "api_key", EntityID: int64(id)})
 	})
@@ -107,14 +106,14 @@ func Create(ctx context.Context, pool *pgxpool.Pool, advertiserID int32) (key st
 		var found bool
 		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM advertiser WHERE id = $1)", advertiserID).
 			Scan(&found); err != nil {
-			return fmt.Errorf("read advertiser: %w", err)
+			return db.Step("read advertiser", err)
 		}
 		if !found {
 			return ErrNoAdvertiser
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO api_key (advertiser_id, role, key_sha256)
 VALUES ($1, 'advertiser', $2) RETURNING id`, advertiserID, Hash(key)).Scan(&id); err != nil {
-			return fmt.Errorf("write api_key: %w", err)
+			return db.Step("write api_key", err)
 		}
 		return journal.Audit(ctx, tx, journal.Entry{Action: "create", Entity: "api_key", EntityID: int64(id)})
 	})
@@ -142,11 +141,11 @@ func revoke(ctx context.Context, tx pgx.Tx, where string, arg any) error {
 	rows, err := tx.Query(ctx, "UPDATE api_key SET revoked_at = now() WHERE revoked_at IS NULL AND "+where+
 		" RETURNING id", arg)
 	if err != nil {
-		return fmt.Errorf("write api_key: %w", err)
+		return db.Step("write api_key", err)
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[int32])
 	if err != nil {
-		return fmt.Errorf("write api_key: %w", err)
+		return db.Step("write api_key", err)
 	}
 	for _, id := range ids {
 		if err := journal.Audit(ctx, tx, journal.Entry{Action: "revoke", Entity: "api_key", EntityID: int64(id)}); err != nil {

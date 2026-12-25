@@ -144,7 +144,11 @@ func (a *api) change(c *call, id int32, action string,
 			result = rec
 			return nil // nothing to tell anyone
 		}
-		if err := catalog.Update(c.ctx, tx, &rec.Campaign); err != nil {
+		err = catalog.Update(c.ctx, tx, &rec.Campaign)
+		if errors.Is(err, catalog.ErrStale) {
+			return stale
+		}
+		if err != nil {
 			return err
 		}
 		if result, err = catalog.Get(c.ctx, tx, id); err != nil {
@@ -205,10 +209,15 @@ func (a *api) patchCampaign(c *call) error {
 		if err := decode(data, &patch); err != nil {
 			return false, err
 		}
-		if err := a.check(c, tx, rec.AdvertiserID, &patch.Fields); err != nil {
-			return false, err
+		_, archive := present["status"]
+		// A campaign that no longer passes the checks, say of an exchange that
+		// was removed, can still be archived: nothing else of it is changed.
+		if !archive || len(present) > 1 {
+			if err := a.check(c, tx, rec.AdvertiserID, &patch.Fields); err != nil {
+				return false, err
+			}
 		}
-		if _, ok := present["status"]; ok {
+		if archive {
 			if patch.Status == nil || *patch.Status != catalog.Archived {
 				return false, unprocessable("status: only archived can be set here, see pause and resume")
 			}

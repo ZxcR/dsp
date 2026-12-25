@@ -26,6 +26,8 @@ type advertiserRequest struct {
 	Currency string `json:"currency"` // empty: the default of the database
 }
 
+const unknownCurrency = "currency: the exchanges do not trade in it"
+
 const selectAdvertiser = "SELECT id, name, timezone, currency, status FROM advertiser WHERE id = $1"
 
 func (a *api) createAdvertiser(c *call) error {
@@ -40,6 +42,11 @@ func (a *api) createAdvertiser(c *call) error {
 		if err := catalog.CheckTimezone(req.Timezone); err != nil {
 			return asProblem(err)
 		}
+	}
+	// Before the column char(3) sees it: it refuses a long text with an error of
+	// its own and cuts trailing spaces.
+	if req.Currency != "" && !a.knownCurrency(req.Currency) {
+		return unprocessable(unknownCurrency)
 	}
 	var got Advertiser
 	err := a.tx(c, func(tx pgx.Tx) error {
@@ -59,7 +66,7 @@ func (a *api) createAdvertiser(c *call) error {
 		}
 		// Money of the campaigns goes to the exchanges as it is.
 		if !a.knownCurrency(got.Currency) {
-			return unprocessable("currency: the exchanges do not trade in it")
+			return unprocessable(unknownCurrency)
 		}
 		after, err := json.Marshal(&got)
 		if err != nil {

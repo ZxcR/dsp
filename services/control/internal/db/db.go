@@ -3,10 +3,13 @@ package db
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/puddle/v2"
 
 	"dsp-lab/platform/config"
 )
@@ -65,47 +69,78 @@ func Open(ctx context.Context, cfg config.Postgres, password config.Secret) (*pg
 	return pgxpool.NewWithConfig(ctx, c)
 }
 
-// Unavailable reports that err is a fault that a later attempt may not meet: the
-// database is down, out of resources, restarting or has refused a transaction
-// for the sake of another one. It says nothing about errors of files.
+// Unavailable reports that the database cannot be reached or did not answer in
+// time: a later attempt may succeed. Everything else, a damaged row, a mistake
+// of the code or a fault of the file storage, is not that.
 func Unavailable(err error) bool {
-	var path *fs.PathError
-	if errors.As(err, &path) {
-		return false
-	}
 	var pg *pgconn.PgError
-	if !errors.As(err, &pg) || len(pg.Code) < 2 {
-		return true // no answer of the server: the network or a deadline
-	}
-	switch pg.Code[:2] {
-	case "08", "40", "53", "57", "58":
+	var connect *pgconn.ConnectError
+	var network *net.OpError
+	switch {
+	case errors.As(err, &connect):
 		return true
+	case errors.As(err, &pg):
+		// Connection, resources, the server is stopping or canceled the query.
+		return strings.HasPrefix(pg.Code, "08") || strings.HasPrefix(pg.Code, "53") || strings.HasPrefix(pg.Code, "57")
 	}
-	return false
+	// Not the interface net.Error: the error numbers of files satisfy it too.
+	return errors.As(err, &network) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, puddle.ErrClosedPool) || pgconn.SafeToRetry(err) || pgconn.Timeout(err)
 }
 
+type step struct {
+	name string
+	err  error
+}
+
+func (s *step) Error() string { return s.name + ": " + s.err.Error() }
+func (s *step) Unwrap() error { return s.err }
+
+// Step names what was being done when err happened. The name is a constant of
+// the code: unlike the text of err it goes to the log.
+func Step(name string, err error) error { return &step{name, err} }
+
 // Cause describes err for the log. The texts of errors may quote the values of a
-// query, which must not be logged (TZ 4, I9), so only the kind is kept.
+// query, which must not be logged (TZ 4, I9): only the steps and the kind are
+// kept.
 func Cause(err error) string {
+	var parts []string
+	last := err
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if s, ok := e.(*step); ok {
+			parts = append(parts, s.name)
+		}
+		last = e
+	}
+	return strings.Join(append(parts, kind(err, last)), ": ")
+}
+
+func kind(err, last error) string {
 	var pg *pgconn.PgError
 	var path *fs.PathError
-	var network net.Error
+	var link *os.LinkError
+	var network *net.OpError
 	var connect *pgconn.ConnectError
+	var column pgx.ScanArgError
+	var value *json.SemanticError
 	switch {
 	case errors.As(err, &pg):
 		return strings.TrimSpace(fmt.Sprintf("postgres %s %s %s", pg.Code, pg.TableName, pg.ConstraintName))
 	case errors.As(err, &path):
 		return "files: " + path.Op + ": " + path.Err.Error()
+	case errors.As(err, &link):
+		return "files: " + link.Op + ": " + link.Err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.As(err, &connect), errors.As(err, &network):
 		return "database unreachable"
+	case errors.As(err, &column):
+		return "cannot read the column " + column.FieldName
+	case errors.As(err, &value):
+		return "wrong JSON at " + strconv.Quote(string(value.JSONPointer))
 	}
-	// The type of the first error of the chain.
-	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
-		err = inner
-	}
-	return fmt.Sprintf("%T", err)
+	return fmt.Sprintf("%T", last)
 }

@@ -16,6 +16,12 @@ import (
 const (
 	// MaxBudgetMicros is what lab sets when a budget does not limit (TZ 7.3).
 	MaxBudgetMicros = 1_000_000_000_000_000
+	// MaxPriceMicros bounds goal_price_micros and max_bid_micros.
+	MaxPriceMicros = MaxBudgetMicros
+	// MaxCreatives of one campaign and maxCategories of one creative keep the
+	// message of a campaign below what Kafka takes.
+	MaxCreatives  = 100
+	maxCategories = 20
 
 	maxNameRunes   = 200
 	maxURLBytes    = 2048
@@ -107,11 +113,11 @@ func (f *Fields) Validate(exchanges []uint32) error {
 	if _, ok := goals[f.Goal]; !ok {
 		return invalid("goal", "want cpm, cpc or cpa")
 	}
-	if f.GoalPriceMicros <= 0 {
-		return invalid("goal_price_micros", "want above 0")
+	if f.GoalPriceMicros <= 0 || f.GoalPriceMicros > MaxPriceMicros {
+		return invalid("goal_price_micros", "want from 1 to %d", int64(MaxPriceMicros))
 	}
-	if f.MaxBidMicros <= 0 {
-		return invalid("max_bid_micros", "want above 0")
+	if f.MaxBidMicros <= 0 || f.MaxBidMicros > MaxPriceMicros {
+		return invalid("max_bid_micros", "want from 1 to %d", int64(MaxPriceMicros))
 	}
 	if f.DailyBudgetMicros <= 0 || f.DailyBudgetMicros > MaxBudgetMicros {
 		return invalid("daily_budget_micros", "want from 1 to %d", int64(MaxBudgetMicros))
@@ -204,6 +210,9 @@ func (c *CreativeFields) Validate() error {
 	}
 	if !isDomain(c.ADomain) {
 		return invalid("adomain", "want a domain name")
+	}
+	if len(c.IABCategories) > maxCategories {
+		return invalid("iab_categories", "want at most %d", maxCategories)
 	}
 	if slices.ContainsFunc(c.IABCategories, func(s string) bool { return !categoryForm.MatchString(s) }) {
 		return invalid("iab_categories", "want IAB<n> or IAB<n>-<m>")

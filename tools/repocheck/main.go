@@ -34,6 +34,7 @@ var moneyPackages = []string{
 	"./platform/money/...", "./platform/token/...", "./services/budgeter/...", "./services/billing/...",
 	"./services/bidder/internal/openrtb/...", "./services/bidder/internal/engine/...",
 	"./services/bidder/internal/lease/...",
+	"./services/control/internal/catalog/...", "./services/control/internal/journal/...",
 	"./lab/internal/answer/...", "./lab/internal/auction/...",
 }
 

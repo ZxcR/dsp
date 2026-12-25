@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -29,9 +30,10 @@ const (
 	// dbTimeout bounds the queries of one request: a database that hangs gives
 	// 503, not a request without an end.
 	dbTimeout = 10 * time.Second
-	// ioTimeout is how long a client may stall the reading of a body or the
-	// writing of an answer.
-	ioTimeout = 10 * time.Second
+	// IOTimeout is how long a client may take to send a request or to take an
+	// answer. It is the ReadTimeout of the server too, so that it holds for the
+	// requests that are refused before their body is read.
+	IOTimeout = 10 * time.Second
 )
 
 // Options are what the API works with.
@@ -179,6 +181,7 @@ type call struct {
 	w         http.ResponseWriter
 	r         *http.Request
 	ctx       context.Context // for the database, with dbTimeout
+	cancel    context.CancelFunc
 	who       keys.Principal
 	route     route
 	status    int
@@ -188,10 +191,10 @@ type call struct {
 func (a *api) operation(pattern string, rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := a.Now()
-		ctx, cancel := context.WithTimeout(r.Context(), dbTimeout)
-		defer cancel()
-		c := &call{w: w, r: r, ctx: ctx, route: rt}
+		c := &call{w: w, r: r, route: rt, cancel: func() {}}
+		c.newDeadline()
 		defer func() {
+			c.cancel()
 			if v := recover(); v != nil {
 				if v == http.ErrAbortHandler {
 					panic(v)
@@ -208,6 +211,13 @@ func (a *api) operation(pattern string, rt route) http.Handler {
 			a.fail(c, pattern, err)
 		}
 	})
+}
+
+// newDeadline gives the queries that follow dbTimeout from now: the time a
+// client took to send its body is not theirs.
+func (c *call) newDeadline() {
+	c.cancel()
+	c.ctx, c.cancel = context.WithTimeout(c.r.Context(), dbTimeout)
 }
 
 func (a *api) serve(c *call) error {
@@ -294,7 +304,7 @@ func (a *api) write(w http.ResponseWriter, status int, contentType string, body 
 		a.Errors.Error("cannot encode an answer")
 		status, data = http.StatusInternalServerError, nil
 	}
-	_ = http.NewResponseController(w).SetWriteDeadline(a.Now().Add(ioTimeout)) // not for a test recorder
+	_ = http.NewResponseController(w).SetWriteDeadline(a.Now().Add(IOTimeout)) // not for a test recorder
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -318,10 +328,12 @@ func (c *call) checkVersion(version int64) error {
 	}
 	got, err := strconv.ParseInt(text, 10, 64)
 	if len(values) != 1 || err != nil || got != version {
-		return &Problem{Status: http.StatusPreconditionFailed, Detail: "the version has changed: read the campaign again"}
+		return stale
 	}
 	return nil
 }
+
+var stale = &Problem{Status: http.StatusPreconditionFailed, Detail: "the version has changed: read the campaign again"}
 
 // id is the number in the path. A text that cannot be a number names no object.
 func (c *call) id() (int32, error) {
@@ -343,9 +355,11 @@ func parseID(text string) (int32, error) {
 // body reads the whole body, which is a JSON object.
 func (a *api) body(c *call) ([]byte, error) {
 	control := http.NewResponseController(c.w)
-	_ = control.SetReadDeadline(a.Now().Add(ioTimeout)) // not for a test recorder
+	_ = control.SetReadDeadline(a.Now().Add(IOTimeout)) // not for a test recorder
 	data, err := io.ReadAll(http.MaxBytesReader(c.w, c.r.Body, a.MaxBodyBytes))
-	_ = control.SetReadDeadline(time.Time{})
+	// The deadline is not lifted after an error: the server then reads what is
+	// left of the body, and must not wait for it. After the end of a body the
+	// server lifts it itself.
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
@@ -355,6 +369,7 @@ func (a *api) body(c *call) ([]byte, error) {
 	case !strings.HasPrefix(strings.TrimLeft(string(data), " \t\r\n"), "{"):
 		return nil, badRequest("want a JSON object")
 	}
+	c.newDeadline()
 	return data, nil
 }
 
@@ -363,7 +378,7 @@ func (a *api) body(c *call) ([]byte, error) {
 func decode(data []byte, into any) error {
 	err := json.Unmarshal(data, into, json.RejectUnknownMembers(true))
 	if err == nil {
-		return nil
+		return checkNulls(data)
 	}
 	var semantic *json.SemanticError
 	var syntactic *jsontext.SyntacticError
@@ -376,6 +391,30 @@ func decode(data []byte, into any) error {
 		return badRequest("repeated field " + strconv.Quote(string(syntactic.JSONPointer)))
 	}
 	return badRequest("the body is not JSON")
+}
+
+// nullable are the fields that null clears. No other request has these names.
+var nullable = []string{"/total_budget_micros", "/ends_at", "/freq_count", "/freq_hours"}
+
+// checkNulls refuses null anywhere else: the decoder would turn it into the
+// zero value, and that into a default or into "no restriction". data is JSON.
+func checkNulls(data []byte) error {
+	d := jsontext.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := d.ReadToken()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return badRequest("the body is not JSON")
+		}
+		if token.Kind() != 'n' {
+			continue
+		}
+		if at := string(d.StackPointer()); !slices.Contains(nullable, at) {
+			return unprocessable(strconv.Quote(at) + " cannot be null")
+		}
+	}
 }
 
 func (a *api) read(c *call, into any) error {

@@ -3,13 +3,16 @@ package api_test
 import (
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	dto "github.com/prometheus/client_model/go"
 
 	"dsp-lab/services/control/internal/api"
@@ -490,6 +493,188 @@ func TestConcurrentChanges(t *testing.T) {
 			t.Fatalf("round %d: version %d, want %d", round, got.Version, version)
 		}
 	}
+}
+
+// A change made at once with another one of the same version does not undo it:
+// the loser gets 412, repeats its change and both are there.
+func TestNoLostUpdate(t *testing.T) {
+	s := newStand(t)
+	c := s.campaign(s.advertiser("UTC").ID)
+	version := c.Version
+	for round := range 15 {
+		c = ok[catalog.Campaign](s, 200, adminKey, "POST", campaignPath(c.ID)+"/resume", tag(version), "")
+		budget, name := int64(1000+round), fmt.Sprintf("name %d", round)
+		changes := []struct {
+			method, path, body string
+			done               func(catalog.Campaign) bool
+		}{
+			{"PATCH", campaignPath(c.ID), fmt.Sprintf(`{"daily_budget_micros":%d}`, budget),
+				func(c catalog.Campaign) bool { return c.DailyBudgetMicros == budget }},
+			{"PATCH", campaignPath(c.ID), fmt.Sprintf(`{"name":%q}`, name),
+				func(c catalog.Campaign) bool { return c.Name == name }},
+			{"POST", campaignPath(c.ID) + "/pause", "",
+				func(c catalog.Campaign) bool { return c.Status == "paused" }},
+		}
+		start := make(chan struct{})
+		statuses := make([]int, len(changes))
+		var wg sync.WaitGroup
+		for i, ch := range changes {
+			wg.Go(func() {
+				<-start
+				statuses[i] = s.do(adminKey, ch.method, ch.path, tag(c.Version), ch.body).status
+			})
+		}
+		close(start)
+		wg.Wait()
+		now := s.get(c.ID)
+		if now.Version != c.Version+1 {
+			t.Fatalf("round %d: version %d after %d: %v", round, now.Version, c.Version, statuses)
+		}
+		for i, ch := range changes {
+			if ch.done(now) != (statuses[i] == 200) || (statuses[i] != 200 && statuses[i] != 412) {
+				t.Fatalf("round %d: statuses %v, campaign %+v", round, statuses, now)
+			}
+		}
+		for i, ch := range changes {
+			if statuses[i] == 412 {
+				now = ok[catalog.Campaign](s, 200, adminKey, ch.method, ch.path, tag(now.Version), ch.body)
+			}
+		}
+		for i, ch := range changes {
+			if !ch.done(now) {
+				t.Fatalf("round %d: change %d is undone: %+v", round, i, now)
+			}
+		}
+		version = now.Version
+	}
+	s.checkOutbox(c.ID)
+	// Each record of the audit starts from where the one before it ended.
+	if n := s.count(`SELECT count(*) FROM (SELECT before, lag(after) OVER (PARTITION BY entity_id ORDER BY id) AS earlier
+FROM audit_log WHERE entity = 'campaign') x WHERE before IS DISTINCT FROM earlier`); n != 0 {
+		t.Errorf("%d records of audit_log do not follow the earlier ones", n)
+	}
+}
+
+// The second guard behind the lock.
+func TestUpdateOfAnEarlierVersion(t *testing.T) {
+	s := newStand(t)
+	c := s.campaign(s.advertiser("UTC").ID)
+	ok[catalog.Campaign](s, 200, adminKey, "PATCH", campaignPath(c.ID), tag(1), `{"name":"newer"}`)
+	c.Name = "older"
+	err := pgx.BeginFunc(t.Context(), s.pool, func(tx pgx.Tx) error { return catalog.Update(t.Context(), tx, &c) })
+	if !errors.Is(err, catalog.ErrStale) || s.get(c.ID).Name != "newer" {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestCreativeLimit(t *testing.T) {
+	s := newStand(t)
+	c := s.campaign(s.advertiser("UTC").ID)
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO creative (campaign_id, width, height, image_url, landing_url, adomain)
+SELECT $1, 1, 1, 'https://a.example', 'https://a.example', 'a.example' FROM generate_series(1, 99)`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	ok[catalog.Creative](s, 201, adminKey, "POST", campaignPath(c.ID)+"/creatives", tag(1), creativeJSON)
+	if got := s.do(adminKey, "POST", campaignPath(c.ID)+"/creatives", tag(2), creativeJSON); got.status != 422 {
+		t.Errorf("the 101st creative: %d %s", got.status, got.body)
+	}
+	if n := s.count("SELECT count(*) FROM creative"); n != 100 || s.get(c.ID).Version != 2 {
+		t.Errorf("%d creatives", n)
+	}
+}
+
+func TestNullAndCurrency(t *testing.T) {
+	s := newStand(t)
+	adv := s.advertiser("UTC")
+	c := s.campaign(adv.ID)
+	advertisers := s.count("SELECT count(*) FROM advertiser")
+	create := func(field string) string { return strings.Replace(campaignJSON(adv.ID), "{", "{"+field+",", 1) }
+	creative := func(field string) string { return strings.Replace(creativeJSON, "{", "{"+field+",", 1) }
+	segment := fmt.Sprintf(`{"advertiser_id":%d,"name":"n","source":"pixel","ttl_days":null}`, adv.ID)
+	campaigns, creatives := "/v1/campaigns", campaignPath(c.ID)+"/creatives"
+	for _, tt := range []struct{ method, path, body string }{
+		{"POST", campaigns, create(`"pacing":null`)},
+		{"POST", campaigns, create(`"targeting":null`)},
+		{"POST", campaigns, create(`"targeting":{"regions":null}`)},
+		{"POST", campaigns, create(`"targeting":{"regions":[null]}`)},
+		{"POST", campaigns, create(`"targeting":{"hours":[1,null]}`)},
+		{"POST", campaigns, create(`"targeting":{"device_types":[null]}`)},
+		{"POST", campaigns, create(`"targeting":{"segments_any":[null]}`)},
+		{"PATCH", campaignPath(c.ID), `{"pacing":null}`},
+		{"PATCH", campaignPath(c.ID), `{"targeting":null}`},
+		{"PATCH", campaignPath(c.ID), `{"targeting":{"hours":[null]}}`},
+		{"POST", creatives, creative(`"erid":null`)},
+		{"POST", creatives, creative(`"iab_categories":null`)},
+		{"POST", creatives, creative(`"iab_categories":[null]`)},
+		{"POST", "/v1/segments", segment},
+		{"POST", "/v1/advertisers", `{"name":"a","timezone":null}`},
+		{"POST", "/v1/advertisers", `{"name":"a","currency":null}`},
+		{"POST", "/v1/advertisers", `{"name":"a","currency":"RUBLES"}`},
+		{"POST", "/v1/advertisers", `{"name":"a","currency":"RUB "}`},
+		{"POST", "/v1/advertisers", `{"name":"a","currency":"rub"}`},
+		{"POST", "/v1/advertisers", `{"name":"a","currency":"USD"}`},
+	} {
+		if got := s.do(adminKey, tt.method, tt.path, tag(1), tt.body); got.status != 422 {
+			t.Errorf("%s %s %s: %d %s", tt.method, tt.path, tt.body, got.status, got.body)
+		}
+	}
+	if s.count("SELECT count(*) FROM campaign") != 1 || s.get(c.ID).Version != 1 ||
+		s.count("SELECT count(*) FROM advertiser") != advertisers || s.count("SELECT count(*) FROM segment") != 0 {
+		t.Error("a refused request has written something")
+	}
+	ok[api.Advertiser](s, 201, adminKey, "POST", "/v1/advertisers", "", `{"name":"a","currency":"RUB"}`)
+}
+
+// A campaign that the checks no longer pass, here of an exchange that was
+// removed and with a price saved before its limit, can still be stopped.
+func TestStopOfACampaignThatNoLongerPasses(t *testing.T) {
+	s := newStand(t)
+	c := s.campaign(s.advertiser("UTC").ID)
+	ok[catalog.Campaign](s, 200, adminKey, "POST", campaignPath(c.ID)+"/resume", tag(1), "")
+	s.exec(`UPDATE campaign SET targeting = '{"exchange_ids":[7]}', max_bid_micros = 2000000000000000`)
+	path := campaignPath(c.ID)
+	for _, body := range []string{`{"name":"x"}`, `{"status":"archived","name":"x"}`} {
+		if got := s.do(adminKey, "PATCH", path, tag(2), body); got.status != 422 {
+			t.Errorf("%s: %d %s", body, got.status, got.body)
+		}
+	}
+	ok[catalog.Campaign](s, 200, adminKey, "POST", path+"/pause", tag(2), "")
+	got := ok[catalog.Campaign](s, 200, adminKey, "PATCH", path, tag(3), `{"status":"archived"}`)
+	messages := s.messages(fmt.Sprintf("c%d", c.ID))
+	if last := messages[len(messages)-1].GetUpsert(); got.Status != "archived" || last.GetActive() ||
+		last.GetVersion() != 4 || got.MaxBidMicros != 2000000000000000 {
+		t.Errorf("%+v %v", got, last)
+	}
+}
+
+// A damaged row and a fault of the file storage are not "try again later". Each
+// has a stand of its own: the log takes one such line a second.
+func TestFaultsThatAreNotUnavailability(t *testing.T) {
+	t.Run("damaged row", func(t *testing.T) {
+		s := newStand(t)
+		c := s.campaign(s.advertiser("UTC").ID)
+		s.exec(`UPDATE campaign SET targeting = '{"hours":"x"}'`)
+		if got := s.do(adminKey, "GET", campaignPath(c.ID), "", ""); got.status != 500 {
+			t.Errorf("%d %s", got.status, got.body)
+		}
+		const cause = `read campaigns: targeting of a campaign: wrong JSON at \"/hours\"`
+		if !strings.Contains(s.logs.String(), cause) {
+			t.Errorf("no %q in the log: %s", cause, s.logs.String())
+		}
+	})
+	t.Run("file storage", func(t *testing.T) {
+		s := newStand(t)
+		// The name of the next list is taken by a folder: the rename fails.
+		if err := os.MkdirAll(s.filesDir+"/uploads/segments/1.txt/x", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.do(adminKey, "POST", "/v1/segments/upload", "", strings.Repeat("a", 32)+",1"); got.status != 500 {
+			t.Errorf("%d %s", got.status, got.body)
+		}
+		if !strings.Contains(s.logs.String(), "files: rename") {
+			t.Errorf("the log: %s", s.logs.String())
+		}
+	})
 }
 
 // A failure after any of the writes, or at the commit, leaves none of them.

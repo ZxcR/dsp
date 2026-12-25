@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ func TestFields(t *testing.T) {
 		func(f *Fields) {
 			f.DailyBudgetMicros, f.TotalBudgetMicros = MaxBudgetMicros, ptr(int64(MaxBudgetMicros))
 		},
+		func(f *Fields) { f.GoalPriceMicros, f.MaxBidMicros = MaxPriceMicros, MaxPriceMicros },
 		func(f *Fields) { f.FreqCount, f.FreqHours = ptr(int32(1)), ptr(int32(1)) },
 		func(f *Fields) { f.FreqCount, f.FreqHours = ptr(int32(100)), ptr(int32(168)) },
 		func(f *Fields) { f.EndsAt = ptr(start.Add(time.Millisecond)) },
@@ -63,6 +65,8 @@ func TestFields(t *testing.T) {
 		{"goal", func(f *Fields) { f.Goal = "" }},
 		{"goal_price_micros", func(f *Fields) { f.GoalPriceMicros = 0 }},
 		{"max_bid_micros", func(f *Fields) { f.MaxBidMicros = -1 }},
+		{"max_bid_micros", func(f *Fields) { f.MaxBidMicros = MaxPriceMicros + 1 }},
+		{"goal_price_micros", func(f *Fields) { f.GoalPriceMicros = MaxPriceMicros + 1 }},
 		{"daily_budget_micros", func(f *Fields) { f.DailyBudgetMicros = 0 }},
 		{"daily_budget_micros", func(f *Fields) { f.DailyBudgetMicros = MaxBudgetMicros + 1 }},
 		{"total_budget_micros", func(f *Fields) { f.TotalBudgetMicros = ptr(int64(0)) }},
@@ -164,6 +168,17 @@ func TestCreative(t *testing.T) {
 		if err := c.Validate(); !errors.As(err, &wrong) || wrong.Field != field {
 			t.Errorf("%s: got %v", field, err)
 		}
+	}
+	many := ok
+	many.IABCategories = slices.Repeat([]string{"IAB1"}, maxCategories)
+	many.Normalize()
+	if err := many.Validate(); err != nil {
+		t.Errorf("%d categories: %v", maxCategories, err)
+	}
+	many.IABCategories = append(many.IABCategories, "IAB1")
+	var wrong *Invalid
+	if err := many.Validate(); !errors.As(err, &wrong) || wrong.Field != "iab_categories" {
+		t.Errorf("one category too many: %v", err)
 	}
 	for _, url := range []string{
 		"HTTPS://c.example", "https://user@c.example", "https://c.example/a b", "https:///path",

@@ -4,7 +4,8 @@ info:
   version: '1'
   description: |
     Единственный публичный API DSP (ТЗ 6.2). Деньги это целые микроединицы (1 рубль = 1 000 000): числа с дробной частью или
-    степенью и строки отвергаются. Неизвестное поле тела это ошибка. Ошибки в формате application/problem+json. Изменения кампании
+    степенью и строки отвергаются. Неизвестное поле тела это ошибка. null допустим только там, где это
+    сказано в описании поля: иначе 422. Ошибки в формате application/problem+json. Изменения кампании
     требуют If-Match с её версией; ETag ответа несёт новую версию.
 
     Файл со списком пользователей: строки кончаются "\n" (последняя может без него), без заголовка. Строка это номер пользователя,
@@ -158,7 +159,7 @@ paths:
     parameters:
       - {$ref: '#/components/parameters/ID'}
     post:
-      summary: 'Добавить объявление, оно ждёт проверки'
+      summary: 'Добавить объявление, оно ждёт проверки. У кампании их не больше 100'
       parameters:
         - {$ref: '#/components/parameters/IfMatch'}
       requestBody:
@@ -368,8 +369,8 @@ components:
         advertiser_id: {type: integer, format: int32, minimum: 1}
         name: {type: string, minLength: 1, maxLength: 200}
         goal: {type: string, enum: [cpm, cpc, cpa]}
-        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
-        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы за один показ'}
         daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
         total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
         pacing: {type: string, enum: [even, asap], default: even}
@@ -385,8 +386,8 @@ components:
       properties:
         name: {type: string, minLength: 1, maxLength: 200}
         goal: {type: string, enum: [cpm, cpc, cpa]}
-        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
-        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы за один показ'}
         daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
         total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
         pacing: {type: string, enum: [even, asap], default: even}
@@ -405,8 +406,8 @@ components:
         version: {type: integer, format: int64}
         name: {type: string, minLength: 1, maxLength: 200}
         goal: {type: string, enum: [cpm, cpc, cpa]}
-        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
-        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы за один показ'}
         daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
         total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
         pacing: {type: string, enum: [even, asap], default: even}
@@ -415,7 +416,7 @@ components:
         targeting: {$ref: '#/components/schemas/Targeting'}
         starts_at: {type: string, format: date-time, description: 'хранится до миллисекунд'}
         ends_at: {type: [string, 'null'], format: date-time}
-        creatives: {type: array, items: {$ref: '#/components/schemas/Creative'}}
+        creatives: {type: array, items: {$ref: '#/components/schemas/Creative'}, maxItems: 100}
     CampaignList:
       type: object
       properties:
@@ -431,7 +432,7 @@ components:
         image_url: {type: string, maxLength: 2048, pattern: '^https://'}
         landing_url: {type: string, maxLength: 2048, pattern: '^https://'}
         adomain: {type: string, maxLength: 253, description: 'имя домена, хранится в нижнем регистре'}
-        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}}
+        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}, maxItems: 20}
         erid: {type: string, maxLength: 128, description: 'пустая строка: нет'}
     Creative:
       type: object
@@ -444,7 +445,7 @@ components:
         image_url: {type: string, maxLength: 2048, pattern: '^https://'}
         landing_url: {type: string, maxLength: 2048, pattern: '^https://'}
         adomain: {type: string, maxLength: 253, description: 'имя домена, хранится в нижнем регистре'}
-        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}}
+        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}, maxItems: 20}
         erid: {type: string, maxLength: 128, description: 'пустая строка: нет'}
     ModerationRequest:
       type: object

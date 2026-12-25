@@ -9,7 +9,6 @@ package journal
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -17,6 +16,7 @@ import (
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/kafka"
+	"dsp-lab/services/control/internal/db"
 )
 
 // KillSwitchKey is the key of the messages of the kill switch.
@@ -37,7 +37,7 @@ func Audit(ctx context.Context, tx pgx.Tx, e Entry) error {
 	_, err := tx.Exec(ctx, `INSERT INTO audit_log (api_key_id, action, entity, entity_id, before, after)
 VALUES ($1, $2, $3, $4, $5, $6)`, e.KeyID, e.Action, e.Entity, e.EntityID, jsonb(e.Before), jsonb(e.After))
 	if err != nil {
-		return fmt.Errorf("write audit_log: %w", err)
+		return db.Step("write audit_log", err)
 	}
 	return nil
 }
@@ -76,11 +76,11 @@ func KillSwitch(ctx context.Context, tx pgx.Tx, k *dspv1.KillSwitch) error {
 func add(ctx context.Context, tx pgx.Tx, key string, m *dspv1.CampaignUpdate) error {
 	payload, err := proto.Marshal(m)
 	if err != nil {
-		return fmt.Errorf("encode the message: %w", err)
+		return db.Step("encode the message", err)
 	}
 	if _, err := tx.Exec(ctx, "INSERT INTO outbox (topic, key, payload) VALUES ($1, $2, $3)",
 		kafka.CampaignUpdates, []byte(key), payload); err != nil {
-		return fmt.Errorf("write outbox: %w", err)
+		return db.Step("write outbox", err)
 	}
 	return nil
 }

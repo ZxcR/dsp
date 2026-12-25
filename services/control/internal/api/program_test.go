@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -225,6 +229,92 @@ func TestStopFinishesTheRequests(t *testing.T) {
 	p.done <- nil
 	if n := s.count("SELECT count(*) FROM segment_upload"); n != 1 {
 		t.Errorf("%d records", n)
+	}
+}
+
+// send opens a connection, writes a request as far as its headers and keeps
+// silent.
+func send(t *testing.T, p *program, line, key string, length int) net.Conn {
+	t.Helper()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", strings.TrimPrefix(p.api, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	auth := ""
+	if key != "" {
+		auth = "Authorization: Bearer " + key + "\r\n"
+	}
+	if _, err := fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: x\r\n%sIf-Match: 1\r\nContent-Length: %d\r\n\r\n",
+		line, auth, length); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A client that announces a body and sends none is let go in time, with a key or
+// without, and does not fail the stop. It takes the 10 s of api.IOTimeout.
+func TestSilentBody(t *testing.T) {
+	s := newStand(t)
+	c := s.campaign(s.advertiser("UTC").ID)
+	p := startProgram(t, environment(s.cfg, s.filesDir, adminKey))
+	p.logged("the key of the administrator is in force", "msg")
+	pause := "POST " + campaignPath(c.ID) + "/pause"
+	conns := map[string]net.Conn{
+		"no key":          send(t, p, "POST /v1/campaigns", "", 100),
+		"unknown key":     send(t, p, "POST /v1/campaigns", "dsp_unknown", 100),
+		"no such path":    send(t, p, "POST /nothing", "", 100),
+		"no such method":  send(t, p, "DELETE /v1/campaigns", "", 100),
+		"body not read":   send(t, p, pause, adminKey, 100),
+		"body of JSON":    send(t, p, "POST /v1/campaigns", adminKey, 100),
+		"body of a list":  send(t, p, "POST /v1/segments/upload", adminKey, 100),
+		"a large one too": send(t, p, "POST /v1/campaigns", "", 10<<20),
+	}
+	wait(t, "file of the upload", func() bool { return len(s.fileList()) == 1 })
+
+	p.stop()
+	select {
+	case err := <-p.done:
+		p.done <- nil
+		if err != nil {
+			t.Fatalf("the stop failed: %v", err)
+		}
+	case <-time.After(18 * time.Second): // below control.drain_s
+		t.Fatal("the stop hangs")
+	}
+	for name, conn := range conns {
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("%s: the connection is still open", name)
+		}
+	}
+	if got := s.fileList(); len(got) != 0 {
+		t.Errorf("files left: %v", got)
+	}
+}
+
+// The deadline of the database starts when the body has arrived: a slow client
+// does not shorten it. It takes 12 s.
+func TestSlowBodyAndSlowDatabase(t *testing.T) {
+	s := newStand(t)
+	adv := s.advertiser("UTC")
+	s.exec(`CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(6); RETURN NEW; END $$`)
+	s.exec("CREATE TRIGGER slow BEFORE INSERT ON campaign FOR EACH ROW EXECUTE FUNCTION slow()")
+	body, writer := io.Pipe()
+	u := newUpload(t, s, "/v1/campaigns", adminKey, body)
+	defer u.cancel()
+	// The client is the slow one: there is no event to wait for.
+	<-time.After(6 * time.Second)
+	if _, err := io.WriteString(writer, campaignJSON(adv.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-u.done; got.status != 201 {
+		t.Errorf("%d %s", got.status, got.body)
 	}
 }
 

@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
@@ -22,8 +21,6 @@ import (
 )
 
 const (
-	// uploadStall is how long a client may send nothing of a list.
-	uploadStall = 30 * time.Second
 	// maxLine is a user with a few thousand segments, far above
 	// profile.max_segments.
 	maxLine = 64 << 10
@@ -147,7 +144,6 @@ func (a *api) upload(c *call, segment int32) error {
 	list := &listReader{r: body, own: segment == 0}
 	// Not c.ctx: a long list is not cut by the deadline of the queries.
 	err = a.Files.Put(c.r.Context(), up.Path, list)
-	_ = body.control.SetReadDeadline(time.Time{})
 	var tooLarge *http.MaxBytesError
 	var wrong *lineError
 	switch {
@@ -162,9 +158,7 @@ func (a *api) upload(c *call, segment int32) error {
 	}
 
 	// The queries get a new deadline: the one of c has run while the body came.
-	ctx, cancel := context.WithTimeout(c.r.Context(), dbTimeout)
-	defer cancel()
-	c.ctx = ctx
+	c.newDeadline()
 	err = a.tx(c, func(tx pgx.Tx) error {
 		var seg *int32
 		if segment != 0 {
@@ -201,7 +195,9 @@ type deadlineReader struct {
 }
 
 func (d *deadlineReader) Read(p []byte) (int, error) {
-	_ = d.control.SetReadDeadline(d.now().Add(uploadStall)) // not for a test recorder
+	// A client may send nothing for IOTimeout, which is below control.drain_s:
+	// a silent one does not fail a stop.
+	_ = d.control.SetReadDeadline(d.now().Add(IOTimeout)) // not for a test recorder
 	n, err := d.r.Read(p)
 	if err != nil && err != io.EOF {
 		d.err = err

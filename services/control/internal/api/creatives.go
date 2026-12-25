@@ -3,10 +3,12 @@ package api
 import (
 	"errors"
 	"slices"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
 	"dsp-lab/services/control/internal/catalog"
+	"dsp-lab/services/control/internal/db"
 )
 
 // Stand for the bodies of a creative in the table of routes.
@@ -29,7 +31,10 @@ func (a *api) createCreative(c *call) error {
 		return err
 	}
 	var creative int32
-	rec, err := a.change(c, id, "add_creative", func(tx pgx.Tx, _ *catalog.Record) (bool, error) {
+	rec, err := a.change(c, id, "add_creative", func(tx pgx.Tx, rec *catalog.Record) (bool, error) {
+		if len(rec.Creatives) >= catalog.MaxCreatives {
+			return false, unprocessable("a campaign has at most " + strconv.Itoa(catalog.MaxCreatives) + " creatives")
+		}
 		req.Normalize()
 		if err := req.Validate(); err != nil {
 			return false, asProblem(err)
@@ -48,7 +53,7 @@ func (a *api) createCreative(c *call) error {
 func (a *api) answerCreative(c *call, rec *catalog.Record, id int32) error {
 	i := slices.IndexFunc(rec.Creatives, func(cr catalog.Creative) bool { return cr.ID == id })
 	if i < 0 {
-		return errors.New("api: the creative is not in its campaign")
+		return db.Step("find the creative in its campaign", errors.New("not there"))
 	}
 	c.setVersion(rec.Version)
 	return a.answer(c, rec.Creatives[i])

@@ -23,13 +23,15 @@ func TestCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*config.Config){
-		"address":   func(c *config.Config) { c.Control.HTTPAddr = "" },
-		"body":      func(c *config.Config) { c.Control.MaxBodyBytes = 0 },
-		"upload":    func(c *config.Config) { c.Control.MaxUploadBytes = 0 },
-		"page":      func(c *config.Config) { c.Control.PageSize = 0 },
-		"batch":     func(c *config.Config) { c.Control.ImportBatch = 0 },
-		"drain":     func(c *config.Config) { c.Control.DrainS = 0 },
-		"short key": func(c *config.Config) { c.Secrets.ControlAdminKey = "short-secret" },
+		"address": func(c *config.Config) { c.Control.HTTPAddr = "" },
+		"body":    func(c *config.Config) { c.Control.MaxBodyBytes = 0 },
+		"upload":  func(c *config.Config) { c.Control.MaxUploadBytes = 0 },
+		"page":    func(c *config.Config) { c.Control.PageSize = 0 },
+		"batch":   func(c *config.Config) { c.Control.ImportBatch = 0 },
+		"drain":   func(c *config.Config) { c.Control.DrainS = 0 },
+		// As long as a silent client may hold a request: the stop would fail.
+		"short drain": func(c *config.Config) { c.Control.DrainS = 10 },
+		"short key":   func(c *config.Config) { c.Secrets.ControlAdminKey = "short-secret" },
 	} {
 		c := *cfg
 		change(&c)
