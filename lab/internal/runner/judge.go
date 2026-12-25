@@ -124,8 +124,11 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 		used += to.CPU - b.CPU
 		rec.Env.Services[name] = record.Service{CPUSeconds: (to.CPU - b.CPU).Seconds(), MemoryBytes: to.Memory, PeakBytes: to.Peak}
 	}
-	if pages := swapPagesOfTheRule(rec.Env); pages > 0 {
-		bad("swap у контейнеров bidder и lab: %d страниц %s", pages, wholeRun)
+	if rec.Exchange != nil {
+		if pages, sent := swapPagesOfTheRule(rec.Env), rec.Exchange.Total.Sent; swapSpoils(pages, sent) {
+			bad("swap у контейнеров bidder и lab: %d страниц на %d запросов, больше %.1f %% %s",
+				pages, sent, 100.0/requestsPerSwapPage, wholeRun)
+		}
 	}
 	if !rec.Pinned {
 		return
@@ -169,12 +172,17 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 	}
 }
 
-// swapPagesOfTheRule are the swapped pages that make a run invalid: those of
+// swapPagesOfTheRule are the swapped pages that can make a run invalid: those of
 // the containers of bidder and lab (decision 011, 8). The pages of the whole
 // machine are in the record and spoil nothing: other programs swap too.
 func swapPagesOfTheRule(env record.Env) uint64 {
 	return env.ContainerSwapPages["bidder"] + env.ContainerSwapPages["lab"]
 }
+
+// swapSpoils (decision 011, 10): the kernel swaps out a few idle pages also with
+// free memory. A page delays about one request, so fewer pages than a thousandth
+// of the requests do not move p99.
+func swapSpoils(pages, sent uint64) bool { return pages > sent/requestsPerSwapPage }
 
 // apart reports whether the two sets have no physical core in common.
 func apart(a, b []int, siblings map[int][]int) bool {

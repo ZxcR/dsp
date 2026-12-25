@@ -119,17 +119,17 @@ func TestEveryReasonInvalidates(t *testing.T) {
 		"swap of the bidder": {func(s *stand) {
 			s.machine = func(m *machineState, since time.Duration) {
 				if since > 45*time.Second {
-					m.ctrSwap["bidder1"] = 3
+					m.ctrSwap["bidder1"] = 3000
 				}
 			}
-		}, "swap у контейнеров bidder и lab: 3"},
+		}, "swap у контейнеров bidder и lab: 3000 страниц на "},
 		"swap of lab": {func(s *stand) {
 			s.machine = func(m *machineState, since time.Duration) {
 				if since > 45*time.Second {
-					m.ctrSwap["lab1"] = 2
+					m.ctrSwap["lab1"] = 2000
 				}
 			}
-		}, "swap у контейнеров bidder и lab: 2"},
+		}, "swap у контейнеров bidder и lab: 2000 страниц на "},
 		"swap of lab not read": {func(s *stand) {
 			s.machine = func(m *machineState, _ time.Duration) { m.missing = "sys/fs/cgroup/docker/lab1/memory.stat" }
 		}, "memory.stat"},

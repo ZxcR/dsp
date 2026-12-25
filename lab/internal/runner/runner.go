@@ -64,6 +64,9 @@ const (
 	busyWindow = 10 * time.Second
 	// maxControlDiff of the calculation before and after (decision 011).
 	maxControlDiff = 0.05
+	// requestsPerSwapPage: more swapped pages of bidder and lab than one for so
+	// many requests of the measurement spoil it (decision 011, 10).
+	requestsPerSwapPage = 1000
 	// requestSlack of the requests the bidder counted against those sent.
 	requestSlack = 0.01
 )

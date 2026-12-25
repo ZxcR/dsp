@@ -247,6 +247,44 @@ func TestSwapOfTheMachineAlone(t *testing.T) {
 	})
 }
 
+// A few pages of bidder and lab are told and spoil nothing, one page more than a
+// thousandth of the requests does. The pages of both count together.
+func TestSwapOfAThousandthOfTheRequests(t *testing.T) {
+	t.Parallel()
+	swapped := func(bidder, lab uint64) func(*stand) {
+		return func(s *stand) {
+			s.machine = func(m *machineState, since time.Duration) {
+				if since > 45*time.Second {
+					m.ctrSwap["bidder1"], m.ctrSwap["lab1"] = bidder, lab
+				}
+			}
+		}
+	}
+	var most uint64
+	run(t, swapped(1, 1), func(t *testing.T, _ *stand, rec *record.Record) {
+		pages := rec.Env.ContainerSwapPages
+		if pages["bidder"] != 1 || pages["lab"] != 1 || len(rec.Invalid) > 0 || !record.Verify(rec, "").Passed() {
+			t.Error(pages, rec.Invalid)
+		}
+		most = rec.Exchange.Total.Sent / 1000
+	})
+	if most < 2 {
+		t.Fatal("too few requests to tell the limit", most)
+	}
+	run(t, swapped(1, most-1), func(t *testing.T, _ *stand, rec *record.Record) {
+		if len(rec.Invalid) > 0 {
+			t.Error(rec.Invalid)
+		}
+	})
+	run(t, swapped(1, most), func(t *testing.T, _ *stand, rec *record.Record) {
+		refused(t, rec, "больше 0.1 %")
+	})
+	// Without requests no page is allowed.
+	if swapSpoils(0, 0) || !swapSpoils(1, 0) || !swapSpoils(1, 999) || swapSpoils(1, 1000) {
+		t.Error("the edges of the limit")
+	}
+}
+
 // steady fails when more than a hundredth of the requests are shed; spike and
 // the rest only show the share.
 func TestShedLimitOfSteady(t *testing.T) {
