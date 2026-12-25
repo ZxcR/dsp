@@ -1,0 +1,495 @@
+openapi: 3.1.0
+info:
+  title: DSP control API
+  version: '1'
+  description: |
+    Единственный публичный API DSP (ТЗ 6.2). Деньги это целые микроединицы (1 рубль = 1 000 000): числа с дробной частью или
+    степенью и строки отвергаются. Неизвестное поле тела это ошибка. Ошибки в формате application/problem+json. Изменения кампании
+    требуют If-Match с её версией; ETag ответа несёт новую версию.
+
+    Файл со списком пользователей: строки кончаются "\n" (последняя может без него), без заголовка. Строка это номер пользователя,
+    32 шестнадцатеричных символа, не все нули. В /v1/segments/upload после номера через запятую идут номера сегментов, хотя бы один.
+security:
+  - key: []
+paths:
+  /v1/advertisers:
+    post:
+      summary: 'Создать клиента (только admin)'
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AdvertiserRequest'}}}
+      responses:
+        '201':
+          description: Выполнено
+          headers: {Location: {schema: {type: string}}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Advertiser'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/advertisers/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      summary: 'Клиент'
+      responses:
+        '200':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/Advertiser'}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/advertisers/{id}/topups:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Пополнение, с этапа 4'
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '501': {$ref: '#/components/responses/NotImplemented'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns:
+    post:
+      summary: 'Создать кампанию в состоянии draft'
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CampaignRequest'}}}
+      responses:
+        '201':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}, Location: {schema: {type: string}}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Campaign'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      summary: 'Список кампаний по курсору, по возрастанию номера'
+      parameters:
+        - {name: advertiser_id, in: query, schema: {type: integer, minimum: 1}}
+        - {name: status, in: query, schema: {type: string, enum: [draft, active, paused, archived]}}
+        - {name: cursor, in: query, description: next_cursor прошлой страницы, schema: {type: string}}
+      responses:
+        '200':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/CampaignList'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      summary: 'Кампания'
+      responses:
+        '200':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Campaign'}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    patch:
+      summary: 'Изменить поля кампании или отправить в архив'
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CampaignPatch'}}}
+      responses:
+        '200':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Campaign'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns/{id}/pause:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Остановить'
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      responses:
+        '200':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Campaign'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns/{id}/resume:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Запустить кампанию в состоянии draft или paused'
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      responses:
+        '200':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Campaign'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns/{id}/creatives:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Добавить объявление, оно ждёт проверки'
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CreativeRequest'}}}
+      responses:
+        '201':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Creative'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/campaigns/{id}/stats:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    get:
+      summary: 'Отчёт, с этапа 3'
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '501': {$ref: '#/components/responses/NotImplemented'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/creatives/{id}/moderate:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Проверка объявления (только admin). If-Match с версией кампании'
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ModerationRequest'}}}
+      responses:
+        '200':
+          description: Выполнено
+          headers: {ETag: {$ref: '#/components/headers/ETag'}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/Creative'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412': {$ref: '#/components/responses/PreconditionFailed'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/segments:
+    post:
+      summary: 'Создать сегмент'
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/SegmentRequest'}}}
+      responses:
+        '201':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/Segment'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/segments/{id}/upload:
+    parameters:
+      - {$ref: '#/components/parameters/ID'}
+    post:
+      summary: 'Список пользователей сегмента: по номеру на строку'
+      requestBody:
+        required: true
+        content: {text/plain: {schema: {type: string}}}
+      responses:
+        '201':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/Upload'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/segments/upload:
+    post:
+      summary: 'Список, где у каждого пользователя свои сегменты (только admin)'
+      requestBody:
+        required: true
+        content: {text/plain: {schema: {type: string}}}
+      responses:
+        '201':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/Upload'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/system/kill-switch:
+    post:
+      summary: 'Остановить или вернуть все ставки (только admin)'
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/KillSwitchRequest'}}}
+      responses:
+        '200':
+          description: Выполнено
+          content: {application/json: {schema: {$ref: '#/components/schemas/KillSwitch'}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  securitySchemes:
+    key: {type: http, scheme: bearer}
+  parameters:
+    ID: {name: id, in: path, required: true, schema: {type: integer, format: int32, minimum: 1}}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: 'Версия кампании, в кавычках или без'
+      schema: {type: string}
+  headers:
+    ETag: {description: 'Версия кампании в кавычках', schema: {type: string}}
+  responses:
+    BadRequest:
+      description: Тело не JSON, неизвестное или повторённое поле, неверный тип; неверный запрос
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    Unauthorized:
+      description: Нет действующего ключа
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    Forbidden:
+      description: Действие не своей роли
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    NotFound:
+      description: Нет объекта или он чужой
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    Conflict:
+      description: Кампания в архиве или имя занято
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    PreconditionFailed:
+      description: Версия в If-Match устарела
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    TooLarge:
+      description: Тело больше предела
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    Unprocessable:
+      description: Значение нельзя сохранить
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    PreconditionRequired:
+      description: Нет If-Match
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    NotImplemented:
+      description: Ещё не сделано
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+    Unavailable:
+      description: База или хранилище файлов недоступны, повторите позже
+      content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
+  schemas:
+    Advertiser:
+      type: object
+      properties:
+        id: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 200}
+        timezone: {type: string}
+        currency: {type: string}
+        status: {type: string, enum: [active, paused, blocked]}
+    AdvertiserRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 200}
+        timezone: {type: string, description: 'имя IANA, по умолчанию Europe/Moscow'}
+        currency: {type: string, description: 'валюта бирж, по умолчанию RUB'}
+    Targeting:
+      type: object
+      description: 'Пустой список: без ограничения. Внутри списка «или», между списками «и».'
+      additionalProperties: false
+      properties:
+        regions: {type: array, items: {type: string, pattern: '^[A-Za-z0-9-]{1,32}$'}, description: 'как device.geo.region, с учётом регистра'}
+        device_types: {type: array, items: {type: integer, minimum: 1, maximum: 8}, description: 'коды OpenRTB'}
+        os: {type: array, items: {type: string, minLength: 1, maxLength: 64}, description: 'без учёта регистра'}
+        languages: {type: array, items: {type: string, pattern: '^[A-Za-z]{2,3}$'}}
+        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}}
+        exchange_ids: {type: array, items: {type: integer}, description: 'номера из configs/exchanges.yaml'}
+        hours: {type: array, items: {type: integer, minimum: 0, maximum: 167}, description: 'час недели в поясе клиента, 0 это понедельник 00:00'}
+        domains_allow: {type: array, items: {type: string}, description: 'имена доменов, в нижнем регистре'}
+        domains_deny: {type: array, items: {type: string}}
+        segments_any: {type: array, items: {type: integer, minimum: 1}, description: 'сегменты этого клиента'}
+        segments_none: {type: array, items: {type: integer, minimum: 1}}
+    CampaignRequest:
+      type: object
+      additionalProperties: false
+      required: [advertiser_id, name, goal, goal_price_micros, max_bid_micros, daily_budget_micros, starts_at]
+      properties:
+        advertiser_id: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 200}
+        goal: {type: string, enum: [cpm, cpc, cpa]}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
+        total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
+        pacing: {type: string, enum: [even, asap], default: even}
+        freq_count: {type: [integer, 'null'], minimum: 1, maximum: 100, description: 'только вместе с freq_hours'}
+        freq_hours: {type: [integer, 'null'], enum: [1, 24, 168, null]}
+        targeting: {$ref: '#/components/schemas/Targeting'}
+        starts_at: {type: string, format: date-time, description: 'хранится до миллисекунд'}
+        ends_at: {type: [string, 'null'], format: date-time}
+    CampaignPatch:
+      type: object
+      description: 'Меняются только присланные поля; null очищает необязательное; targeting заменяется целиком.'
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 200}
+        goal: {type: string, enum: [cpm, cpc, cpa]}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
+        total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
+        pacing: {type: string, enum: [even, asap], default: even}
+        freq_count: {type: [integer, 'null'], minimum: 1, maximum: 100, description: 'только вместе с freq_hours'}
+        freq_hours: {type: [integer, 'null'], enum: [1, 24, 168, null]}
+        targeting: {$ref: '#/components/schemas/Targeting'}
+        starts_at: {type: string, format: date-time, description: 'хранится до миллисекунд'}
+        ends_at: {type: [string, 'null'], format: date-time}
+        status: {type: string, enum: [archived], description: 'из архива не возвращаются'}
+    Campaign:
+      type: object
+      properties:
+        id: {type: integer, format: int32, minimum: 1}
+        advertiser_id: {type: integer, format: int32, minimum: 1}
+        status: {type: string, enum: [draft, active, paused, archived]}
+        version: {type: integer, format: int64}
+        name: {type: string, minLength: 1, maxLength: 200}
+        goal: {type: string, enum: [cpm, cpc, cpa]}
+        goal_price_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы; cpm: за 1000 показов, cpc: за клик, cpa: за действие'}
+        max_bid_micros: {type: integer, format: int64, minimum: 1, description: 'микроединицы за один показ'}
+        daily_budget_micros: {type: integer, format: int64, minimum: 1, maximum: 1000000000000000, description: 'микроединицы'}
+        total_budget_micros: {type: [integer, 'null'], format: int64, minimum: 1, maximum: 1000000000000000, description: 'null: без общего лимита'}
+        pacing: {type: string, enum: [even, asap], default: even}
+        freq_count: {type: [integer, 'null'], minimum: 1, maximum: 100, description: 'только вместе с freq_hours'}
+        freq_hours: {type: [integer, 'null'], enum: [1, 24, 168, null]}
+        targeting: {$ref: '#/components/schemas/Targeting'}
+        starts_at: {type: string, format: date-time, description: 'хранится до миллисекунд'}
+        ends_at: {type: [string, 'null'], format: date-time}
+        creatives: {type: array, items: {$ref: '#/components/schemas/Creative'}}
+    CampaignList:
+      type: object
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Campaign'}}
+        next_cursor: {type: string, description: 'нет на последней странице'}
+    CreativeRequest:
+      type: object
+      additionalProperties: false
+      required: [width, height, image_url, landing_url, adomain]
+      properties:
+        width: {type: integer, minimum: 1, maximum: 10000}
+        height: {type: integer, minimum: 1, maximum: 10000}
+        image_url: {type: string, maxLength: 2048, pattern: '^https://'}
+        landing_url: {type: string, maxLength: 2048, pattern: '^https://'}
+        adomain: {type: string, maxLength: 253, description: 'имя домена, хранится в нижнем регистре'}
+        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}}
+        erid: {type: string, maxLength: 128, description: 'пустая строка: нет'}
+    Creative:
+      type: object
+      properties:
+        id: {type: integer, format: int32, minimum: 1}
+        campaign_id: {type: integer, format: int32, minimum: 1}
+        moderation: {type: string, enum: [pending, approved, rejected]}
+        width: {type: integer, minimum: 1, maximum: 10000}
+        height: {type: integer, minimum: 1, maximum: 10000}
+        image_url: {type: string, maxLength: 2048, pattern: '^https://'}
+        landing_url: {type: string, maxLength: 2048, pattern: '^https://'}
+        adomain: {type: string, maxLength: 253, description: 'имя домена, хранится в нижнем регистре'}
+        iab_categories: {type: array, items: {type: string, pattern: '^IAB[1-9][0-9]?(-[1-9][0-9]?)?$'}}
+        erid: {type: string, maxLength: 128, description: 'пустая строка: нет'}
+    ModerationRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [approved, rejected]}
+    SegmentRequest:
+      type: object
+      additionalProperties: false
+      required: [advertiser_id, name, source]
+      properties:
+        advertiser_id: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 200}
+        source: {type: string, enum: [pixel, upload]}
+        ttl_days: {type: integer, minimum: 1, maximum: 365, default: 90}
+    Segment:
+      type: object
+      properties:
+        id: {type: integer, format: int32, minimum: 1}
+        advertiser_id: {type: integer, format: int32, minimum: 1}
+        name: {type: string, minLength: 1, maxLength: 200}
+        source: {type: string, enum: [pixel, upload]}
+        ttl_days: {type: integer, minimum: 1, maximum: 365, default: 90}
+    Upload:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        segment_id: {type: integer, description: '0: сегменты в строках файла'}
+        path: {type: string}
+    KillSwitchRequest:
+      type: object
+      additionalProperties: false
+      required: [on]
+      properties:
+        on: {type: boolean}
+    KillSwitch:
+      type: object
+      properties:
+        on: {type: boolean}
+        version: {type: integer, format: int64}
+    Problem:
+      type: object
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}

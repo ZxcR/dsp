@@ -12,7 +12,7 @@ type Config struct {
 	Budgeter  Program   `yaml:"budgeter"`
 	Profiler  Program   `yaml:"profiler"`
 	Analytics Analytics `yaml:"analytics"`
-	Control   Program   `yaml:"control"`
+	Control   Control   `yaml:"control"`
 	Billing   Billing   `yaml:"billing"`
 	Trainer   Program   `yaml:"trainer"`
 
@@ -109,6 +109,17 @@ type Analytics struct {
 	BatchRows    int `yaml:"batch_rows"`
 	BatchMS      int `yaml:"batch_ms"`
 	ArchiveRollS int `yaml:"archive_roll_s"`
+}
+
+// Control is the control section.
+type Control struct {
+	Program        `yaml:",inline"`
+	HTTPAddr       string `yaml:"http_addr"`
+	MaxBodyBytes   int64  `yaml:"max_body_bytes"`   // of a JSON request
+	MaxUploadBytes int64  `yaml:"max_upload_bytes"` // of a list of users
+	PageSize       int    `yaml:"page_size"`        // campaigns in one answer of the list
+	ImportBatch    int    `yaml:"import_batch"`     // campaigns of one transaction of ImportCampaigns
+	DrainS         int    `yaml:"drain_s"`          // time of the requests in work after SIGTERM
 }
 
 // Billing is the billing section.

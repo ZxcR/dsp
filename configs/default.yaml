@@ -25,6 +25,14 @@ bidder:
   bid_log_queue: 65536
   drain_s: 15
 
+control:
+  http_addr: ":8080"              # публичный API
+  max_body_bytes: 65536           # тело запроса JSON
+  max_upload_bytes: 1073741824    # файл со списком пользователей
+  page_size: 100                  # кампаний в одном ответе списка
+  import_batch: 1000              # кампаний в одной транзакции ImportCampaigns
+  drain_s: 20                     # на начатые запросы после SIGTERM
+
 tracker:
   kafka_ack_timeout_ms: 200       # не успели: событие уходит на диск
   heartbeat_ms: 1000

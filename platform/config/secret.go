@@ -23,6 +23,7 @@ type Secrets struct {
 	TokenKeys          Secret `env:"DSP_TOKEN_KEYS"`
 	PostgresPassword   Secret `env:"DSP_POSTGRES_PASSWORD"`
 	ClickHousePassword Secret `env:"DSP_CLICKHOUSE_PASSWORD"`
+	ControlAdminKey    Secret `env:"DSP_CONTROL_ADMIN_KEY"`
 }
 
 // Reveal returns the value for the code that really needs it.

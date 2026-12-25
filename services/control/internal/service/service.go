@@ -1,0 +1,207 @@
+// Package service is the work of the program control: it opens its storages,
+// sets the key of the administrator, serves the API and stops it.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"dsp-lab/platform/blob"
+	"dsp-lab/platform/config"
+	"dsp-lab/platform/obs"
+	"dsp-lab/services/control/internal/api"
+	"dsp-lab/services/control/internal/db"
+	"dsp-lab/services/control/internal/keys"
+)
+
+const (
+	readHeaderTimeout = 5 * time.Second
+	idleTimeout       = 2 * time.Minute
+	maxHeaderBytes    = 16 << 10
+	// retryEvery is how often the key of the administrator is tried again while
+	// the database is down or not migrated.
+	retryEvery = time.Second
+	// minAdminKey keeps a guessable key out.
+	minAdminKey = 32
+)
+
+var errCut = errors.New("requests in work were cut: they did not finish in time")
+
+// Work is the work of control; now is the technical clock.
+func Work(now func() time.Time) obs.Work {
+	return func(ctx context.Context, app *obs.App) error { return run(ctx, app, now) }
+}
+
+func check(cfg *config.Config) error {
+	c := cfg.Control
+	switch {
+	case c.HTTPAddr == "":
+		return errors.New("control.http_addr is not set")
+	case c.MaxBodyBytes < 1 || c.MaxUploadBytes < 1:
+		return errors.New("control.max_body_bytes and max_upload_bytes: want 1 or more")
+	case c.PageSize < 1 || c.ImportBatch < 1 || c.DrainS < 1:
+		return errors.New("control.page_size, import_batch and drain_s: want 1 or more")
+	}
+	if key := cfg.Secrets.ControlAdminKey.Reveal(); key != "" && len(key) < minAdminKey {
+		return fmt.Errorf("DSP_CONTROL_ADMIN_KEY: want at least %d characters", minAdminKey)
+	}
+	return nil
+}
+
+func run(ctx context.Context, app *obs.App, now func() time.Time) error {
+	cfg := app.Config
+	if err := check(cfg); err != nil {
+		return err
+	}
+	exchanges, err := cfg.LoadExchanges()
+	if err != nil {
+		return fmt.Errorf("load exchanges: %w", err)
+	}
+	pool, err := db.Open(context.WithoutCancel(ctx), cfg.Postgres, cfg.Secrets.PostgresPassword)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	var files blob.Store
+	if cfg.Files.Dir == "" {
+		app.Log.Warn("files.dir is not set (DSP_FILES_DIR): lists of users are refused")
+	} else {
+		dir, err := blob.NewDir(cfg.Files.Dir)
+		if err != nil {
+			return fmt.Errorf("files.dir: %w", err)
+		}
+		defer func() {
+			if err := dir.Close(); err != nil {
+				app.Log.Warn("closing the file storage", "error", err.Error())
+			}
+		}()
+		files = dir
+	}
+	admin := cfg.Secrets.ControlAdminKey.Reveal()
+	if admin == "" {
+		app.Log.Warn("DSP_CONTROL_ADMIN_KEY is not set: the administrator has no key")
+	}
+
+	var ready atomic.Bool
+	handler := api.New(api.Options{
+		Pool: pool, Files: files, Exchanges: exchanges,
+		MaxBodyBytes: cfg.Control.MaxBodyBytes, MaxUploadBytes: cfg.Control.MaxUploadBytes,
+		PageSize: cfg.Control.PageSize, Now: now, Ready: ready.Load, Errors: app.Errors, Metrics: app.Metrics,
+	})
+	listener, err := (&net.ListenConfig{}).Listen(context.WithoutCancel(ctx), "tcp", cfg.Control.HTTPAddr)
+	if err != nil {
+		return listenError(err)
+	}
+	app.Log.Info("listening", "http_addr", listener.Addr().String())
+
+	// The database may be down: the program stays up and answers 503.
+	keyCtx, stopKey := context.WithCancel(ctx)
+	set := make(chan struct{})
+	go func() {
+		defer close(set)
+		setAdmin(keyCtx, pool, admin, app, &ready)
+	}()
+	defer func() {
+		stopKey()
+		<-set
+	}()
+
+	app.SetReady(true)
+	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, time.Duration(cfg.Control.DrainS)*time.Second)
+}
+
+// setAdmin tries until the database takes the key.
+func setAdmin(ctx context.Context, pool *pgxpool.Pool, key string, app *obs.App, ready *atomic.Bool) {
+	for {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := keys.SetAdmin(attempt, pool, key)
+		cancel()
+		if err == nil {
+			ready.Store(true)
+			app.Log.Info("the key of the administrator is in force")
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		app.Errors.Error("cannot set the key of the administrator", "cause", db.Cause(err))
+		wait := time.NewTimer(retryEvery)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+		}
+	}
+}
+
+func newServer(h http.Handler, errs *obs.Throttle) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ErrorLog:          log.New(serverErrors{errs}, "", 0),
+	}
+}
+
+// serverErrors replaces what net/http would log: its texts may name the address
+// of a client (I9).
+type serverErrors struct{ errs *obs.Throttle }
+
+func (e serverErrors) Write(p []byte) (int, error) {
+	e.errs.Error("http server error")
+	return len(p), nil
+}
+
+// serve answers on listener until ctx is canceled, then lets the requests in
+// work finish and after grace cuts them, which is an error.
+func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listener net.Listener,
+	grace time.Duration,
+) error {
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return errors.Join(fmt.Errorf("http server: %w", err), server.Close())
+	case <-ctx.Done():
+	}
+	logger.Info("draining")
+	// ctx is canceled: the shutdown needs a context of its own.
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
+	defer cancel()
+	var failed error
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = errCut
+		}
+		failed = errors.Join(fmt.Errorf("stop the http server: %w", err), server.Close())
+	}
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+		failed = errors.Join(failed, fmt.Errorf("http server: %w", err))
+	}
+	return failed
+}
+
+// listenError drops the address, which the error of the net package quotes: a
+// secret may have been put there by mistake.
+func listenError(err error) error {
+	reason := errors.New("invalid address")
+	for _, known := range []error{syscall.EADDRINUSE, syscall.EACCES, syscall.EADDRNOTAVAIL} {
+		if errors.Is(err, known) {
+			reason = known
+		}
+	}
+	return fmt.Errorf("cannot listen on control.http_addr: %w", reason)
+}
