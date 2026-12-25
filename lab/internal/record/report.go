@@ -40,7 +40,7 @@ func NewResult(r *Record) *Result {
 		share := func(n uint64) float64 { return float64(n) / float64(t.Sent) }
 		out.Responses = map[string]float64{
 			"won": share(t.Won), "lost": share(t.Lost), "nobid": share(t.Nobid), "invalid": share(t.Invalid),
-			"timeout": share(t.Timeout), "late": share(t.Late), "errors": share(t.Errors),
+			"timeout": share(t.Timeout), "late": share(t.Late), "errors": share(t.Errors), "bid": share(bids(r)),
 		}
 		out.LatencyUs = map[string]int64{"p50": t.P50Us, "p90": t.P90Us, "p99": t.P99Us, "p999": t.P999Us, "max": t.MaxUs}
 	}
@@ -137,7 +137,7 @@ func Markdown(res *Result) string {
 		line("| Показатель | Значение |")
 		line("| --- | --- |")
 		line("| Отправлено | %d |", t.Sent)
-		for _, k := range []string{"won", "lost", "nobid", "invalid", "timeout", "late", "errors"} {
+		for _, k := range []string{"bid", "won", "lost", "nobid", "invalid", "timeout", "late", "errors"} {
 			line("| Доля %s | %s |", k, percent(res.Responses[k]))
 		}
 		line("| p50 / p90 | %s / %s |", milliseconds(t.P50Us), milliseconds(t.P90Us))
@@ -149,9 +149,7 @@ func Markdown(res *Result) string {
 		} else {
 			line("| Процессор бидера на запрос | не измерен |")
 		}
-		if v := r.Bidder.ShedShare; v != nil {
-			line("| Доля отказов `shed` | %s |", percent(*v))
-		}
+		line("| Доля отказов `shed` | %s |", optional(r.Bidder.ShedShare))
 		for _, name := range slices.Sorted(maps.Keys(r.Env.Services)) {
 			s := r.Env.Services[name]
 			line("| Память `%s`, сейчас / пик | %d / %d МиБ |", name, s.MemoryBytes>>20, s.PeakBytes>>20)
@@ -184,7 +182,10 @@ func Markdown(res *Result) string {
 	line("")
 	line("| | |")
 	line("| --- | --- |")
-	line("| Страниц swap | %d |", r.Env.SwapPages)
+	line("| Страниц swap всей машины | %d |", r.Env.SwapPages)
+	for _, name := range slices.Sorted(maps.Keys(r.Env.ContainerSwapPages)) {
+		line("| Страниц swap контейнера `%s` | %d |", name, r.Env.ContainerSwapPages[name])
+	}
 	line("| Чужая нагрузка на ядрах bidder и lab | %s |", optional(r.Env.ForeignShare))
 	line("| Занятость ядер lab, худшее окно | %s |", optional(r.Env.LabBusyShare))
 	line("| Контрольный расчёт до / после | %.0f / %.0f |", r.Env.ControlBefore, r.Env.ControlAfter)

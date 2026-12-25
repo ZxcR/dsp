@@ -52,6 +52,7 @@ type stand struct {
 	logs         map[string]string
 	failRestart  func(services []orch.Service) error
 	failSeed     error
+	hangs        string // the call of the Orchestrator that never returns by itself
 	onStart      func()
 
 	mu        sync.Mutex
@@ -64,8 +65,14 @@ type stand struct {
 	lists     int
 	controls  int
 	traces    int
+	deployed  map[string]deployed // what runs after a restart or a deployment
+	built     map[string]string   // references that name another image now
+	absent    string              // a reference the machine has no image of
 	exchanges []exchange.Request
 }
+
+// deployed is the image and the mark of the container of a service.
+type deployed struct{ image, mark string }
 
 type asked struct {
 	ID  string   `json:"id"`
@@ -82,7 +89,7 @@ type asked struct {
 type reply struct {
 	delay time.Duration
 	shed  bool // 204 and counted as shed
-	bid   bool // a bid at 100 per thousand, else 204
+	nobid bool // 204 instead of a bid at 100 per thousand
 	body  string
 }
 
@@ -202,7 +209,7 @@ func (s *stand) bid(req *http.Request) (*http.Response, error) {
 	s.mu.Lock()
 	n := s.requests
 	s.requests++
-	what := reply{bid: true}
+	what := reply{}
 	if s.answer != nil {
 		what = s.answer(n, &q)
 	}
@@ -220,7 +227,7 @@ func (s *stand) bid(req *http.Request) (*http.Response, error) {
 	switch {
 	case what.body != "":
 		return response(http.StatusOK, []byte(what.body)), nil
-	case what.bid && !what.shed && q.Imp[0].Banner != nil:
+	case !what.nobid && !what.shed && q.Imp[0].Banner != nil:
 		return response(http.StatusOK, bidFor(&q)), nil
 	}
 	return response(http.StatusNoContent, nil), nil
@@ -242,7 +249,10 @@ func bidFor(q *asked) []byte {
 
 // The stand is the Orchestrator.
 
-func (s *stand) Containers(context.Context) ([]orch.Container, error) {
+func (s *stand) Containers(ctx context.Context) ([]orch.Container, error) {
+	if err := s.hang(ctx, "containers"); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lists++
@@ -257,27 +267,85 @@ func (s *stand) Containers(context.Context) ([]orch.Container, error) {
 		if name == "bidder" {
 			c.Started = started
 		}
+		if d, ok := s.deployed[name]; ok {
+			c.Image, c.Mark = d.image, d.mark
+			c.ImageID = imageID(d.image)
+		}
 		out = append(out, c)
 	}
 	return out, nil
 }
 
-func (s *stand) Restart(_ context.Context, services []orch.Service) error {
+// hang blocks the named call until its context is over.
+func (s *stand) hang(ctx context.Context, call string) error {
+	if s.hangs != call {
+		return nil
+	}
+	<-ctx.Done()
+	return fmt.Errorf("docker compose: %w", ctx.Err())
+}
+
+// imageID is what a reference named when its container was made: an id names
+// itself.
+func imageID(ref string) string {
+	if strings.HasPrefix(ref, "sha256:") {
+		return ref
+	}
+	name, tag, _ := strings.Cut(strings.TrimPrefix(ref, "dsp-"), ":")
+	if tag != "v1" {
+		name += "-" + tag
+	}
+	return "sha256:" + name
+}
+
+func (s *stand) ImageID(_ context.Context, ref string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ref == s.absent {
+		return "", fmt.Errorf("no image %s on this machine", ref)
+	}
+	if id, ok := s.built[ref]; ok {
+		return id, nil
+	}
+	return imageID(ref), nil
+}
+
+// Restart takes the services as they are asked for. One that fails has made
+// the containers of the replacements, but not the way back.
+func (s *stand) Restart(ctx context.Context, services []orch.Service) error {
+	if err := s.hang(ctx, "restart"); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := make([]string, len(services))
+	marked := false
 	for i, x := range services {
 		names[i] = x.Name
+		marked = marked || x.Mark != ""
 	}
 	s.calls = append(s.calls, "restart "+strings.Join(names, ","))
 	s.restarts = append(s.restarts, slices.Clone(services))
+	var failed error
 	if s.failRestart != nil {
-		return s.failRestart(services)
+		failed = s.failRestart(services)
 	}
-	return nil
+	if failed != nil && !marked {
+		return failed
+	}
+	for _, x := range services {
+		if s.deployed == nil {
+			s.deployed = map[string]deployed{}
+		}
+		s.deployed[x.Name] = deployed{x.Image, x.Mark}
+	}
+	return failed
 }
 
-func (s *stand) RunOnce(_ context.Context, service orch.Service, args []string) error {
+func (s *stand) RunOnce(ctx context.Context, service orch.Service, args []string) error {
+	if err := s.hang(ctx, "run"); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, "run "+service.Name+" "+service.Image)
@@ -285,7 +353,10 @@ func (s *stand) RunOnce(_ context.Context, service orch.Service, args []string) 
 	return s.failSeed
 }
 
-func (s *stand) Logs(_ context.Context, service string, _ time.Time) ([]byte, error) {
+func (s *stand) Logs(ctx context.Context, service string, _ time.Time) ([]byte, error) {
+	if err := s.hang(ctx, "logs"); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, "logs "+service)
@@ -298,8 +369,13 @@ func (s *stand) Logs(_ context.Context, service string, _ time.Time) ([]byte, er
 
 // machineState is what the fake /proc and cgroups say since the stand was made.
 type machineState struct {
-	swap                uint64
-	cores               []time.Duration // busy, user time
+	swap  uint64
+	cores []time.Duration // busy
+	// ticksSeen is the part of the busy time that the columns of user time
+	// have: the ticks miss the rest, idle does not.
+	ticksSeen           float64
+	ctrSwap             map[string]uint64 // pswpout of a container
+	idleMore            []time.Duration   // idle time that no clock accounts for
 	cpu                 map[string]time.Duration
 	atLimit             map[string]uint64
 	bidderCPUs, labCPUs string
@@ -313,6 +389,7 @@ func (s *stand) Open(name string) (fs.File, error) {
 	since := time.Since(s.started)
 	m := &machineState{
 		cores: make([]time.Duration, 8), cpu: map[string]time.Duration{}, atLimit: map[string]uint64{},
+		ticksSeen: 1, ctrSwap: map[string]uint64{}, idleMore: make([]time.Duration, 8),
 		bidderCPUs: "0-1", labCPUs: "2-3",
 	}
 	m.cpu["bidder1"], m.cpu["lab1"] = since, since/5
@@ -330,7 +407,10 @@ func (s *stand) Open(name string) (fs.File, error) {
 	put("proc/cpuinfo", "model name\t: Fake CPU\n")
 	stat := "cpu 0 0 0 0 0 0 0 0\n"
 	for i, busy := range m.cores {
-		stat += fmt.Sprintf("cpu%d %d 0 0 1 0 0 0 0\n", i, busy/host.Tick)
+		user := time.Duration(float64(busy) * m.ticksSeen)
+		stat += fmt.Sprintf("cpu%d %d 0 0 %d 0 0 0 0\n", i, user/host.Tick, (since-busy+m.idleMore[i])/host.Tick)
+		pair := fmt.Sprintf("%d-%d\n", i&^1, i|1)
+		put(fmt.Sprintf("sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", i), "%s", pair)
 	}
 	put("proc/stat", "%s", stat)
 	for id, cpus := range map[string]string{
@@ -340,6 +420,7 @@ func (s *stand) Open(name string) (fs.File, error) {
 		put(dir+"/cpu.stat", "usage_usec %d\n", m.cpu[id].Microseconds())
 		put(dir+"/memory.events", "max %d\noom 0\noom_kill 0\n", m.atLimit[id])
 		put(dir+"/memory.current", "%d\n", 100<<20)
+		put(dir+"/memory.stat", "anon 1\npswpin 0\npswpout %d\n", m.ctrSwap[id])
 		put(dir+"/cpuset.cpus.effective", "%s\n", cpus)
 	}
 	delete(files, m.missing)
@@ -349,6 +430,7 @@ func (s *stand) Open(name string) (fs.File, error) {
 // table is truth.auctions in memory.
 type table struct {
 	mu   sync.Mutex
+	hide string // "row" or "won": the totals miss one
 	rows map[string][]truth.Row
 	lose bool // the table takes rows and keeps none
 	down string
@@ -392,6 +474,12 @@ func (t *table) Totals(_ context.Context, run string) (truth.Totals, error) {
 		case truth.Timeout:
 			out.Timeout++
 		}
+	}
+	switch t.hide {
+	case "row":
+		out.Rows--
+	case "won":
+		out.Won--
 	}
 	return out, nil
 }

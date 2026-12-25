@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -617,6 +618,28 @@ func TestHungBidder(t *testing.T) {
 		res = do(t, cfg, steady())
 		if res.Total.Unsent == 0 || res.Valid || res.Total.Sent+res.Total.Unsent != res.Total.Scheduled ||
 			res.Truth.InTable != res.Total.Sent {
+			t.Errorf("%+v %v", res.Total.Counts, res.InvalidReasons)
+		}
+	})
+}
+
+// The bound of the laboratory itself: of the requests to a bidder that hangs
+// no more than it are ever waiting, and the rest make the run invalid.
+func TestBoundOfWaitingRequests(t *testing.T) {
+	bubble(t, func(t *testing.T, f *settings.Files) {
+		start := time.Now()
+		var atOnce atomic.Int64 // sent before the first wait is over
+		b := &bidder{do: func(*asked, int, time.Duration) behaviour {
+			if time.Since(start) < waitLimit {
+				atOnce.Add(1)
+			}
+			return behaviour{hang: true}
+		}}
+		res := do(t, config(f, b, &table{}), steady("load.rps=2000", "duration=10s"))
+		if got := atOnce.Load(); got != 8_000 {
+			t.Error("waiting at once:", got)
+		}
+		if res.Total.Unsent == 0 || res.Valid {
 			t.Errorf("%+v %v", res.Total.Counts, res.InvalidReasons)
 		}
 	})

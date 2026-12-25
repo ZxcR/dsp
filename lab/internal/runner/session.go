@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,10 +30,14 @@ type session struct {
 	begin    *reading          // at the end of the warm-up
 	end      *reading          // when the sending has ended
 	steps    []stepData
-	lab      []busy // of the cores of lab, at every look
+	lab      []idleAt // of the cores of lab, at every look
 	restarts []string
 	traced   bool
 	others   map[string]record.Service // memory of the other services
+	// idle are the counters of the other containers before the load.
+	idle map[string]host.Cgroup
+	// stopped: lab run itself has stopped the load.
+	stopped bool
 	// broken are the sources that could not be read; each is a reason.
 	broken []string
 }
@@ -48,9 +53,9 @@ type reading struct {
 
 type stepData struct{ shed, lab *float64 }
 
-type busy struct {
+type idleAt struct {
 	at   time.Time
-	busy time.Duration // of all cores of lab
+	idle time.Duration // of all cores of lab
 }
 
 // note tells a person where the run is.
@@ -90,16 +95,21 @@ func (s *session) read(ctx context.Context) *reading {
 // do brings the stand to the conditions of the scenario and gives the load.
 func (s *session) do(ctx context.Context) error {
 	p, rec := &s.plan, s.rec
-	running, err := s.Orch.Containers(ctx)
+	running, err := s.stand().Containers(ctx)
 	if err != nil {
 		return err
 	}
+	// Restarted programs run the images they ran, not what their tags name now.
+	running = s.asRunning(ctx, running)
 	seed := orch.Service{Name: SeedService, Image: p.Variant.Images["lab"]}
 	if seed.Image == "" {
 		seed.Image = imageOf(running, "lab")
 	}
+	if seed.Image == "" {
+		return errors.New("service lab is not running: make up first")
+	}
 	s.note("writing the snapshot")
-	if err := s.Orch.RunOnce(ctx, seed, p.seedArgs()); err != nil {
+	if err := s.stand().RunOnce(ctx, seed, p.seedArgs()); err != nil {
 		return fmt.Errorf("write the snapshot: %w", err)
 	}
 
@@ -119,7 +129,7 @@ func (s *session) do(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(replaced) > 0 {
+	if len(replaced.Services) > 0 {
 		data, err := json.Marshal(replaced)
 		if err == nil {
 			err = os.WriteFile(filepath.Join(s.Runs, replacedFile), data, 0o644)
@@ -130,11 +140,11 @@ func (s *session) do(ctx context.Context) error {
 	}
 	since := s.Now()
 	s.note("restarting the services")
-	if err := s.Orch.Restart(ctx, restart); err != nil {
+	if err := s.stand().Restart(ctx, restart); err != nil {
 		return fmt.Errorf("restart the services: %w", err)
 	}
 
-	containers, err := s.Orch.Containers(ctx)
+	containers, err := s.stand().Containers(ctx)
 	if err != nil {
 		return err
 	}
@@ -153,6 +163,7 @@ func (s *session) do(ctx context.Context) error {
 	}
 	first, at := s.sample()
 	s.before = &reading{at: at, host: first}
+	s.idle = s.otherGroups(containers)
 	cores := s.cores()
 	rec.Env.ControlBefore = s.control(ctx, cores)
 	if err := ctx.Err(); err != nil {
@@ -181,6 +192,9 @@ func (s *session) do(ctx context.Context) error {
 	if rec.Exchange, err = s.x.result(steady); err != nil {
 		return fmt.Errorf("the result of the load: %w", err)
 	}
+	if rec.Exchange.Stopped && !s.stopped {
+		s.fail("нагрузку остановил не lab run: замерена только часть прогона")
+	}
 	if rec.Truth, err = s.x.totals(steady, rec.RunID); err != nil {
 		rec.Truth = nil
 		s.fail("truth.auctions не прочитана: %v", err)
@@ -188,7 +202,7 @@ func (s *session) do(ctx context.Context) error {
 	if ctx.Err() == nil {
 		rec.Env.ControlAfter = s.control(ctx, cores)
 	}
-	after, err := s.Orch.Containers(steady)
+	after, err := s.stand().Containers(steady)
 	if err != nil {
 		s.fail("состояние контейнеров не прочитано: %v", err)
 	} else {
@@ -199,18 +213,34 @@ func (s *session) do(ctx context.Context) error {
 	return nil
 }
 
-// memoryOfOthers is for the report alone: no verdict depends on it.
-func (s *session) memoryOfOthers(list []orch.Container) {
-	s.others = map[string]record.Service{}
+// otherGroups are the cgroups of the containers that are not measured; what
+// cannot be read is missing.
+func (s *session) otherGroups(list []orch.Container) map[string]host.Cgroup {
+	out := map[string]host.Cgroup{}
 	for _, c := range list {
 		if c.Service == "bidder" || c.Service == "lab" {
 			continue
 		}
 		got, _ := s.Host.Read([]string{c.ID})
 		if g, ok := got.Groups[c.ID]; ok {
-			s.others[c.Service] = record.Service{MemoryBytes: g.Memory, PeakBytes: g.Peak}
+			out[c.Service] = g
 		} else {
 			s.rec.Notes = append(s.rec.Notes, "память сервиса "+c.Service+" не прочитана")
+		}
+	}
+	return out
+}
+
+// memoryOfOthers is for the report alone: no verdict depends on it. A storage at
+// its limit is warned about, as it may slow the bidder down.
+func (s *session) memoryOfOthers(list []orch.Container) {
+	s.others = map[string]record.Service{}
+	after := s.otherGroups(list)
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		g := after[name]
+		s.others[name] = record.Service{MemoryBytes: g.Memory, PeakBytes: g.Peak}
+		if a, ok := s.idle[name]; ok && (g.AtLimit > a.AtLimit || g.OOM > a.OOM || g.OOMKill > a.OOMKill) {
+			s.rec.Notes = append(s.rec.Notes, "предупреждение: контейнер "+name+" упирался в предел памяти (прогон не бракуется)")
 		}
 	}
 }
@@ -246,19 +276,19 @@ func (s *session) control(ctx context.Context, cores []int) float64 {
 func (s *session) searchLogs(ctx context.Context, since time.Time) {
 	logs := map[string][]byte{}
 	for _, service := range []string{"bidder", "lab"} {
-		text, err := s.Orch.Logs(ctx, service, since)
+		text, err := s.stand().Logs(ctx, service, since)
 		if err != nil {
 			s.fail("логи %s не прочитаны: %v", service, err)
 			return
 		}
 		logs[service] = text
 	}
-	m, err := s.plan.market()
+	leaks, err := searchLogs(logs, s.plan.market, s.plan.settings.Traffic.Users)
 	if err != nil {
 		s.fail("логи не просмотрены: %v", err)
 		return
 	}
-	s.rec.Leaks, s.rec.LogsSearched = searchLogs(logs, m, s.plan.settings.Traffic.Users), true
+	s.rec.Leaks, s.rec.LogsSearched = leaks, true
 }
 
 // load looks at the run until it is over: it reads the bidder and the machine at
@@ -282,9 +312,9 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 	interrupt := ctx.Done()
 	timer := time.NewTimer(poll)
 	defer timer.Stop()
-	stopped, failures := false, 0
+	failures := 0
 	stop := func() error {
-		stopped = true
+		s.stopped = true
 		if err := s.x.stop(steady); err != nil {
 			return fmt.Errorf("stop the load: %w", err)
 		}
@@ -323,16 +353,16 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 			return errors.New("lab exchange lost the run: it was restarted")
 		}
 		running := status.State == exchange.StateRunning || status.State == exchange.StatePreparing
-		if running && s.begin == nil && !now.Before(measure) && !stopped {
+		if running && s.begin == nil && !now.Before(measure) && !s.stopped {
 			s.begin = s.read(steady)
 			last = s.begin
 		}
-		if running && step > 0 && last != nil && !now.Before(nextStep) && !stopped {
+		if running && step > 0 && last != nil && !now.Before(nextStep) && !s.stopped {
 			cur := s.read(steady)
 			data := s.step(last, cur)
 			s.steps = append(s.steps, data)
 			last, nextStep = cur, nextStep.Add(step)
-			if data.shed != nil && *data.shed > maxShed {
+			if data.shed != nil && *data.shed > record.MaxShedShare {
 				if err := stop(); err != nil {
 					return err
 				}
@@ -340,7 +370,7 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		}
 		if running && s.begin != nil {
 			got, at := s.sample()
-			s.lab = append(s.lab, busy{at, s.labBusyTime(got)})
+			s.lab = append(s.lab, idleAt{at, s.labIdle(got)})
 			s.trace(steady, status.RecentP99Us, limitMs)
 		}
 		if !running && s.begin != nil && s.end == nil {
@@ -353,7 +383,7 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		if now.After(deadline.Add(stopLimit)) {
 			return errors.New("the load did not end in time")
 		}
-		if now.After(deadline) && !stopped {
+		if now.After(deadline) && !s.stopped {
 			s.fail("нагрузка не кончилась в срок и остановлена")
 			if err := stop(); err != nil {
 				return err
@@ -362,28 +392,32 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 	}
 }
 
-// labBusyTime is the busy time of the cores of lab since the start of the
-// machine.
-func (s *session) labBusyTime(sample host.Sample) time.Duration {
+// labIdle is the idle time of the cores of lab since the start of the machine.
+func (s *session) labIdle(sample host.Sample) time.Duration {
 	var sum time.Duration
 	for _, core := range s.before.host.Groups[s.ids["lab"]].CPUs {
-		sum += sample.Cores[core].Busy
+		sum += sample.Cores[core].Idle
 	}
 	return sum
 }
 
-func (s *session) labShare(busy, over time.Duration) *float64 {
+// labShare is how busy the cores of lab were over a span in which they were idle
+// for idle.
+func (s *session) labShare(idle, over time.Duration) *float64 {
 	n := len(s.before.host.Groups[s.ids["lab"]].CPUs)
 	if n == 0 || over <= 0 {
 		return nil
 	}
-	share := float64(busy) / float64(over) / float64(n)
+	share := 1 - float64(idle)/float64(over)/float64(n)
+	if share < -maxForeign {
+		s.fail("источник сломан: ядра lab простаивали дольше, чем шёл замер (%.0f %%)", -100*share)
+	}
 	return &share
 }
 
 // step is what one step of a ramp did to the bidder and to the cores of lab.
 func (s *session) step(from, to *reading) stepData {
-	data := stepData{lab: s.labShare(s.labBusyTime(to.host)-s.labBusyTime(from.host), to.at.Sub(from.at))}
+	data := stepData{lab: s.labShare(s.labIdle(to.host)-s.labIdle(from.host), to.at.Sub(from.at))}
 	a, okA := from.metrics.shed()
 	b, okB := to.metrics.shed()
 	requests := to.metrics.requests - from.metrics.requests

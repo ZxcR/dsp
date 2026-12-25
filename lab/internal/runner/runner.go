@@ -66,9 +66,6 @@ const (
 	maxControlDiff = 0.05
 	// requestSlack of the requests the bidder counted against those sent.
 	requestSlack = 0.01
-	// maxShed is the share of shed requests of a step that passes
-	// (decision 011, interpretation 22).
-	maxShed = 0.01
 )
 
 // The first business day is 1 January 2030 plus the number of the run times a
@@ -203,24 +200,110 @@ func (r *Runner) number(ctx context.Context, x exchangeClient) (uint64, error) {
 // ran before. It outlives a killed lab run.
 const replacedFile = ".replaced.json"
 
-// restore brings the services of an earlier run back to their settings.
-func (r *Runner) restore(ctx context.Context) error {
+type replacements struct {
+	Run      string            `json:"run"` // the mark of the containers
+	Services []replacedService `json:"services"`
+}
+
+type replacedService struct {
+	Name   string `json:"name"`
+	Before string `json:"before_image"`
+	// BeforeID is what Before named then.
+	BeforeID string `json:"before_image_id"`
+	Applied  string `json:"variant_image"` // Before if only variables differ
+}
+
+// restore brings the services of an earlier run back to their settings. Only a
+// container that the run itself made is touched: it has the mark of the run and
+// the image of the variant. One made since, by a deployment for example, is
+// left alone, and said tells about it.
+func (r *Runner) restore(ctx context.Context) (said string, err error) {
 	path := filepath.Join(r.Runs, replacedFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return "", nil
 	}
-	var services []orch.Service
+	var file replacements
 	if err == nil {
-		err = json.Unmarshal(data, &services)
+		err = json.Unmarshal(data, &file)
 	}
+	var running []orch.Container
 	if err == nil {
-		err = r.Orch.Restart(ctx, services)
+		running, err = r.stand().Containers(ctx)
+	}
+	var back []orch.Service
+	var others []string
+	if err == nil {
+		for _, s := range file.Services {
+			i := slices.IndexFunc(running, func(c orch.Container) bool { return c.Service == s.Name })
+			// A service that does not run at all was not replaced by anyone.
+			if i >= 0 && (running[i].Mark != file.Run || running[i].Image != s.Applied) {
+				others = append(others, s.Name)
+				continue
+			}
+			image := s.Before
+			if id, err := r.stand().ImageID(ctx, s.Before); s.BeforeID != "" && (err != nil || id != s.BeforeID) {
+				image = s.BeforeID
+			}
+			back = append(back, orch.Service{Name: s.Name, Image: image})
+		}
+		if len(back) > 0 {
+			err = r.stand().Restart(ctx, back)
+		}
 	}
 	if err != nil {
-		return fmt.Errorf("return the services to their settings: %w", err)
+		return "", fmt.Errorf("return the services to their settings: %w", err)
 	}
-	return os.Remove(path)
+	if len(others) > 0 {
+		said = fmt.Sprintf("замены прогона %s не откатывались: %s уже не в том виде, в каком их оставил прогон (новая выкладка?)",
+			file.Run, strings.Join(others, ", "))
+		r.Log.Warn(said)
+	}
+	return said, os.Remove(path)
+}
+
+// Limits of one call of the Orchestrator: a command that hangs must not hold
+// lab run, after Ctrl-C too.
+const (
+	listLimit    = time.Minute
+	restartLimit = 5 * time.Minute // "up --wait" itself waits 3 minutes
+	onceLimit    = 5 * time.Minute
+	logsLimit    = 2 * time.Minute
+)
+
+// bounded gives each call of the Orchestrator its limit.
+type bounded struct{ of orch.Orchestrator }
+
+func (r *Runner) stand() orch.Orchestrator { return bounded{r.Orch} }
+
+func (b bounded) Containers(ctx context.Context) ([]orch.Container, error) {
+	ctx, cancel := context.WithTimeout(ctx, listLimit)
+	defer cancel()
+	return b.of.Containers(ctx)
+}
+
+func (b bounded) ImageID(ctx context.Context, ref string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, listLimit)
+	defer cancel()
+	return b.of.ImageID(ctx, ref)
+}
+
+func (b bounded) Restart(ctx context.Context, services []orch.Service) error {
+	ctx, cancel := context.WithTimeout(ctx, restartLimit)
+	defer cancel()
+	return b.of.Restart(ctx, services)
+}
+
+func (b bounded) RunOnce(ctx context.Context, service orch.Service, args []string) error {
+	ctx, cancel := context.WithTimeout(ctx, onceLimit)
+	defer cancel()
+	return b.of.RunOnce(ctx, service, args)
+}
+
+func (b bounded) Logs(ctx context.Context, service string, since time.Time) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, logsLimit)
+	defer cancel()
+	return b.of.Logs(ctx, service, since)
 }
 
 // Run does one run. The caller holds Lock. The record is nil if the run did not
@@ -231,9 +314,13 @@ func (r *Runner) Run(ctx context.Context, o Options) (*record.Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := r.images(ctx, o.Variant); err != nil {
+		return nil, err
+	}
 	// Before anything else: what a killed lab run left may keep the exchange
 	// from answering.
-	if err := r.restore(ctx); err != nil {
+	said, err := r.restore(ctx)
+	if err != nil {
 		return nil, err
 	}
 	x := exchangeClient{web{r.HTTP}, strings.TrimSuffix(r.Exchange, "/")}
@@ -253,18 +340,25 @@ func (r *Runner) Run(ctx context.Context, o Options) (*record.Record, error) {
 	rec := &record.Record{
 		RunID: strconv.FormatUint(n, 10), Run: n, Scenario: o.Scenario, Seed: p.seed,
 		Shape: s.Scenario.Load.Shape, RPS: max(s.Scenario.Load.RPS, s.Scenario.Load.StartRPS),
-		Sets: p.sets, Variant: o.Variant.Names, Verify: s.Scenario.Verify, Limits: limitsOf(s.Scenario),
+		Sets: p.sets, Variant: o.Variant.Names, Verify: s.Scenario.Verify, Limits: limitsOf(o.Scenario, s.Scenario),
 		StartedMs: r.Now().UnixMilli(), SettingsHash: r.hash(p), Skipped: skipped(s.Scenario),
 	}
 	if err := os.Mkdir(filepath.Join(r.Runs, rec.RunID), 0o755); err != nil {
 		return nil, fmt.Errorf("folder of the run: %w", err)
+	}
+	if said != "" {
+		rec.Notes = append(rec.Notes, said)
 	}
 	run := &session{Runner: r, plan: p, rec: rec, x: x}
 	err = run.do(ctx)
 
 	clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupLimit)
 	defer cancel()
-	if restored := r.restore(clean); restored != nil {
+	said, restored := r.restore(clean)
+	if said != "" {
+		rec.Notes = append(rec.Notes, said)
+	}
+	if restored != nil {
 		rec.Notes = append(rec.Notes, "замены остались в системе: следующий lab run вернёт настройки")
 		err = errors.Join(err, restored)
 	}
@@ -284,10 +378,16 @@ func (r *Runner) Run(ctx context.Context, o Options) (*record.Record, error) {
 	return rec, err
 }
 
-func limitsOf(s *settings.Scenario) record.Limits {
+func limitsOf(name string, s *settings.Scenario) record.Limits {
 	l := record.Limits{
 		TimeoutShareMax: s.Limits.TimeoutShareMax, P99MsMax: s.Limits.P99MsMax,
 		LateAnswerShareMax: s.Limits.LateAnswerShareMax, RecoverSMax: s.Limits.RecoverSMax,
+	}
+	// A bidder that refuses the requests answers fast and in time. The limit is
+	// in no file of configs/: in spike the refusals are expected.
+	if name == "steady" {
+		limit := record.MaxShedShare
+		l.ShedShareMax = &limit
 	}
 	return l
 }
@@ -323,7 +423,8 @@ func (r *Runner) hash(p plan) string {
 
 // services are the restarts of a run: what each service gets and what brings it
 // back. replaced is empty if a run changes nothing but the variables of the lab.
-func (p *plan) services(running []orch.Container, lab map[string]string) (restart, replaced []orch.Service, err error) {
+func (p *plan) services(running []orch.Container, lab map[string]string) (restart []orch.Service, replaced replacements, err error) {
+	replaced.Run = lab["DSP_LAB_RUN_ID"]
 	env := map[string]map[string]string{"bidder": maps.Clone(lab)}
 	changed := map[string]bool{}
 	for key, value := range p.settings.Services {
@@ -350,15 +451,20 @@ func (p *plan) services(running []orch.Container, lab map[string]string) (restar
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		image := imageOf(running, name)
 		if image == "" {
-			return nil, nil, fmt.Errorf("service %s is not running: make up first", name)
+			return nil, replaced, fmt.Errorf("service %s is not running: make up first", name)
 		}
-		if changed[name] {
-			replaced = append(replaced, orch.Service{Name: name, Image: image})
-		}
+		before := image
 		if v := p.Variant.Images[name]; v != "" {
 			image = v
 		}
-		restart = append(restart, orch.Service{Name: name, Image: image, Env: env[name]})
+		service := orch.Service{Name: name, Image: image, Env: env[name]}
+		if changed[name] {
+			service.Mark = replaced.Run
+			replaced.Services = append(replaced.Services, replacedService{
+				Name: name, Before: before, BeforeID: imageIDOf(running, name), Applied: image,
+			})
+		}
+		restart = append(restart, service)
 	}
 	return restart, replaced, nil
 }
@@ -370,6 +476,39 @@ func imageOf(list []orch.Container, service string) string {
 		}
 	}
 	return ""
+}
+
+func imageIDOf(list []orch.Container, service string) string {
+	for _, c := range list {
+		if c.Service == service {
+			return c.ImageID
+		}
+	}
+	return ""
+}
+
+// asRunning gives each container the reference that names the image it runs: a
+// build since its start may have moved its tag to another image, and a restart
+// must not deploy that one.
+func (r *Runner) asRunning(ctx context.Context, running []orch.Container) []orch.Container {
+	out := slices.Clone(running)
+	for i, c := range out {
+		if id, err := r.stand().ImageID(ctx, c.Image); err != nil || id != c.ImageID {
+			out[i].Image = c.ImageID
+		}
+	}
+	return out
+}
+
+// images checks that the images of the variant are on this machine, before
+// anything is touched.
+func (r *Runner) images(ctx context.Context, v Variant) error {
+	for _, service := range slices.Sorted(maps.Keys(v.Images)) {
+		if _, err := r.stand().ImageID(ctx, v.Images[service]); err != nil {
+			return fmt.Errorf("image of the variant for %s: %w", service, err)
+		}
+	}
+	return nil
 }
 
 // seedArgs are the arguments of lab seed for the run.

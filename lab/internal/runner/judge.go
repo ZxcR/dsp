@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,7 +90,7 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 	bidder, lab := s.before.host.Groups[s.ids["bidder"]], s.before.host.Groups[s.ids["lab"]]
 	all := len(s.before.host.Cores)
 	rec.Pinned = len(bidder.CPUs) > 0 && len(lab.CPUs) > 0 && len(bidder.CPUs) < all && len(lab.CPUs) < all &&
-		len(s.cores()) == len(bidder.CPUs)+len(lab.CPUs)
+		apart(bidder.CPUs, lab.CPUs, s.before.host.Siblings)
 	if !rec.Pinned && !s.plan.AllowUnpinned {
 		bad("у bidder и lab нет своих ядер %s", wholeRun)
 	}
@@ -108,36 +109,43 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 		return
 	}
 	first, last := s.before.host, end.host
-	if last.SwapPages > first.SwapPages {
-		rec.Env.SwapPages = last.SwapPages - first.SwapPages
-		bad("swap: %d страниц %s", rec.Env.SwapPages, wholeRun)
-	}
+	rec.Env.SwapPages = last.SwapPages - min(first.SwapPages, last.SwapPages)
+	rec.Env.ContainerSwapPages = map[string]uint64{}
 	rec.Env.Services = map[string]record.Service{}
 	maps.Copy(rec.Env.Services, s.others)
 	var used time.Duration
 	for _, name := range []string{"bidder", "lab"} {
 		id := s.ids[name]
 		a, b, to := first.Groups[id], s.begin.host.Groups[id], last.Groups[id]
+		rec.Env.ContainerSwapPages[name] = to.SwapPages - min(a.SwapPages, to.SwapPages)
 		if to.AtLimit > a.AtLimit || to.OOM > a.OOM || to.OOMKill > a.OOMKill {
 			bad("контейнер %s упёрся в предел памяти %s", name, wholeRun)
 		}
 		used += to.CPU - b.CPU
 		rec.Env.Services[name] = record.Service{CPUSeconds: (to.CPU - b.CPU).Seconds(), MemoryBytes: to.Memory, PeakBytes: to.Peak}
 	}
+	if pages := swapPagesOfTheRule(rec.Env); pages > 0 {
+		bad("swap у контейнеров bidder и lab: %d страниц %s", pages, wholeRun)
+	}
 	if !rec.Pinned {
 		return
 	}
 	window := end.at.Sub(s.begin.at)
-	var tasks time.Duration
 	cores := s.cores()
+	// Busy is all that was not idle: see host.Core.
+	capacity := window * time.Duration(len(cores))
+	taken := capacity
 	for _, c := range cores {
-		tasks += last.Cores[c].Tasks - s.begin.host.Cores[c].Tasks
+		taken -= last.Cores[c].Idle - s.begin.host.Cores[c].Idle
 	}
-	if window > 0 {
-		foreign := max(0, float64(tasks-used)/float64(window)/float64(len(cores)))
+	if capacity > 0 {
+		foreign := float64(taken-used) / float64(capacity)
 		rec.Env.ForeignShare = &foreign
-		if foreign > maxForeign {
+		switch {
+		case foreign > maxForeign:
 			bad("чужая нагрузка на ядрах bidder и lab: %.1f %% %s", 100*foreign, wholeRun)
+		case foreign < -maxForeign:
+			s.fail("источник сломан: контейнеры заняли на %.1f %% больше, чем были заняты их ядра", -100*foreign)
 		}
 	}
 	// The steps of a ramp are told one by one.
@@ -161,10 +169,27 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 	}
 }
 
+// swapPagesOfTheRule are the swapped pages that make a run invalid: those of
+// the containers of bidder and lab (decision 011, 8). The pages of the whole
+// machine are in the record and spoil nothing: other programs swap too.
+func swapPagesOfTheRule(env record.Env) uint64 {
+	return env.ContainerSwapPages["bidder"] + env.ContainerSwapPages["lab"]
+}
+
+// apart reports whether the two sets have no physical core in common.
+func apart(a, b []int, siblings map[int][]int) bool {
+	for _, core := range a {
+		if slices.ContainsFunc(append(slices.Clone(siblings[core]), core), func(s int) bool { return slices.Contains(b, s) }) {
+			return false
+		}
+	}
+	return true
+}
+
 // busiest is the largest share of the cores of lab over any busyWindow of the
 // measurement, or over all of it if it is shorter.
 func (s *session) busiest(from, to *reading) *float64 {
-	points := []busy{{from.at, s.labBusyTime(from.host)}}
+	points := []idleAt{{from.at, s.labIdle(from.host)}}
 	points = append(points, s.lab...)
 	var out *float64
 	i := 0
@@ -173,14 +198,14 @@ func (s *session) busiest(from, to *reading) *float64 {
 			i++
 		}
 		if over := points[j].at.Sub(points[i].at); over >= busyWindow {
-			if v := s.labShare(points[j].busy-points[i].busy, over); v != nil && (out == nil || *v > *out) {
+			if v := s.labShare(points[j].idle-points[i].idle, over); v != nil && (out == nil || *v > *out) {
 				out = v
 			}
 		}
 	}
 	if out == nil {
 		last := points[len(points)-1]
-		out = s.labShare(last.busy-points[0].busy, last.at.Sub(points[0].at))
+		out = s.labShare(last.idle-points[0].idle, last.at.Sub(points[0].at))
 	}
 	return out
 }
@@ -223,7 +248,7 @@ func (s *session) judgeBidder() {
 }
 
 // judgeRamp finds the knee: the last step where the limits of the scenario held
-// and at most maxShed of the requests were shed, all steps before it too.
+// and at most record.MaxShedShare of the requests were shed, all steps before it too.
 func (s *session) judgeRamp(bad func(string, ...any)) {
 	rec := s.rec
 	res := rec.Exchange
@@ -265,7 +290,7 @@ const unjudged = "unjudged"
 // never lets the bidder be blamed.
 func stepEnd(step record.Step) string {
 	busy := step.LabBusy != nil && *step.LabBusy > maxLabBusy
-	shed := step.ShedShare != nil && *step.ShedShare > maxShed
+	shed := step.ShedShare != nil && *step.ShedShare > record.MaxShedShare
 	switch {
 	case shed && !busy, step.Verdict == exchange.VerdictBidder && !busy:
 		return exchange.VerdictBidder

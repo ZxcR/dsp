@@ -2,6 +2,7 @@ package record
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -45,8 +46,10 @@ type Metric struct {
 // Compared are pairs of runs.
 type Compared struct {
 	Metrics []Metric
-	Used    []string // "base/variant"
-	Dropped []string // and why
+	// Warnings are differences that make the figures unfair to compare.
+	Warnings []string
+	Used     []string // "base/variant"
+	Dropped  []string // and why
 }
 
 type figure struct {
@@ -72,6 +75,10 @@ var figures = []figure{
 	}},
 }
 
+func isShare(f figure) bool {
+	return slices.ContainsFunc(shares, func(s figure) bool { return s.name == f.name })
+}
+
 func percentileOf(of func(*Record) int64) func(*Record) (float64, bool) {
 	return func(r *Record) (float64, bool) {
 		if r.Exchange == nil {
@@ -80,6 +87,50 @@ func percentileOf(of func(*Record) int64) func(*Record) (float64, bool) {
 		v := of(r)
 		return float64(v), v > 0
 	}
+}
+
+// maxShareGap is the difference of the medians of a share, base against
+// variant, above which they are told apart: one point of a hundred. It is no
+// threshold of acceptance, only the line of a warning.
+const maxShareGap = 0.01
+
+// shares are what the bidder did with the requests: a variant that sheds or
+// refuses more spends less and answers sooner without being faster.
+var shares = []figure{
+	{"доля shed, %", false, func(r *Record) (float64, bool) {
+		if r.Bidder.ShedShare == nil {
+			return 0, false
+		}
+		return 100 * *r.Bidder.ShedShare, true
+	}},
+	{"доля ставок, %", false, func(r *Record) (float64, bool) {
+		if !requests(r) {
+			return 0, false
+		}
+		return 100 * float64(bids(r)) / float64(r.Exchange.Total.Sent), true
+	}},
+}
+
+// alike refuses runs of one side that did not run the same: their differences
+// would be taken for noise.
+func alike(side string, runs []*Record) error {
+	for _, r := range runs[min(1, len(runs)):] {
+		first := runs[0]
+		if r.SettingsHash != first.SettingsHash {
+			return fmt.Errorf("compare: у прогонов %s разные настройки: хеш %s у %s и %s у %s",
+				side, first.SettingsHash, first.RunID, r.SettingsHash, r.RunID)
+		}
+		names := slices.Concat(slices.Collect(maps.Keys(first.Images)), slices.Collect(maps.Keys(r.Images)))
+		slices.Sort(names)
+		for _, name := range slices.Compact(names) {
+			if r.Images[name] != first.Images[name] {
+				return fmt.Errorf("compare: у прогонов %s разные образы %s: %q у %s и %q у %s",
+					side, name, first.Images[name].Ref+" "+first.Images[name].ID, first.RunID,
+					r.Images[name].Ref+" "+r.Images[name].ID, r.RunID)
+			}
+		}
+	}
+	return nil
 }
 
 // unfit says why a run takes no part, "" if it does.
@@ -134,20 +185,39 @@ func Compare(base, variant []*Record) (Compared, error) {
 		out.Used = append(out.Used, name)
 		pairs = append(pairs, [2]*Record{b, v})
 	}
-	for _, f := range figures {
+	for i, side := range []string{"базы", "варианта"} {
+		var used []*Record
+		for _, p := range pairs {
+			used = append(used, p[i])
+		}
+		if err := alike(side, used); err != nil {
+			return out, err
+		}
+	}
+	for _, f := range slices.Concat(figures, shares) {
 		var bases, variants, d []float64
 		for _, p := range pairs {
 			b, okB := f.of(p[0])
 			v, okV := f.of(p[1])
-			if okB && okV && b > 0 && v > 0 {
+			// A share may be zero; a figure with an interval may not.
+			if okB && okV && (!f.main && isShare(f) || b > 0 && v > 0) {
 				bases, variants = append(bases, b), append(variants, v)
-				d = append(d, math.Log(v)-math.Log(b))
+				if f.main {
+					d = append(d, math.Log(v)-math.Log(b))
+				}
 			}
 		}
-		m := Metric{Name: f.name, Main: f.main, Pairs: len(d), Verdict: None}
-		if len(d) > 0 {
+		m := Metric{Name: f.name, Main: f.main, Pairs: len(bases), Verdict: None}
+		if len(bases) > 0 {
 			m.BaseMedian, m.VarMedian = median(bases), median(variants)
-			m.Change = m.VarMedian/m.BaseMedian - 1
+			if m.BaseMedian > 0 {
+				m.Change = m.VarMedian/m.BaseMedian - 1
+			}
+			if isShare(f) && math.Abs(m.VarMedian-m.BaseMedian) > 100*maxShareGap {
+				out.Warnings = append(out.Warnings, fmt.Sprintf(
+					"%s расходится: %.2f у базы и %.2f у варианта. Бидер делает разную работу, скорость сравнивать нечестно",
+					m.Name, m.BaseMedian, m.VarMedian))
+			}
 		}
 		if f.main && len(d) >= minPairs {
 			mean, half := interval(d)
@@ -203,6 +273,9 @@ func (c Compared) Markdown() string {
 	line("Пары (база/вариант): %s", cmpOr(strings.Join(c.Used, ", "), "нет"))
 	for _, d := range c.Dropped {
 		line("Не участвует %s", d)
+	}
+	for _, w := range c.Warnings {
+		line("**Предупреждение:** %s", w)
 	}
 	line("")
 	line("| Показатель | Пар | Медиана базы | Медиана варианта | Разница | Интервал | Вывод |")

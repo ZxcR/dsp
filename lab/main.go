@@ -5,7 +5,8 @@
 //	lab exchange     serve the admin address and the control of the exchange
 //	                 simulator (POST /run, see lab/internal/exchange); needs
 //	                 the settings of lab seed and of lab migrate; the bidder is
-//	                 at DSP_LAB_BIDDER_URL
+//	                 at DSP_LAB_BIDDER_URL; its profiles, with the run_id of the
+//	                 run, go to DSP_OBS_PYROSCOPE_URL if it is set
 //	lab migrate      apply the migrations of the ClickHouse database truth
 //	lab healthcheck  ask /readyz of the running server, exit 0 or 1
 //	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M]
@@ -44,6 +45,7 @@ import (
 	"dsp-lab/lab/internal/admin"
 	"dsp-lab/lab/internal/chmigrate"
 	"dsp-lab/lab/internal/exchange"
+	"dsp-lab/lab/internal/profiles"
 	"dsp-lab/lab/internal/seed"
 	"dsp-lab/lab/internal/settings"
 	"dsp-lab/lab/internal/truth"
@@ -58,6 +60,8 @@ const (
 	defaultConfigDir = "configs"
 	bidderURLSetting = "DSP_LAB_BIDDER_URL"
 	defaultBidderURL = "http://bidder:8080"
+	// pyroscopeSetting is where lab exchange sends its profiles; empty: nowhere.
+	pyroscopeSetting = "DSP_OBS_PYROSCOPE_URL"
 
 	exitOK    = 0
 	exitError = 1
@@ -179,8 +183,12 @@ func serveExchange(ctx context.Context, environ []string, log *slog.Logger) erro
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	sender := profiles.Start(lookup(environ, pyroscopeSetting), admin.BuildVersion(),
+		lookup(environ, "DSP_LAB_RUN_ID"), log, time.Now)
+	defer sender.Close()
 	metrics := exchange.NewMetrics()
 	manager := exchange.NewManager(ctx, exchange.Config{
+		OnRun: sender.Run,
 		Files: files, Store: store, Log: log, Now: time.Now, Metrics: metrics,
 		Target: cmp.Or(lookup(environ, bidderURLSetting), defaultBidderURL),
 	})

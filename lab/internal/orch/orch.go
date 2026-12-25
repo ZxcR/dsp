@@ -14,6 +14,9 @@ type Container struct {
 	ImageID string `json:"image_id"` // what the reference was then
 	Started string `json:"started"`
 	Restart int    `json:"restarts"`
+	// Mark is Service.Mark of the restart that made the container, "" if it was
+	// made by anything else, a new deployment among them.
+	Mark string `json:"mark,omitempty"`
 }
 
 // Service is what a restart changes of one service.
@@ -21,6 +24,8 @@ type Service struct {
 	Name  string            `json:"name"`
 	Image string            `json:"image"` // "" leaves the one of the settings
 	Env   map[string]string `json:"env,omitempty"`
+	// Mark labels the container of a service that runs with replacements.
+	Mark string `json:"mark,omitempty"`
 }
 
 // Orchestrator restarts services and tells about them. Kafka and the storages
@@ -28,6 +33,9 @@ type Service struct {
 type Orchestrator interface {
 	// Containers are the running ones of the stand.
 	Containers(ctx context.Context) ([]Container, error)
+	// ImageID is the id of the image that the reference names now; an error if
+	// the machine has no such image.
+	ImageID(ctx context.Context, ref string) (string, error)
 	// Restart makes the named services anew with their replacements and returns
 	// when they are ready. A service without replacements is as configured.
 	Restart(ctx context.Context, services []Service) error

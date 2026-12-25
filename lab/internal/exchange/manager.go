@@ -50,6 +50,10 @@ func (m *Manager) Start(req Request) error {
 	go func() {
 		defer close(done)
 		defer cancel()
+		if tell := m.cfg.OnRun; tell != nil {
+			tell(p.RunID)
+			defer tell("")
+		}
 		r.execute(ctx)
 	}()
 	return nil

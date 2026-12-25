@@ -167,7 +167,7 @@ func abCommand(ctx context.Context, c *cli, args []string) (int, error) {
 	if result.Report != "" {
 		c.printf("%s\nreport: %s\n", result.Compared.Markdown(), result.Report)
 	}
-	if err != nil || result.Failed() {
+	if err != nil || !result.OK() {
 		return exitError, err
 	}
 	return exitOK, nil

@@ -295,7 +295,7 @@ func TestLeaksAreFoundAndNotPrinted(t *testing.T) {
 func TestAB(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, runs := newStand(t), t.TempDir()
-		s.answer = func(int, *asked) reply { return reply{bid: true, delay: time.Millisecond} }
+		s.answer = func(int, *asked) reply { return reply{delay: time.Millisecond} }
 		variant, err := ParseVariant([]string{"env.bidder.GOGC=400", "image.lab=new"})
 		if err != nil {
 			t.Fatal(err)
@@ -321,7 +321,7 @@ func TestAB(t *testing.T) {
 				t.Error(i, got.Base[i].Variant, got.Variant[i].Variant)
 			}
 		}
-		if !got.Compared.Concluded() || len(got.Compared.Used) != 3 || got.Compared.Metrics[0].Verdict != record.Same {
+		if !got.OK() || len(got.Compared.Used) != 3 || got.Compared.Metrics[0].Verdict != record.Same {
 			t.Errorf("%+v", got.Compared)
 		}
 		if data, err := os.ReadFile(got.Report); err != nil || !strings.Contains(string(data), "не видно разницы") {

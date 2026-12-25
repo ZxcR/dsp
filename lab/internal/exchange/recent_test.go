@@ -1,6 +1,7 @@
 package exchange
 
 import (
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -53,6 +54,33 @@ func TestRecentP99(t *testing.T) {
 		}
 		if got := m.Status().RecentP99Us; got != 0 {
 			t.Error("after the run", got)
+		}
+	})
+}
+
+// The label of the profiles is told when a run begins and when it is over.
+func TestOnRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var told []string
+		cfg := config(files(t), &bidder{}, &table{})
+		cfg.OnRun = func(id string) {
+			mu.Lock()
+			defer mu.Unlock()
+			told = append(told, id)
+		}
+		m := NewManager(t.Context(), cfg)
+		defer m.Close()
+		for _, id := range []string{"", "eight"} {
+			req := steady("duration=10s")
+			req.RunID = id
+			finish(t, m, req)
+		}
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(told) != 4 || told[0] == "" || told[1] != "" || told[2] != "eight" || told[3] != "" {
+			t.Errorf("%q", told)
 		}
 	})
 }

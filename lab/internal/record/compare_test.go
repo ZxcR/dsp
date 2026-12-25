@@ -144,3 +144,67 @@ func TestCompareRefuses(t *testing.T) {
 		t.Error(err, c.Metrics)
 	}
 }
+
+// Runs of one side that did not run the same are not noise.
+func TestCompareWantsAlikeRuns(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	for name, tc := range map[string]struct {
+		spoil func(r *Record)
+		want  string
+	}{
+		"settings": {func(r *Record) { r.SettingsHash = "other" }, "разные настройки"},
+		"image":    {func(r *Record) { r.Images = map[string]Image{"bidder": {Ref: "b:v2", ID: "2"}} }, "разные образы bidder"},
+		"same tag": {func(r *Record) { r.Images = map[string]Image{"bidder": {Ref: "b:v1", ID: "2"}} }, "разные образы bidder"},
+	} {
+		for side := range 2 {
+			base, variant := pairs(r, 3, 1)
+			for _, run := range append(append([]*Record{}, base...), variant...) {
+				run.Images = map[string]Image{"bidder": {Ref: "b:v1", ID: "1"}}
+			}
+			tc.spoil([][]*Record{base, variant}[side][1])
+			if _, err := Compare(base, variant); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Error(name, side, err)
+			}
+		}
+	}
+	// Base and variant may differ from each other: that is what is compared.
+	base, variant := pairs(r, 3, 1)
+	for _, run := range variant {
+		run.SettingsHash, run.Images = "variant", map[string]Image{"bidder": {Ref: "b:v2", ID: "2"}}
+	}
+	if c, err := Compare(base, variant); err != nil || len(c.Used) != 3 {
+		t.Error(err, c)
+	}
+}
+
+// A variant that sheds or refuses more is told apart, whatever its speed.
+func TestCompareWarnsAboutShares(t *testing.T) {
+	r := rand.New(rand.NewPCG(9, 10))
+	for name, tc := range map[string]struct {
+		spoil func(r *Record)
+		warns string
+	}{
+		"same":       {func(r *Record) {}, ""},
+		"sheds":      {func(r *Record) { r.Bidder.ShedShare = ptr(0.05) }, "доля shed"},
+		"fewer bids": {func(r *Record) { r.Exchange.Total.Won, r.Exchange.Total.Nobid = 700, 300 }, "доля ставок"},
+	} {
+		base, variant := pairs(r, 3, 1)
+		for _, run := range append(append([]*Record{}, base...), variant...) {
+			run.Bidder.ShedShare = ptr(0)
+		}
+		for _, run := range variant {
+			tc.spoil(run)
+		}
+		c, err := Compare(base, variant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warned := strings.Join(c.Warnings, "\n")
+		if (tc.warns == "") != (warned == "") || !strings.Contains(warned, tc.warns) {
+			t.Error(name, c.Warnings)
+		}
+		if tc.warns != "" && !strings.Contains(c.Markdown(), "**Предупреждение:**") {
+			t.Error(name, c.Markdown())
+		}
+	}
+}

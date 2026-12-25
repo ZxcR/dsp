@@ -26,7 +26,9 @@ var (
 
 // searchLogs looks for numbers of users and tokens in the logs of the services
 // (TZ 4, I9). It counts and never keeps what it found.
-func searchLogs(logs map[string][]byte, m *market.Model, users int) []record.Leak {
+// The model of the market is built only if a log holds something that may be a
+// number of a user.
+func searchLogs(logs map[string][]byte, build func() (*market.Model, error), users int) ([]record.Leak, error) {
 	// Candidates first: the numbers of all users are made only if there are any.
 	candidates := map[string][]string{} // the number of 32 hex digits, where
 	for service, text := range logs {
@@ -42,6 +44,10 @@ func searchLogs(logs map[string][]byte, m *market.Model, users int) []record.Lea
 	}
 	found := map[[2]string]int{}
 	if len(candidates) > 0 {
+		m, err := build()
+		if err != nil {
+			return nil, err
+		}
 		for user := range users {
 			id := m.UserID(uint32(user))
 			for _, service := range candidates[id] {
@@ -63,7 +69,7 @@ func searchLogs(logs map[string][]byte, m *market.Model, users int) []record.Lea
 		out = append(out, record.Leak{Service: key[0], Kind: key[1], Count: n})
 	}
 	sortLeaks(out)
-	return out
+	return out, nil
 }
 
 func sortLeaks(leaks []record.Leak) {

@@ -105,13 +105,23 @@ func TestEveryReasonInvalidates(t *testing.T) {
 		fault func(s *stand)
 		want  string
 	}{
-		"swap": {func(s *stand) {
+		"swap of the bidder": {func(s *stand) {
 			s.machine = func(m *machineState, since time.Duration) {
 				if since > 45*time.Second {
-					m.swap = 3
+					m.ctrSwap["bidder1"] = 3
 				}
 			}
-		}, "swap: 3"},
+		}, "swap у контейнеров bidder и lab: 3"},
+		"swap of lab": {func(s *stand) {
+			s.machine = func(m *machineState, since time.Duration) {
+				if since > 45*time.Second {
+					m.ctrSwap["lab1"] = 2
+				}
+			}
+		}, "swap у контейнеров bidder и lab: 2"},
+		"swap of lab not read": {func(s *stand) {
+			s.machine = func(m *machineState, _ time.Duration) { m.missing = "sys/fs/cgroup/docker/lab1/memory.stat" }
+		}, "memory.stat"},
 		"memory limit of the bidder": {func(s *stand) {
 			s.machine = func(m *machineState, since time.Duration) { m.atLimit["bidder1"] = uint64(since / (40 * time.Second)) }
 		}, "контейнер bidder упёрся"},
@@ -242,7 +252,7 @@ func TestFailureKeepsNoReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []orch.Service{{Name: "bidder", Image: "dsp-bidder:v1"}, {Name: "lab", Image: "dsp-lab:v1"}}
-		if s.calls[0] != "restart bidder,lab" || !slices.EqualFunc(s.restarts[0], want, func(a, b orch.Service) bool {
+		if s.calls[1] != "restart bidder,lab" || !slices.EqualFunc(s.restarts[0], want, func(a, b orch.Service) bool {
 			return a.Name == b.Name && a.Image == b.Image && a.Env == nil
 		}) {
 			t.Error(s.calls, s.restarts[0])

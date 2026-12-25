@@ -63,7 +63,7 @@ func TestCommandsOnRecords(t *testing.T) {
 	for _, id := range []string{"1", "2", "3", "4", "5", "6", "7"} {
 		r := &record.Record{
 			RunID: id, Scenario: "steady", Shape: "const", Verify: []string{"valid"}, LogsSearched: true,
-			Exchange: &exchange.Result{Total: exchange.Summary{Counts: exchange.Counts{Sent: 10}, P99Us: 1000}},
+			Exchange: &exchange.Result{Total: exchange.Summary{Counts: exchange.Counts{Sent: 10, Won: 9}, P99Us: 1000}},
 			Bidder:   record.Bidder{CPUUsPerRequest: &cpu},
 		}
 		if id == "7" {
@@ -85,6 +85,8 @@ func TestCommandsOnRecords(t *testing.T) {
 		"verify 1 --check valid":               {exitOK, "valid"},
 		"verify 1 --check pause":               {exitError, "skipped"},
 		"verify 7":                             {exitError, "swap"},
+		"verify 7 --check latency":             {exitError, "swap"},
+		"verify 7 --check valid":               {exitError, "swap"},
 		"verify 9":                             {exitError, ""},
 		"verify ../1":                          {exitError, ""},
 		"verify":                               {exitUsage, ""},

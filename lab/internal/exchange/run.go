@@ -30,11 +30,16 @@ const (
 	waitLimit = 5 * time.Second
 	// lagLimit: a request sent later than this is behind the schedule.
 	lagLimit = 5 * time.Millisecond
-	// maxInflight bounds the memory of the exchange when the bidder hangs: a
-	// request on a connection of its own costs about 45 KB, and the container has
-	// 1 GB. It is no limit of a working run: a request above it is not sent, is
-	// counted and makes the run invalid.
-	maxInflight = 16_000
+	// maxInflight bounds the memory of the exchange when the bidder hangs: the
+	// container has 1 GB. Measured on the stand (steady 2000 requests a second,
+	// the bidder paused for 20 s) a request that waits on a connection of its own
+	// costs about 100 KB: at 10 153 of them the container was at its limit with
+	// 337 MB of heap, 383 MB of stacks (46 558 goroutines), 137 MB of kernel
+	// memory and 132 MB of sockets. With this bound the peak is to stay under
+	// about 850 MB. It is no limit of a working run, where 10 000 requests a
+	// second answered in 120 ms are about 1200 waiting: a request above it is not
+	// sent, is counted and makes the run invalid.
+	maxInflight = 8_000
 	// maxAnswer is the largest body that is read.
 	maxAnswer = 64 << 10
 	// maxExamples of invalid answers are kept.
@@ -65,6 +70,9 @@ type Config struct {
 	PoolSize  int           // 0: the size of the laboratory
 	Inflight  int           // 0: maxInflight
 	Limits    *truth.Limits // nil: truth.DefaultLimits
+	// OnRun is told the run_id when a run begins and "" when it is over; it
+	// must not block. nil: nobody is told.
+	OnRun func(runID string)
 }
 
 // Request starts a run.

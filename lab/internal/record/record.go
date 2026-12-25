@@ -61,12 +61,20 @@ type Record struct {
 	Trace        string `json:"trace,omitempty"` // file of the flight recorder
 }
 
+// MaxShedShare is the largest share of shed requests that passes: of a step of
+// a ramp (decision 011, interpretation 22) and of the measurement of steady
+// (decision 011, 9).
+const MaxShedShare = 0.01
+
 // Limits of the scenario; nil means none.
 type Limits struct {
 	TimeoutShareMax    *float64 `json:"timeout_share_max,omitempty"`
 	P99MsMax           *float64 `json:"p99_ms_max,omitempty"`
 	LateAnswerShareMax *float64 `json:"late_answer_share_max,omitempty"`
 	RecoverSMax        *float64 `json:"recover_s_max,omitempty"`
+	// ShedShareMax bounds the shed requests of the measurement: MaxShedShare
+	// in steady, no limit elsewhere (decision 011, 9).
+	ShedShareMax *float64 `json:"shed_share_max,omitempty"`
 }
 
 // Image a service ran.
@@ -77,7 +85,10 @@ type Image struct {
 
 // Env is what the machine did during the run.
 type Env struct {
-	SwapPages uint64 `json:"swap_pages"`
+	// SwapPages are pswpin and pswpout of the whole machine,
+	// ContainerSwapPages those of the cgroups of bidder and lab.
+	SwapPages          uint64            `json:"swap_pages"`
+	ContainerSwapPages map[string]uint64 `json:"container_swap_pages,omitempty"`
 	// ForeignShare is the time of the cores of bidder and lab taken by others,
 	// of the whole time of these cores in the measurement.
 	ForeignShare *float64 `json:"foreign_share,omitempty"`

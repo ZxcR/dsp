@@ -93,8 +93,10 @@ func (c *ClickHouse) LastRun(ctx context.Context) (uint64, error) {
 	return n, c.clean("find the last run in", err)
 }
 
+// The sum is taken in Int128: a plain sum of Int64 wraps around without a word.
+// A total that does not fit Int64 is an error.
 const totalsQuery = `SELECT count(), countIf(outcome = 'won'), countIf(outcome = 'invalid'),
-	countIf(outcome = 'timeout'), toInt64(sumIf(clear_price_micros, outcome = 'won'))
+	countIf(outcome = 'timeout'), accurateCast(sumIf(toInt128(clear_price_micros), outcome = 'won'), 'Int64')
 	FROM truth.auctions WHERE run_id = ?`
 
 // clean wraps an error without the password.

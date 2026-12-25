@@ -20,11 +20,11 @@ const Tick = 10 * time.Millisecond
 
 // Core is the time of one logical core since the start of the machine.
 type Core struct {
-	// Busy is all that is not idle or iowait.
-	Busy time.Duration
-	// Tasks is Busy without the interrupts: what cgroups are charged for, and
-	// the time taken by the hypervisor.
-	Tasks time.Duration
+	// Idle is idle and iowait. The busy time of a span is the span less the
+	// growth of Idle: the other columns of /proc/stat are sampled at the tick
+	// (CONFIG_TICK_CPU_ACCOUNTING) and do not add up to the exact usage_usec of
+	// the cgroups, while idle time is measured exactly by the tickless kernel.
+	Idle time.Duration
 }
 
 // Cgroup is the group of one container.
@@ -37,13 +37,18 @@ type Cgroup struct {
 	AtLimit, OOM, OOMKill uint64
 	Memory                int64 // bytes now
 	Peak                  int64 // bytes, 0 if the kernel does not tell
+	// SwapPages are pswpin and pswpout of memory.stat: the pages of this group.
+	SwapPages uint64
 }
 
 // Sample is one reading.
 type Sample struct {
-	SwapPages uint64 // pswpin and pswpout
+	SwapPages uint64 // pswpin and pswpout of the whole machine
 	Cores     map[int]Core
 	Groups    map[string]Cgroup // by the id of the container
+	// Siblings are the logical cores of the physical core of each core of a
+	// group, itself among them.
+	Siblings map[int][]int
 }
 
 // Host reads from FS, the root of the machine.
@@ -52,7 +57,7 @@ type Host struct{ FS fs.FS }
 // Read takes one sample. The error names every source that could not be read;
 // what it was about is missing from the sample.
 func (h Host) Read(containers []string) (Sample, error) {
-	s := Sample{Groups: map[string]Cgroup{}}
+	s := Sample{Groups: map[string]Cgroup{}, Siblings: map[int][]int{}}
 	var failed []error
 	var err error
 	if s.SwapPages, err = h.swap(); err != nil {
@@ -68,6 +73,17 @@ func (h Host) Read(containers []string) (Sample, error) {
 			continue
 		}
 		s.Groups[id] = g
+		for _, core := range g.CPUs {
+			if _, ok := s.Siblings[core]; ok {
+				continue
+			}
+			list, err := h.siblings(core)
+			if err != nil {
+				failed = append(failed, fmt.Errorf("topology of core %d: %w", core, err))
+				continue
+			}
+			s.Siblings[core] = list
+		}
 	}
 	return s, errors.Join(failed...)
 }
@@ -111,8 +127,21 @@ func number(m map[string][]string, key string) (uint64, error) {
 	return strconv.ParseUint(v[0], 10, 64)
 }
 
+func (h Host) siblings(core int) ([]int, error) {
+	data, err := fs.ReadFile(h.FS, "sys/devices/system/cpu/cpu"+strconv.Itoa(core)+"/topology/thread_siblings_list")
+	if err != nil {
+		return nil, err
+	}
+	return cpuList(strings.TrimSpace(string(data)))
+}
+
 func (h Host) swap() (uint64, error) {
-	m, err := h.fields("proc/vmstat")
+	return h.swapPages("proc/vmstat")
+}
+
+// swapPages adds up pswpin and pswpout of a file of counters.
+func (h Host) swapPages(name string) (uint64, error) {
+	m, err := h.fields(name)
 	if err != nil {
 		return 0, err
 	}
@@ -148,8 +177,7 @@ func (h Host) cores() (map[int]Core, error) {
 			}
 			v[i] = time.Duration(ticks) * Tick
 		}
-		tasks := v[0] + v[1] + v[2] + v[7]
-		out[n] = Core{Busy: tasks + v[5] + v[6], Tasks: tasks}
+		out[n] = Core{Idle: v[3] + v[4]}
 	}
 	if len(out) == 0 {
 		return nil, errors.New("/proc/stat has no cores")
@@ -187,6 +215,9 @@ func (h Host) cgroup(id string) (Cgroup, error) {
 	}
 	if g.Memory, err = h.integer(dir + "/memory.current"); err != nil {
 		return g, err
+	}
+	if g.SwapPages, err = h.swapPages(dir + "/memory.stat"); err != nil {
+		return g, fmt.Errorf("memory.stat: %w", err)
 	}
 	// Since kernel 5.19; a report without it is still right.
 	g.Peak, _ = h.integer(dir + "/memory.peak")

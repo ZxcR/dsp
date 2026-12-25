@@ -58,6 +58,10 @@ func (c Checks) Passed() bool {
 // with the measurement and the logs.
 func Verify(r *Record, only string) Checks {
 	names := []string{only}
+	// One check of a run that is no measurement is no success either.
+	if only != "" && only != CheckMeasurement && len(r.Invalid) > 0 {
+		names = []string{CheckMeasurement, only}
+	}
 	if only == "" {
 		names = []string{CheckMeasurement}
 		names = append(names, r.Verify...)
@@ -94,10 +98,25 @@ func Verify(r *Record, only string) Checks {
 
 func requests(r *Record) bool { return r.Exchange != nil && r.Exchange.Total.Sent > 0 }
 
+// bids are the requests of the measurement answered with a bid in time.
+func bids(r *Record) uint64 { return r.Exchange.Total.Won + r.Exchange.Total.Lost }
+
+// empty says why the measurement measured nothing, "" if it did. A bidder that
+// only sheds or answers 204 is fast and does no work.
+func empty(r *Record) string {
+	switch {
+	case !requests(r):
+		return "ни одного запроса в замере"
+	case bids(r) == 0:
+		return "ни одной ставки в замере"
+	}
+	return ""
+}
+
 func measurement(r *Record) (string, string) {
 	reasons := r.Invalid
-	if !requests(r) {
-		reasons = append(slices.Clone(reasons), "ни одного запроса в замере")
+	if text := empty(r); text != "" {
+		reasons = append(slices.Clone(reasons), text)
 	}
 	switch {
 	case len(reasons) > 0:
@@ -109,8 +128,8 @@ func measurement(r *Record) (string, string) {
 }
 
 func valid(r *Record) (string, string) {
-	if !requests(r) {
-		return Failed, "ни одного запроса в замере"
+	if text := empty(r); text != "" {
+		return Failed, text
 	}
 	total, warmup := r.Exchange.Total.Invalid, r.Exchange.Warmup.Invalid
 	detail := fmt.Sprintf("ответов invalid: %d в замере, %d в прогреве", total, warmup)
@@ -139,11 +158,11 @@ func logs(r *Record) (string, string) {
 func latency(r *Record) (string, string) {
 	l := r.Limits
 	spike := r.Shape == "spike" && (l.LateAnswerShareMax != nil || l.RecoverSMax != nil)
-	if l.TimeoutShareMax == nil && l.P99MsMax == nil && !spike {
+	if l.TimeoutShareMax == nil && l.P99MsMax == nil && l.ShedShareMax == nil && !spike {
 		return Skipped, "пропущена: у сценария нет пределов задержки"
 	}
-	if !requests(r) {
-		return Failed, "ни одного запроса в замере"
+	if text := empty(r); text != "" {
+		return Failed, text
 	}
 	var parts []string
 	failed := false
@@ -161,6 +180,10 @@ func latency(r *Record) (string, string) {
 	}
 	if limit := l.P99MsMax; limit != nil {
 		add(total.P99Us >= 0 && float64(total.P99Us) <= *limit*1000, "p99 %s при пределе %g мс", milliseconds(total.P99Us), *limit)
+	}
+	if limit := l.ShedShareMax; limit != nil {
+		v := r.Bidder.ShedShare
+		add(v != nil && *v <= *limit, "доля shed %s при пределе %s", optional(v), percent(*limit))
 	}
 	if spike {
 		s, ok := Spike(r.Exchange)

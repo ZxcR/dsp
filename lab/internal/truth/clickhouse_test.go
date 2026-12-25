@@ -175,6 +175,18 @@ func TestClickHouse(t *testing.T) {
 		t.Error("last run:", n, err)
 	}
 
+	// A spend that does not fit Int64 is an error, never a wrapped number.
+	huge := []Row{
+		{SentAt: at, RequestID: "a", Outcome: Won, BidID: NoBidID, ClearPriceMicros: 9_000_000_000_000_000_000},
+		{SentAt: at, RequestID: "b", Outcome: Won, BidID: NoBidID, ClearPriceMicros: 9_000_000_000_000_000_000},
+	}
+	if err := store.Insert(ctx, "42", huge); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Totals(ctx, "42"); err == nil {
+		t.Error("an overflow passed:", got.SpendMicros)
+	}
+
 	// No error quotes the password.
 	wrong := cfg
 	wrong.Password = "hunter2hunter2"

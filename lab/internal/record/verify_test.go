@@ -72,21 +72,25 @@ func TestViolations(t *testing.T) {
 		spoil func(r *Record)
 		check string
 	}{
-		"timeouts":       {good, func(r *Record) { r.Exchange.Total.Late = 11 }, "latency"},
-		"p99":            {good, func(r *Record) { r.Exchange.Total.P99Us = 45_001 }, "latency"},
-		"no p99":         {good, func(r *Record) { r.Exchange.Total.P99Us = -1 }, "latency"},
-		"nothing sent":   {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, "latency"},
-		"invalid":        {good, func(r *Record) { r.Exchange.Total.Invalid = 1 }, "valid"},
-		"invalid warmup": {good, func(r *Record) { r.Exchange.Warmup.Invalid = 1 }, "valid"},
-		"no requests":    {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, "valid"},
-		"no exchange":    {good, func(r *Record) { r.Exchange = nil }, "valid"},
-		"reason":         {good, func(r *Record) { r.Invalid = []string{"swap"} }, CheckMeasurement},
-		"empty run":      {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, CheckMeasurement},
-		"leak":           {good, func(r *Record) { r.Leaks = []Leak{{"bidder", "токен", 1}} }, CheckLogs},
-		"logs not read":  {good, func(r *Record) { r.LogsSearched = false }, CheckLogs},
-		"unknown check":  {good, func(r *Record) { r.Verify = append(r.Verify, "nonsense") }, "nonsense"},
-		"late in spike":  {spiked, func(r *Record) { r.Exchange.Segs[1].Late = 61 }, "latency"},
-		"no spike":       {spiked, func(r *Record) { r.Exchange.Segs = r.Exchange.Segs[:1] }, "latency"},
+		"timeouts":     {good, func(r *Record) { r.Exchange.Total.Late = 11 }, "latency"},
+		"p99":          {good, func(r *Record) { r.Exchange.Total.P99Us = 45_001 }, "latency"},
+		"no p99":       {good, func(r *Record) { r.Exchange.Total.P99Us = -1 }, "latency"},
+		"nothing sent": {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, "latency"},
+		// Fast 204 to everything.
+		"no bids, latency": {good, noBids, "latency"},
+		"no bids, valid":   {good, noBids, "valid"},
+		"no bids":          {good, noBids, CheckMeasurement},
+		"invalid":          {good, func(r *Record) { r.Exchange.Total.Invalid = 1 }, "valid"},
+		"invalid warmup":   {good, func(r *Record) { r.Exchange.Warmup.Invalid = 1 }, "valid"},
+		"no requests":      {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, "valid"},
+		"no exchange":      {good, func(r *Record) { r.Exchange = nil }, "valid"},
+		"reason":           {good, func(r *Record) { r.Invalid = []string{"swap"} }, CheckMeasurement},
+		"empty run":        {good, func(r *Record) { r.Exchange.Total.Sent = 0 }, CheckMeasurement},
+		"leak":             {good, func(r *Record) { r.Leaks = []Leak{{"bidder", "токен", 1}} }, CheckLogs},
+		"logs not read":    {good, func(r *Record) { r.LogsSearched = false }, CheckLogs},
+		"unknown check":    {good, func(r *Record) { r.Verify = append(r.Verify, "nonsense") }, "nonsense"},
+		"late in spike":    {spiked, func(r *Record) { r.Exchange.Segs[1].Late = 61 }, "latency"},
+		"no spike":         {spiked, func(r *Record) { r.Exchange.Segs = r.Exchange.Segs[:1] }, "latency"},
 		"slow after spike": {spiked, func(r *Record) {
 			for i := 20; i < 31; i++ {
 				r.Exchange.Seconds[i].P99Us = 40_000
@@ -130,6 +134,46 @@ func TestViolations(t *testing.T) {
 	r.Limits = Limits{}
 	if Verify(r, "latency").Passed() {
 		t.Error("latency without limits")
+	}
+}
+
+func noBids(r *Record) { r.Exchange.Total.Won, r.Exchange.Total.Nobid = 0, 1000 }
+
+// A bid that lost the auction is a bid.
+func TestLostBidsAreBids(t *testing.T) {
+	r := good()
+	r.Exchange.Total.Won, r.Exchange.Total.Lost = 0, 800
+	if checks := Verify(r, ""); !checks.Passed() {
+		t.Error(checks)
+	}
+}
+
+// --check on an invalid run tells that it is invalid and fails, whatever the
+// check says about the numbers.
+func TestOneCheckOfAnInvalidRun(t *testing.T) {
+	r := good()
+	r.Invalid = []string{"swap"}
+	for _, only := range []string{"latency", "valid", CheckLogs} {
+		checks := Verify(r, only)
+		if checks.Passed() || len(checks) != 2 || checks[0].Name != CheckMeasurement || checks[1].Name != only {
+			t.Error(only, checks)
+		}
+	}
+}
+
+// Exactly the limit passes; a share that was not measured is no zero.
+func TestShedLimit(t *testing.T) {
+	r := good()
+	r.Limits.ShedShareMax = ptr(MaxShedShare)
+	for share, passes := range map[float64]bool{0.01: true, 0.0101: false} {
+		r.Bidder.ShedShare = ptr(share)
+		if got := Verify(r, "latency").Passed(); got != passes {
+			t.Error(share, got)
+		}
+	}
+	r.Bidder.ShedShare = nil
+	if Verify(r, "latency").Passed() {
+		t.Error("a share that was not measured passes")
 	}
 }
 

@@ -29,6 +29,9 @@ func (a ABResult) Failed() bool {
 	return false
 }
 
+// OK: every run passed and the comparison concluded, as for lab compare.
+func (a ABResult) OK() bool { return !a.Failed() && a.Compared.Concluded() }
+
 // AB alternates the base and the variant: the odd pairs run the base first, the
 // even ones the variant first. Both runs of a pair have one seed, each pair its
 // own. o.Variant is ignored, variant is used. The caller holds Lock.
@@ -50,6 +53,9 @@ func (r *Runner) AB(ctx context.Context, o Options, pairs int, variant Variant) 
 	}
 	if _, err := r.prepare(with); err != nil {
 		return out, fmt.Errorf("variant: %w", err)
+	}
+	if err := r.images(ctx, variant); err != nil {
+		return out, err
 	}
 	seed := p.seed
 	var failed error
