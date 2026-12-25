@@ -34,6 +34,7 @@ type service struct {
 	NetworkMode string            `yaml:"network_mode"`
 	PullPolicy  string            `yaml:"pull_policy"`
 	Build       *struct{}         `yaml:"build"`
+	Sysctls     map[string]string `yaml:"sysctls"`
 	Restart     string            `yaml:"restart"`
 	Healthcheck *struct {
 		Interval string `yaml:"interval"`
@@ -301,6 +302,15 @@ func TestStandOfStage1(t *testing.T) {
 	}
 	if !slices.Equal(all["lab"].Command, []string{"exchange"}) {
 		t.Errorf("lab runs %v", all["lab"].Command)
+	}
+	// lab keeps ports to call from while the bidder hangs, and none of them is
+	// one it listens on.
+	sysctls := all["lab"].Sysctls
+	low, high, _ := strings.Cut(sysctls["net.ipv4.ip_local_port_range"], " ")
+	first, err1 := strconv.Atoi(low)
+	last, err2 := strconv.Atoi(high)
+	if sysctls["net.ipv4.tcp_tw_reuse"] != "1" || err1 != nil || err2 != nil || first <= 9090 || last != 65535 {
+		t.Errorf("lab: sysctls %v", sysctls)
 	}
 	// The one-off seed reaches nothing, and takes the image built for "lab":
 	// it is never looked for in a registry.

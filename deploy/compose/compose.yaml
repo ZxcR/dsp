@@ -208,6 +208,12 @@ services:
     cpuset: "${CPUSET_LAB?}"
     mem_limit: ${LIMIT_LAB:?}
     command: ["exchange"]
+    # A bidder that hangs leaves thousands of closed connections in TIME_WAIT: lab
+    # would run out of ports to call from, and the recovery of the bidder would
+    # look slower than it is. The range starts above the ports lab listens on.
+    sysctls:
+      net.ipv4.tcp_tw_reuse: "1"
+      net.ipv4.ip_local_port_range: "10000 65535"
     environment:
       DSP_PROFILE: laptop
       GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
