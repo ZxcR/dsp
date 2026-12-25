@@ -15,6 +15,7 @@
 | 108 | `lab run`, `verify`, `report`, `compare`, `ab`, `Orchestrator` | `lab-engineer` | 106 |
 | 109 | Compose, цели `make`, панели Grafana, `make bench`, e2e в CI | `implementer` | 107, 108 |
 | 110 | Приёмка, `bench/baseline.txt`, `spec-auditor`, отчёт | главная сессия | 109 |
+| 111 | Исправления по сверке `spec-auditor` | `lab-engineer` | 110 |
 
 Каждая задача в своём worktree, не больше двух сразу: памяти мало. `make check` запускается по очереди. `reviewer` проверяет каждую
 задачу, `money-auditor` ещё 102, 105, 106 и 108.
