@@ -73,6 +73,15 @@ func TestPanels(t *testing.T) {
 				check(p.Title, q.Expr)
 			}
 		}
+		// A time per request of an idle bidder is +Inf, unless the divisor
+		// drops the seconds without requests.
+		for _, p := range dashboard.Panels {
+			for _, q := range p.Targets {
+				if _, divisor, ok := strings.Cut(q.Expr, " / "); ok && !strings.HasSuffix(divisor, "> 0)") {
+					t.Errorf("%s: %s: divides by a value that may be zero: %s", file, p.Title, q.Expr)
+				}
+			}
+		}
 		if len(dashboard.Annotations.List) != 2 {
 			t.Errorf("%s: want marks of the start and the end of a run", file)
 		}

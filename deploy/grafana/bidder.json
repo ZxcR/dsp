@@ -212,7 +212,7 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "rate(process_cpu_seconds_total{service=\"bidder\"}[1m]) / scalar(sum(rate(bidder_requests_total[1m])))",
+          "expr": "sum(rate(process_cpu_seconds_total{service=\"bidder\"}[1m])) / (sum(rate(bidder_requests_total[1m])) > 0)",
           "legendFormat": "на запрос",
           "range": true
         }
