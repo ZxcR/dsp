@@ -48,9 +48,9 @@ func roundTrip(ctx context.Context, brokers string, t Topic) error {
 	if err != nil {
 		return err
 	}
-	defer producer.cl.Close()
+	defer producer.close()
 	sent := rand.Text()
-	offset, err := producer.produce(ctx, []Message{{Value: []byte(sent)}})
+	offset, err := producer.produce(ctx, producer.cl, 0, []Message{{Value: []byte(sent)}})
 	if err != nil {
 		return err
 	}

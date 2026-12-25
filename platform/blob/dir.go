@@ -12,14 +12,17 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Dir is a Store in a directory. Nothing outside the directory is reachable
 // through it, not even by symbolic links.
 //
 // Unlike S3, a key cannot be both an object and the beginning of another key:
-// "a" and "a/b" do not fit together. A process killed during Put can leave a
-// hidden temporary file; it never shows as an object.
+// "a" and "a/b" do not fit together, and Delete leaves the emptied folders, so
+// "a" stays unusable after "a/b" is deleted. A process killed during Put can
+// leave a hidden temporary file; it never shows as an object, and RemoveTemp
+// removes it.
 type Dir struct{ root *os.Root }
 
 var _ Store = (*Dir)(nil)
@@ -35,6 +38,9 @@ func NewDir(dir string) (*Dir, error) {
 
 // Close releases the directory.
 func (d *Dir) Close() error { return d.root.Close() }
+
+// The names of unfinished files; no key can have such a name.
+const tempPrefix = ".tmp-"
 
 // Put writes a hidden file beside the target, so that the rename stays within
 // one file system even when folders are separate volumes. ctx is checked
@@ -52,7 +58,7 @@ func (d *Dir) Put(ctx context.Context, key string, r io.Reader) (err error) {
 	if err := d.root.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := path.Join(dir, ".tmp-"+rand.Text())
+	tmp := path.Join(dir, tempPrefix+rand.Text())
 	f, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
@@ -63,19 +69,25 @@ func (d *Dir) Put(ctx context.Context, key string, r io.Reader) (err error) {
 			_ = d.root.Remove(tmp)
 		}
 	}()
+	// Held until the file is closed, or the process dies: RemoveTemp leaves a
+	// locked file alone, however long ago it was written to.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
 	if _, err := io.Copy(f, ctxReader{ctx, r}); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Renamed before the close, which releases the lock.
 	if err := d.root.Rename(tmp, key); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	// The rename and any new folders must survive a power failure. An error
@@ -96,6 +108,96 @@ func (d *Dir) syncDir(name string) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
+}
+
+// Delete removes the object and keeps its folder. A folder is not an object and
+// stays.
+func (d *Dir) Delete(ctx context.Context, key string) (err error) {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("blob: delete %q: %w", key, err)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := d.root.Lstat(key)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || (err == nil && info.IsDir()) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := d.root.Remove(key); err != nil {
+		if errors.Is(err, fs.ErrNotExist) { // deleted meanwhile
+			return nil
+		}
+		return err
+	}
+	return d.syncDir(path.Dir(key))
+}
+
+// RemoveTemp removes the temporary files that killed writers left and that were
+// last written more than olderThan ago, and returns how many. The file of a Put
+// that still runs, in this process or another, is kept. olderThan must be
+// positive: a file that was just created is not locked yet.
+func (d *Dir) RemoveTemp(ctx context.Context, olderThan time.Duration) (removed int, err error) {
+	if olderThan <= 0 {
+		return 0, fmt.Errorf("blob: remove temporary files: age %v is not positive", olderThan)
+	}
+	err = fs.WalkDir(d.root.FS(), ".", func(name string, e fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) { // a writer renamed or removed it
+				return nil
+			}
+			return err
+		}
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), tempPrefix) {
+			return nil
+		}
+		gone, err := d.removeAbandoned(name, olderThan)
+		if gone {
+			removed++
+		}
+		return err
+	})
+	if err != nil {
+		return removed, fmt.Errorf("blob: remove temporary files: %w", err)
+	}
+	return removed, nil
+}
+
+func (d *Dir) removeAbandoned(name string, olderThan time.Duration) (bool, error) {
+	f, err := d.root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || time.Since(info.ModTime()) <= olderThan {
+		return false, err
+	}
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) { // its Put still runs
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = d.root.Remove(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 type ctxReader struct {

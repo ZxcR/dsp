@@ -287,6 +287,6 @@ func TestRecordLifetime(t *testing.T) {
 		if got := p.cl.OptValue(kgo.RecordDeliveryTimeout); got != want {
 			t.Errorf("%s: record delivery timeout %v, want %v", topic, got, want)
 		}
-		p.cl.Close()
+		p.close()
 	}
 }

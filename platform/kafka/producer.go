@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -34,9 +35,12 @@ type Message struct {
 // Producer writes one topic with the acks and compression of its contract.
 // It is safe for concurrent use.
 type Producer struct {
-	cl    *kgo.Client
-	topic string
-	acks  Acks
+	cl *kgo.Client
+	// Writes where ProduceTo says. A client of its own, so that the partitioning
+	// by key of Produce stays the one of the library.
+	direct *kgo.Client
+	topic  string
+	acks   Acks
 }
 
 // NewProducer creates the producer of a working topic. It does not connect:
@@ -72,11 +76,17 @@ func newProducer(brokers string, t Topic, extra ...kgo.Opt) (*Producer, error) {
 		opts = append(opts, kgo.RequiredAcks(kgo.LeaderAck()), kgo.DisableIdempotentWrite(),
 			kgo.RecordDeliveryTimeout(recordTimeout))
 	}
-	cl, err := newClient(brokers, append(opts, extra...)...)
+	opts = append(opts, extra...)
+	cl, err := newClient(brokers, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &Producer{cl: cl, topic: t.Name, acks: t.Acks}, nil
+	direct, err := newClient(brokers, append(opts, kgo.RecordPartitioner(kgo.ManualPartitioner()))...)
+	if err != nil {
+		cl.Close()
+		return nil, err
+	}
+	return &Producer{cl: cl, direct: direct, topic: t.Name, acks: t.Acks}, nil
 }
 
 // Produce writes the messages and returns nil only when the brokers have
@@ -100,23 +110,38 @@ func newProducer(brokers string, t Topic, extra ...kgo.Opt) (*Producer, error) {
 //     it is written or for recordTimeout, and a full buffer is an immediate
 //     error.
 func (p *Producer) Produce(ctx context.Context, msgs ...Message) error {
-	_, err := p.produce(ctx, msgs)
+	_, err := p.produce(ctx, p.cl, 0, msgs)
 	return err
 }
 
+// ProduceTo is Produce into the given partition, whatever the keys are. A
+// partition that the topic does not have is an error. The order between
+// messages of ProduceTo and of Produce is not defined.
+func (p *Producer) ProduceTo(ctx context.Context, partition int32, msgs ...Message) error {
+	_, err := p.produce(ctx, p.direct, partition, msgs)
+	return err
+}
+
+// PartitionEnds returns the end offset of every partition of the topic: the
+// offset that the next message written there will get. It is all partitions or
+// an error. ctx should have a deadline.
+func (p *Producer) PartitionEnds(ctx context.Context) (map[int32]int64, error) {
+	return endOffsets(ctx, kadm.NewClient(p.cl), p.topic)
+}
+
 // produce also returns the offset of the last confirmed record.
-func (p *Producer) produce(ctx context.Context, msgs []Message) (int64, error) {
+func (p *Producer) produce(ctx context.Context, cl *kgo.Client, partition int32, msgs []Message) (int64, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		return 0, fmt.Errorf("kafka: produce %s: the context has no deadline", p.topic)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("kafka: produce %s: %w", p.topic, err)
 	}
-	send, sendCtx := p.cl.Produce, ctx
+	send, sendCtx := cl.Produce, ctx
 	if p.acks == AcksLeader {
 		// TryProduce: with a context that never ends, Produce would wait for
 		// buffer space without a limit.
-		send, sendCtx = p.cl.TryProduce, context.WithoutCancel(ctx)
+		send, sendCtx = cl.TryProduce, context.WithoutCancel(ctx)
 	}
 	type result struct {
 		offset int64
@@ -127,7 +152,7 @@ func (p *Producer) produce(ctx context.Context, msgs []Message) (int64, error) {
 	for _, m := range msgs {
 		// Copies, because the record can outlive this call and the caller is
 		// free to reuse its buffers after it.
-		r := &kgo.Record{Key: slices.Clone(m.Key), Value: slices.Clone(m.Value), Timestamp: m.Time}
+		r := &kgo.Record{Key: slices.Clone(m.Key), Value: slices.Clone(m.Value), Timestamp: m.Time, Partition: partition} // only direct looks at it
 		send(sendCtx, r, func(r *kgo.Record, err error) { results <- result{r.Offset, err} })
 	}
 	var (
@@ -165,12 +190,18 @@ func (p *Producer) Ping(ctx context.Context) error {
 // Close sends what is buffered until ctx is done, then closes. The error says
 // how many records were not confirmed; they are dropped.
 func (p *Producer) Close(ctx context.Context) error {
-	flushErr := p.cl.Flush(ctx)
-	left := p.cl.BufferedProduceRecords()
-	p.cl.Close()
+	flushErr := errors.Join(p.cl.Flush(ctx), p.direct.Flush(ctx))
+	left := p.cl.BufferedProduceRecords() + p.direct.BufferedProduceRecords()
+	p.close()
 	if left > 0 {
 		return fmt.Errorf("kafka: close %s: %d records not confirmed: %w", p.topic, left,
 			errors.Join(flushErr, kgo.ErrClientClosed))
 	}
 	return nil
+}
+
+// close drops what is buffered.
+func (p *Producer) close() {
+	p.cl.Close()
+	p.direct.Close()
 }

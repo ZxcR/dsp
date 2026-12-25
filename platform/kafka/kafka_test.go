@@ -29,7 +29,7 @@ func producerOf(t *testing.T, spec Topic, opts ...kgo.Opt) *Producer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(p.cl.Close)
+	t.Cleanup(p.close)
 	return p
 }
 
@@ -519,7 +519,7 @@ func TestProduceNeedsADeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.cl.Close()
+	defer p.close()
 	if err := p.Produce(context.Background(), secretMessage()); err == nil {
 		t.Fatal("accepted a context without a deadline")
 	}
@@ -588,7 +588,7 @@ func TestProducerCopiesMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.cl.Close()
+	defer p.close()
 	msg := secretMessage()
 	_ = failsInTime(t, p, msg)
 	clear(msg.Key)

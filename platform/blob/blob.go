@@ -23,6 +23,8 @@ type Store interface {
 	// List returns the keys that start with prefix, sorted. An empty prefix
 	// means all of them.
 	List(ctx context.Context, prefix string) ([]string, error)
+	// Delete removes an object. The absence of the object is not an error.
+	Delete(ctx context.Context, key string) error
 }
 
 var (
