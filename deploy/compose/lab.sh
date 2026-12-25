@@ -9,6 +9,7 @@
 #   ALLOW_UNPINNED=1 where bidder and lab have no cores of their own, check the
 #                    answers and only print the latency
 #   LAB_PORT, BIDDER_ADMIN_PORT      the ports, if "make up" was given others
+#   SNAPSHOT_WAIT    seconds the bidder may take to load the snapshot, 20
 set -eu
 here=$(dirname "$0")
 root=$(cd "$here/../.." && pwd)
@@ -36,10 +37,16 @@ for name in bidder lab; do
 done
 
 url=${DSP_LAB_BIDDER_ADMIN_URL:-http://127.0.0.1:19091}
-metrics=$(curl -fsS --max-time 5 "$url/metrics") || stop "the bidder does not answer at $url/metrics: make up"
-if printf '%s\n' "$metrics" | grep -qx 'bidder_snapshot_version 0'; then
-	stop "the bidder has no snapshot of campaigns: first make seed"
-fi
+# The bidder looks for a new snapshot every few seconds: just after "make seed"
+# it may not have it yet.
+waited=0
+while :; do
+	metrics=$(curl -fsS --max-time 5 "$url/metrics") || stop "the bidder does not answer at $url/metrics: make up"
+	printf '%s\n' "$metrics" | grep -qx 'bidder_snapshot_version 0' || break
+	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has no snapshot of campaigns: first make seed"
+	waited=$((waited + 1))
+	sleep 1
+done
 
 set -- "$command" "$S"
 [ -z "${RPS:-}" ] || set -- "$@" --rps "$RPS"

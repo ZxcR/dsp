@@ -12,6 +12,7 @@ import (
 type stand struct {
 	images   map[string]string // by the service; no container without one
 	snapshot string            // bidder_snapshot_version
+	loaded   bool              // the second answer of the bidder has one
 	code     int               // of lab
 	env      []string
 }
@@ -33,6 +34,11 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	curl := "#!/bin/sh\necho 'bidder_snapshot_version " + s.snapshot + "'"
+	if s.loaded {
+		curl = "#!/bin/sh\nif [ -e " + root + "/asked ]; then echo 'bidder_snapshot_version 5'; " +
+			"else : >" + root + "/asked; echo 'bidder_snapshot_version 0'; fi"
+	}
 	dc := "case \"$*\" in\n"
 	docker := "case \"$4\" in\n"
 	for name, image := range s.images {
@@ -46,7 +52,8 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 		filepath.Join(here, "version.sh"): "#!/bin/sh\necho v1",
 		filepath.Join(here, "dc.sh"):      "#!/bin/sh\n" + dc + "esac",
 		filepath.Join(bin, "docker"):      "#!/bin/sh\n" + docker + "esac",
-		filepath.Join(bin, "curl"):        "#!/bin/sh\necho 'bidder_snapshot_version " + s.snapshot + "'",
+		filepath.Join(bin, "curl"):        curl,
+		filepath.Join(bin, "sleep"):       "#!/bin/sh",
 		// "go build -o bin/lab ./lab"
 		filepath.Join(bin, "go"):      "#!/bin/sh\ncp " + filepath.Join(bin, "program") + " \"$3\"",
 		filepath.Join(bin, "program"): program,
@@ -118,8 +125,11 @@ func TestLabStand(t *testing.T) {
 			func(s *stand) { s.images["bidder"] = "dsp-bidder:v0" },
 			"bidder runs dsp-bidder:v0, and the tree is v1: first make up, or make deploy SVC=bidder",
 		},
-		"old lab":     {func(s *stand) { s.images["lab"] = "dsp-lab:v1-dirty" }, "make deploy SVC=lab"},
-		"no snapshot": {func(s *stand) { s.snapshot = "0" }, "no snapshot of campaigns: first make seed"},
+		"old lab": {func(s *stand) { s.images["lab"] = "dsp-lab:v1-dirty" }, "make deploy SVC=lab"},
+		"no snapshot": {
+			func(s *stand) { s.snapshot, s.env = "0", append(s.env, "SNAPSHOT_WAIT=3") },
+			"no snapshot of campaigns: first make seed",
+		},
 	} {
 		s := upStand("S=smoke")
 		c.change(&s)
@@ -127,6 +137,12 @@ func TestLabStand(t *testing.T) {
 		if code != 1 || ran != "" || !strings.Contains(out, c.want) {
 			t.Errorf("%s: code %d, ran %q: %s", name, code, ran, out)
 		}
+	}
+	// The bidder loads a new snapshot a few seconds after "make seed".
+	just := upStand("S=smoke")
+	just.loaded = true
+	if out, ran, code := lab(t, "run", just); code != 0 || ran == "" {
+		t.Errorf("a snapshot that is being loaded: code %d: %s", code, out)
 	}
 	s := upStand("S=smoke")
 	s.code = 3
