@@ -211,11 +211,11 @@ func partialError(rec record) error {
 
 func (r *runner) apply(ctx context.Context, all []migration, lock *lock) error {
 	if err := r.conn.Exec(ctx, createJournal); err != nil {
-		return fmt.Errorf("create the journal %s: %w", journal, err)
+		return fmt.Errorf("create the journal %s: %w", journal, errors.Join(err, r.ended(ctx, err)))
 	}
 	records, err := r.readJournal(ctx)
 	if err != nil {
-		return err
+		return errors.Join(err, r.ended(ctx, err))
 	}
 	done, newer, err := plan(all, records)
 	if err != nil {
@@ -244,7 +244,7 @@ func (r *runner) applyOne(ctx context.Context, m migration, lock *lock) error {
 		err := r.conn.Exec(ctx, `INSERT INTO `+journal+` SELECT ?, ?, ?, ?, ?, ?, now64(6, 'UTC')`,
 			m.version, m.name, m.checksum, uint32(statement), uint32(len(m.statements)), applied)
 		if err != nil {
-			return fmt.Errorf("migration %s: write the journal: %w", m.name, err)
+			return fmt.Errorf("migration %s: write the journal: %w", m.name, errors.Join(err, r.ended(ctx, err)))
 		}
 		return nil
 	}

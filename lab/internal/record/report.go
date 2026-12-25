@@ -154,6 +154,9 @@ func Markdown(res *Result) string {
 		} else {
 			line("| Процессор `lab` на запрос | не измерен |")
 		}
+		if w := r.Env.LabWindowsUs; len(w) > 0 {
+			line("| Процессор `lab` на запрос по окнам от %s, мкс | %s |", LabWindow, decimals(w))
+		}
 		for _, name := range others(r) {
 			if v := r.Env.Services[name].CPUSeconds; v != nil {
 				line("| Процессор `%s` за замер | %.2f с |", name, *v)
@@ -229,6 +232,14 @@ func others(r *Record) []string {
 	names := slices.AppendSeq(slices.Collect(maps.Keys(r.Images)), maps.Keys(r.Env.Services))
 	slices.Sort(names)
 	return slices.DeleteFunc(slices.Compact(names), func(name string) bool { return name == "bidder" || name == "lab" })
+}
+
+func decimals(values []float64) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = fmt.Sprintf("%.1f", v)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func optional(share *float64) string {

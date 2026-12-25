@@ -48,8 +48,12 @@ type Compared struct {
 	Metrics []Metric
 	// Warnings are differences that make the figures unfair to compare.
 	Warnings []string
-	Used     []string // "base/variant"
-	Dropped  []string // and why
+	// Invalid is why the comparison as a whole concludes nothing, "" if it may.
+	Invalid string
+	// Unchecked is what could not be looked at for interference.
+	Unchecked []string
+	Used      []string // "base/variant"
+	Dropped   []string // and why
 }
 
 type figure struct {
@@ -196,6 +200,7 @@ func Compare(base, variant []*Record) (Compared, error) {
 			return out, err
 		}
 	}
+	out.interference(pairs)
 	for _, f := range slices.Concat(figures, shares) {
 		var bases, variants, d []float64
 		for _, p := range pairs {
@@ -221,7 +226,7 @@ func Compare(base, variant []*Record) (Compared, error) {
 					m.Name, m.BaseMedian, m.VarMedian))
 			}
 		}
-		if f.main && len(d) >= minPairs {
+		if f.main && len(d) >= minPairs && out.Invalid == "" {
 			mean, half := interval(d)
 			m.Change, m.Low, m.High = math.Expm1(mean), math.Expm1(mean-half), math.Expm1(mean+half)
 			switch {
@@ -236,6 +241,50 @@ func Compare(base, variant []*Record) (Compared, error) {
 		out.Metrics = append(out.Metrics, m)
 	}
 	return out, nil
+}
+
+// interference looks at the processor time of lab for a request over all runs
+// that take part: lab does the same work in each of them, so a machine that gave
+// other programs more in one of them shows here.
+func (c *Compared) interference(pairs [][2]*Record) {
+	var all []string
+	var noWindows, noCPU []string
+	var least, most float64
+	var leastRun, mostRun string
+	for _, p := range pairs {
+		for _, r := range p {
+			// A run of a changing load has no windows by the rule itself.
+			if r.Shape == "const" && len(r.Env.LabWindowsUs) < 2 {
+				noWindows = append(noWindows, r.RunID)
+			}
+			v := labUsPerRequest(r)
+			if v == nil || *v <= 0 {
+				noCPU = append(noCPU, r.RunID)
+				continue
+			}
+			all = append(all, fmt.Sprintf("%s: %.1f", r.RunID, *v))
+			if leastRun == "" || *v < least {
+				least, leastRun = *v, r.RunID
+			}
+			if mostRun == "" || *v > most {
+				most, mostRun = *v, r.RunID
+			}
+		}
+	}
+	if len(noWindows) > 0 {
+		c.Unchecked = append(c.Unchecked, fmt.Sprintf("внутри прогонов %s: в записи нет процессора `lab` хотя бы по двум окнам",
+			strings.Join(noWindows, ", ")))
+	}
+	if len(noCPU) > 0 {
+		c.Unchecked = append(c.Unchecked, fmt.Sprintf("между прогонами %s и остальными: процессор `lab` на запрос не измерен",
+			strings.Join(noCPU, ", ")))
+	}
+	// The difference is divided by the smallest: exactly the limit passes.
+	if leastRun != "" && (most-least)/least > MaxLabSpread {
+		c.Invalid = fmt.Sprintf("процессор `lab` на запрос различается на %.1f %% при пределе %g %%: от %.1f мкс (прогон %s) "+
+			"до %.1f мкс (прогон %s), машине мешали; по прогонам, мкс: %s",
+			100*(most-least)/least, 100*MaxLabSpread, least, leastRun, most, mostRun, strings.Join(all, "; "))
+	}
 }
 
 // Concluded: every main figure has a verdict.
@@ -278,6 +327,12 @@ func (c Compared) Markdown() string {
 	}
 	for _, w := range c.Warnings {
 		line("**Предупреждение:** %s", w)
+	}
+	if c.Invalid != "" {
+		line("**Сравнение недействительно:** %s", c.Invalid)
+	}
+	for _, u := range c.Unchecked {
+		line("Проверить помехи нельзя %s", u)
 	}
 	line("")
 	line("| Показатель | Пар | Медиана базы | Медиана варианта | Разница | Интервал | Вывод |")

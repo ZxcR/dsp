@@ -137,6 +137,7 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 				pages, sent, 100.0/requestsPerSwapPage, wholeRun)
 		}
 	}
+	s.judgeWindows(bad)
 	if !rec.Pinned {
 		return
 	}
@@ -177,6 +178,78 @@ func (s *session) judgeMachine(bad func(string, ...any)) {
 			bad("ядра lab заняты на %.0f %% на ступени %d", 100**step.lab, i+1)
 		}
 	}
+}
+
+// judgeWindows looks for interference inside a run of a constant load. A run
+// that was cut short or whose lab was restarted is invalid without it.
+func (s *session) judgeWindows(bad func(string, ...any)) {
+	rec := s.rec
+	res := rec.Exchange
+	if res == nil || rec.Shape != "const" || rec.Interrupted || res.Stopped || slices.Contains(s.restarts, "lab") {
+		return
+	}
+	windows, ok := s.labWindows()
+	if !ok {
+		bad("помехи по ходу нагрузки проверить нечем: процессор lab по окнам не прочитан %s", wholeRun)
+		return
+	}
+	rec.Env.LabWindowsUs = windows
+	if i, median, spoiled := spoiledWindow(windows); spoiled {
+		bad("процессор lab на запрос в окне %d из %d выше медианы прогона на %.1f %% (%.1f против %.1f мкс) при пределе %g %%: "+
+			"машине мешали %s", i+1, len(windows), 100*(windows[i]-median)/median, windows[i], median,
+			100*record.MaxLabWindowExcess, wholeRun)
+	}
+}
+
+// labWindows is the processor time of lab for a request in each window of the
+// measurement: the time of its cgroup between two borders over the requests that
+// the exchange has sent between them. False if one of them cannot be told.
+func (s *session) labWindows() ([]float64, bool) {
+	res := s.rec.Exchange
+	start := time.UnixMilli(res.StartMs)
+	points := append([]labAt{{s.begin.at, s.begin.host}}, s.windows...)
+	points = append(points, labAt{s.end.at, s.end.host})
+	out := make([]float64, 0, len(points)-1)
+	for i := 1; i < len(points); i++ {
+		a, okA := points[i-1].host.Groups[s.ids["lab"]]
+		b, okB := points[i].host.Groups[s.ids["lab"]]
+		sent := sentBetween(res.Seconds, points[i-1].at.Sub(start), points[i].at.Sub(start))
+		if !okA || !okB || b.CPU < a.CPU || sent <= 0 {
+			return nil, false
+		}
+		out = append(out, float64(b.CPU-a.CPU)/float64(time.Microsecond)/sent)
+	}
+	return out, true
+}
+
+// sentBetween are the requests sent between two moments of the run; a second
+// that is cut by one of them gives its part.
+func sentBetween(seconds []exchange.Second, from, to time.Duration) float64 {
+	sum := 0.0
+	for _, second := range seconds {
+		begin := time.Duration(second.Second) * time.Second
+		if part := min(to, begin+time.Second) - max(from, begin); part > 0 {
+			sum += float64(second.Sent) * part.Seconds()
+		}
+	}
+	return sum
+}
+
+// spoiledWindow is the worst window and the median of all, and whether the worst
+// is above the median by more than the limit. One window is its own median.
+func spoiledWindow(windows []float64) (worst int, median float64, spoiled bool) {
+	if len(windows) < 2 {
+		return 0, 0, false
+	}
+	sorted := slices.Sorted(slices.Values(windows))
+	median = (sorted[(len(sorted)-1)/2] + sorted[len(sorted)/2]) / 2
+	for i, v := range windows {
+		if v > windows[worst] {
+			worst = i
+		}
+	}
+	// The difference is divided by the median: exactly the limit passes.
+	return worst, median, median > 0 && (windows[worst]-median)/median > record.MaxLabWindowExcess
 }
 
 // cpuSeconds is the processor time of a service between two readings of its

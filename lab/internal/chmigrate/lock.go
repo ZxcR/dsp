@@ -163,7 +163,7 @@ func errorCode(err error) int32 {
 func (l *lock) check(ctx context.Context) error {
 	holder, _, err := l.r.holder(ctx)
 	if err != nil {
-		return fmt.Errorf("check the lock %s: %w", lockTable, err)
+		return fmt.Errorf("check the lock %s: %w", lockTable, errors.Join(err, l.r.ended(ctx, err)))
 	}
 	if holder != l.owner {
 		return fmt.Errorf("the lock %s was taken by another run", lockTable)

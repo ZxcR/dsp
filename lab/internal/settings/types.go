@@ -165,6 +165,9 @@ type Limits struct {
 	CTRGapClosedMin       *float64 `yaml:"ctr_gap_closed_min,optional"`
 	PriceEfficiencyMin    *float64 `yaml:"price_efficiency_min,optional"`
 	GainVersusDiscountMin *float64 `yaml:"gain_vs_discount_min,optional"`
+	// TraceP99Ms is the p99 above which the trace of the bidder is saved, in
+	// place of the limit of the scenario. No check reads it.
+	TraceP99Ms *float64 `yaml:"trace_p99_ms,optional"`
 }
 
 // Control is the work of the API during a run.

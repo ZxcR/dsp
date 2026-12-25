@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -196,6 +197,9 @@ func checkScenario(name string, s *Scenario) error {
 		p.want(a.Action == "kill" || a.For > 0, key+"for", "a duration")
 		p.want(a.DelayMs >= 0, key+"delay_ms", "a number not below zero")
 	}
+	if v := s.Limits.TraceP99Ms; v != nil {
+		p.positive(*v, k("limits.trace_p99_ms"))
+	}
 	for _, check := range s.Verify {
 		p.want(slices.Contains(verifyChecks, check), k("verify"), "checks of "+strings.Join(verifyChecks, ", ")+", not "+check)
 	}
@@ -205,5 +209,40 @@ func checkScenario(name string, s *Scenario) error {
 	}
 	p.want(s.ActiveCampaigns >= 0, k("active_campaigns"), "a number not below zero")
 	p.want(s.TimeScale >= 1, k("time_scale"), "a number from 1")
-	return p.err
+	if p.err != nil {
+		return p.err
+	}
+	return checkLength(name, s)
+}
+
+const (
+	// maxBusinessRun is how much business time a run may cover: the business day
+	// of the next run begins a week later (TZ 7.3).
+	maxBusinessRun = 7 * 24 * time.Hour
+	// LongestOpenRun is how long lab run lets a plan without an end go, the
+	// warm-up included: that of load.shape step.
+	LongestOpenRun = 3 * time.Hour
+)
+
+// checkLength refuses a run that would reach the business days of the next one.
+func checkLength(name string, s *Scenario) error {
+	scale := time.Duration(s.TimeScale)
+	longest := maxBusinessRun / scale // of the technical time
+	if s.Load.Shape == "step" {
+		if LongestOpenRun > longest {
+			return fmt.Errorf("%s.time_scale: a run of load.shape step may last %v, which is more than 7 business days: "+
+				"want a time_scale up to %d", name, LongestOpenRun, maxBusinessRun/LongestOpenRun)
+		}
+		return nil
+	}
+	warmup, duration := time.Duration(s.Warmup), time.Duration(s.Duration)
+	switch {
+	case warmup >= longest:
+		return fmt.Errorf("%s.warmup: (warmup + duration) x time_scale may not exceed 7 business days, and with "+
+			"time_scale %d the warm-up alone takes %v of %v", name, s.TimeScale, warmup, longest)
+	case duration > longest-warmup:
+		return fmt.Errorf("%s.duration: (warmup + duration) x time_scale may not exceed 7 business days: "+
+			"with time_scale %d and warmup %v the longest duration is %v", name, s.TimeScale, warmup, longest-warmup)
+	}
+	return nil
 }

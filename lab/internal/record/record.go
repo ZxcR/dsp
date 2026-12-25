@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/truth"
@@ -72,6 +73,22 @@ type Record struct {
 // (decision 011, 9).
 const MaxShedShare = 0.01
 
+// Thresholds of interference during the load, from programs that the checks
+// before and after it do not see: both rules watch the processor time of lab for
+// a request, which a variant of another service does not change. Both are
+// provisional; they stand here because lab compare needs one of them.
+const (
+	// LabWindow is the part of a run of a constant load that is looked at on its
+	// own: a window has at least this length.
+	LabWindow = 30 * time.Second
+	// MaxLabWindowExcess: a window above the median of the windows of its run by
+	// more than this makes the run invalid.
+	MaxLabWindowExcess = 0.15
+	// MaxLabSpread: if the largest of the runs of a comparison is above the
+	// smallest by more than this, the comparison concludes nothing.
+	MaxLabSpread = 0.10
+)
+
 // Limits of the scenario; nil means none.
 type Limits struct {
 	TimeoutShareMax    *float64 `json:"timeout_share_max,omitempty"`
@@ -100,6 +117,10 @@ type Env struct {
 	ForeignShare *float64 `json:"foreign_share,omitempty"`
 	// LabBusyShare is the busiest window of the cores of lab.
 	LabBusyShare *float64 `json:"lab_busy_share,omitempty"`
+	// LabWindowsUs is the processor time of lab for a request, in microseconds,
+	// in each window of the measurement. Only a run of a constant load has it;
+	// records of an older lab do not.
+	LabWindowsUs []float64 `json:"lab_cpu_us_windows,omitempty"`
 	// Control calculation before and after the load, blocks a second.
 	ControlBefore float64  `json:"control_before"`
 	ControlAfter  float64  `json:"control_after"`

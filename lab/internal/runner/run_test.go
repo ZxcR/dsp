@@ -323,9 +323,13 @@ func TestWrongRequestTouchesNothing(t *testing.T) {
 	for _, o := range []Options{
 		{Scenario: "nothing"}, {}, options("bidder.no_such_key=1"), options("nowhere.x=1"), options("load.nope=1"),
 		{Scenario: "ramp", RPS: 100},
+		{Scenario: "day", Duration: "4h"},
 	} {
 		s, runs := newStand(t), t.TempDir()
-		if rec, err := s.runner(runs).Run(t.Context(), o); err == nil || rec != nil {
+		// A request that is let through would run for hours: it is cut short.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if rec, err := s.runner(runs).Run(ctx, o); err == nil || rec != nil {
 			t.Errorf("%+v: %v", o, err)
 		}
 		if len(s.calls) != 0 {

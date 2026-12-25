@@ -47,13 +47,15 @@ const (
 	// stopLimit is how long a stopped or an overdue exchange may take to end.
 	stopLimit = 2 * time.Minute
 	// longest bounds a run whose plan has no end.
-	longest = 3 * time.Hour
+	longest = settings.LongestOpenRun
 	// cleanupLimit bounds what is done after the load or an interrupt.
 	cleanupLimit = 5 * time.Minute
 )
 
 // Thresholds of a valid measurement. All are provisional until the runs of the
 // base against the base (decision 011); the measured values are in the record.
+// Those of interference during the load are in record (record.LabWindow and
+// next to it): lab compare needs them too.
 const (
 	// maxForeign is the time of the cores of bidder and lab taken by others.
 	maxForeign = 0.05

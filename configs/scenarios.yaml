@@ -30,7 +30,7 @@ spike:
   load: {shape: spike, rps: 2000, spike_factor: 3, spike_at: 90s, spike_duration: 30s}
   budgets: {demand_factor: 0, pacing: asap}
   verify: [valid, events, budget, over]
-  limits: {recover_s_max: 10, late_answer_share_max: 0.02}
+  limits: {recover_s_max: 10, late_answer_share_max: 0.02, trace_p99_ms: 45}   # trace_p99_ms: только запись трассы
 
 updates:
   warmup: 1m

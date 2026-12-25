@@ -25,13 +25,17 @@ type session struct {
 	rec  *record.Record
 	x    exchangeClient
 
-	ids      map[string]string // containers of bidder and lab
-	running  []orch.Container  // all containers of the run
-	before   *reading          // before the load
-	begin    *reading          // at the end of the warm-up
-	end      *reading          // when the sending has ended
-	steps    []stepData
-	lab      []idleAt // of the cores of lab, at every look
+	ids     map[string]string // containers of bidder and lab
+	running []orch.Container  // all containers of the run
+	before  *reading          // before the load
+	begin   *reading          // at the end of the warm-up
+	end     *reading          // when the sending has ended
+	steps   []stepData
+	lab     []idleAt // of the cores of lab, at every look
+	// windows are the readings of the cgroup of lab at the borders of the
+	// windows inside the measurement; borders are those still to come.
+	windows  []labAt
+	borders  []time.Time
 	restarts []string
 	traced   bool
 	others   map[string]record.Service // memory of the other services
@@ -56,6 +60,11 @@ type reading struct {
 }
 
 type stepData struct{ shed, lab *float64 }
+
+type labAt struct {
+	at   time.Time
+	host host.Sample
+}
 
 type idleAt struct {
 	at   time.Time
@@ -324,6 +333,17 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 			limitMs = *v
 		}
 	}
+	// The trace alone may have a limit of its own: it judges nothing.
+	if v := scenario.Limits.TraceP99Ms; v != nil {
+		limitMs = *v
+	}
+	// Only a constant load is the same in all windows. The rest of a duration
+	// that is no whole number of windows belongs to the last of them.
+	if scenario.Load.Shape == "const" {
+		for k := time.Duration(1); k < time.Duration(scenario.Duration)/record.LabWindow; k++ {
+			s.borders = append(s.borders, measure.Add(k*record.LabWindow))
+		}
+	}
 	var last *reading // at the start of the step
 	nextStep := measure.Add(step)
 	interrupt := ctx.Done()
@@ -340,8 +360,15 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 	for {
 		now := s.Now()
 		wake := now.Add(poll)
-		for _, moment := range []time.Time{measure, nextStep} {
-			if moment.After(now) && moment.Before(wake) && (step > 0 || moment.Equal(measure)) {
+		moments := []time.Time{measure}
+		if step > 0 {
+			moments = append(moments, nextStep)
+		}
+		if len(s.borders) > 0 {
+			moments = append(moments, s.borders[0])
+		}
+		for _, moment := range moments {
+			if moment.After(now) && moment.Before(wake) {
 				wake = moment
 			}
 		}
@@ -389,6 +416,12 @@ func (s *session) load(ctx, steady context.Context, start time.Time) error {
 		if running && s.begin != nil {
 			got, at := s.sample()
 			s.lab = append(s.lab, idleAt{at, s.labIdle(got)})
+			if len(s.borders) > 0 && !at.Before(s.borders[0]) {
+				s.windows = append(s.windows, labAt{at, got})
+				for len(s.borders) > 0 && !at.Before(s.borders[0]) {
+					s.borders = s.borders[1:]
+				}
+			}
 			s.trace(steady, status.RecentP99Us, limitMs)
 		}
 		if !running && s.begin != nil && s.end == nil {

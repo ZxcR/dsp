@@ -236,3 +236,48 @@ func TestVariables(t *testing.T) {
 		t.Errorf("%v %+v", err, run)
 	}
 }
+
+// A run may not reach the business days of the next one, a week later.
+func TestLengthOfARun(t *testing.T) {
+	t.Parallel()
+	f := load(t)
+	for _, c := range []struct {
+		scenario string
+		sets     []string
+		refused  string // a part of the error, "" if the run is allowed
+	}{
+		{"day", []string{"duration=2h48m"}, ""},
+		{"day", []string{"duration=2h48m1s"}, "the longest duration is 2h48m0s"},
+		{"day", []string{"duration=2h47m", "warmup=1m"}, ""},
+		{"day", []string{"duration=2h47m1s", "warmup=1m"}, "warmup 1m0s the longest duration is 2h47m0s"},
+		{"day", []string{"warmup=2h48m"}, "the warm-up alone"},
+		{"day", []string{"duration=2562047h"}, "the longest duration is 2h48m0s"},
+		{"steady", []string{"duration=167h59m"}, ""},
+		{"steady", []string{"duration=167h59m1s"}, "the longest duration is 167h59m0s"},
+		{"learn", nil, ""},
+		// A ramp has no duration: lab run stops it after 3 hours at the latest.
+		{"ramp", []string{"time_scale=56"}, ""},
+		{"ramp", []string{"time_scale=57"}, "want a time_scale up to 56"},
+	} {
+		_, err := f.Resolve(c.scenario, c.sets)
+		if (err == nil) != (c.refused == "") || err != nil && !strings.Contains(err.Error(), c.refused) {
+			t.Error(c.scenario, c.sets, err)
+		}
+	}
+}
+
+func TestLimitOfTheTrace(t *testing.T) {
+	t.Parallel()
+	f := load(t)
+	run, err := f.Resolve("spike", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := run.Scenario.Limits.TraceP99Ms; v == nil || *v != 45 || run.Scenario.Limits.P99MsMax != nil {
+		t.Error(run.Scenario.Limits)
+	}
+	if _, err := f.Resolve("spike", []string{"limits.trace_p99_ms=0"}); err == nil ||
+		!strings.Contains(err.Error(), "limits.trace_p99_ms") {
+		t.Error(err)
+	}
+}

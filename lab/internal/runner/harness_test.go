@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -48,7 +49,8 @@ type stand struct {
 	cpuPerReq    time.Duration
 	machine      func(m *machineState, since time.Duration)
 	control      []float64
-	restartAt    int // the call of Containers from which the bidder is new
+	restartAt    int    // the call of Containers from which a service is new
+	restarted    string // that service; "" is the bidder
 	logs         map[string]string
 	failRestart  func(services []orch.Service) error
 	failSeed     error
@@ -264,7 +266,7 @@ func (s *stand) Containers(ctx context.Context) ([]orch.Container, error) {
 	var out []orch.Container
 	for _, name := range []string{"bidder", "clickhouse", "kafka", "lab"} {
 		c := orch.Container{Service: name, ID: name + "1", Image: "dsp-" + name + ":v1", ImageID: "sha256:" + name, Started: "t0"}
-		if name == "bidder" {
+		if name == cmp.Or(s.restarted, "bidder") {
 			c.Started = started
 		}
 		if d, ok := s.deployed[name]; ok {
