@@ -18,6 +18,7 @@ message Snapshot {
   int64 created_ms = 2;
   repeated Campaign campaigns = 3;
   repeated PartitionOffset offsets = 4;  // откуда дочитывать campaign.updates
+  KillSwitch kill_switch = 5;            // нет: выключатель ни разу не трогали, ставки идут
 }
 
 message PartitionOffset {
@@ -72,7 +73,7 @@ message Creative {
 }
 
 // Топик campaign.updates (со сжатием по ключу). Пишет только control.
-// Ключи: "c<campaign_id>", "s<segment_id>", "u<upload_id>", "hb".
+// Ключи: "c<campaign_id>", "s<segment_id>", "u<upload_id>", "hb", "ks". "hb" пишется в каждую партицию.
 message CampaignUpdate {
   oneof update {
     Campaign upsert = 1;
@@ -80,7 +81,14 @@ message CampaignUpdate {
     Heartbeat heartbeat = 3;
     Segment segment = 4;
     SegmentUpload segment_upload = 5;
+    KillSwitch kill_switch = 6;
   }
+}
+
+// Остановка всех ставок. Состояние с меньшей или той же версией получатель пропускает.
+message KillSwitch {
+  bool on = 1;
+  uint64 version = 2;
 }
 
 // Описание сегмента. Нужно profiler: срок жизни и владелец.

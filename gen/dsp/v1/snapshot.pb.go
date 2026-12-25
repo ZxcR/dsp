@@ -81,7 +81,8 @@ type Snapshot struct {
 	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	CreatedMs     int64                  `protobuf:"varint,2,opt,name=created_ms,json=createdMs,proto3" json:"created_ms,omitempty"`
 	Campaigns     []*Campaign            `protobuf:"bytes,3,rep,name=campaigns,proto3" json:"campaigns,omitempty"`
-	Offsets       []*PartitionOffset     `protobuf:"bytes,4,rep,name=offsets,proto3" json:"offsets,omitempty"` // откуда дочитывать campaign.updates
+	Offsets       []*PartitionOffset     `protobuf:"bytes,4,rep,name=offsets,proto3" json:"offsets,omitempty"`                         // откуда дочитывать campaign.updates
+	KillSwitch    *KillSwitch            `protobuf:"bytes,5,opt,name=kill_switch,json=killSwitch,proto3" json:"kill_switch,omitempty"` // нет: выключатель ни разу не трогали, ставки идут
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -140,6 +141,13 @@ func (x *Snapshot) GetCampaigns() []*Campaign {
 func (x *Snapshot) GetOffsets() []*PartitionOffset {
 	if x != nil {
 		return x.Offsets
+	}
+	return nil
+}
+
+func (x *Snapshot) GetKillSwitch() *KillSwitch {
+	if x != nil {
+		return x.KillSwitch
 	}
 	return nil
 }
@@ -594,7 +602,7 @@ func (x *Creative) GetErid() string {
 }
 
 // Топик campaign.updates (со сжатием по ключу). Пишет только control.
-// Ключи: "c<campaign_id>", "s<segment_id>", "u<upload_id>", "hb".
+// Ключи: "c<campaign_id>", "s<segment_id>", "u<upload_id>", "hb", "ks". "hb" пишется в каждую партицию.
 type CampaignUpdate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Update:
@@ -604,6 +612,7 @@ type CampaignUpdate struct {
 	//	*CampaignUpdate_Heartbeat
 	//	*CampaignUpdate_Segment
 	//	*CampaignUpdate_SegmentUpload
+	//	*CampaignUpdate_KillSwitch
 	Update        isCampaignUpdate_Update `protobuf_oneof:"update"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -691,6 +700,15 @@ func (x *CampaignUpdate) GetSegmentUpload() *SegmentUpload {
 	return nil
 }
 
+func (x *CampaignUpdate) GetKillSwitch() *KillSwitch {
+	if x != nil {
+		if x, ok := x.Update.(*CampaignUpdate_KillSwitch); ok {
+			return x.KillSwitch
+		}
+	}
+	return nil
+}
+
 type isCampaignUpdate_Update interface {
 	isCampaignUpdate_Update()
 }
@@ -715,6 +733,10 @@ type CampaignUpdate_SegmentUpload struct {
 	SegmentUpload *SegmentUpload `protobuf:"bytes,5,opt,name=segment_upload,json=segmentUpload,proto3,oneof"`
 }
 
+type CampaignUpdate_KillSwitch struct {
+	KillSwitch *KillSwitch `protobuf:"bytes,6,opt,name=kill_switch,json=killSwitch,proto3,oneof"`
+}
+
 func (*CampaignUpdate_Upsert) isCampaignUpdate_Update() {}
 
 func (*CampaignUpdate_DeleteCampaignId) isCampaignUpdate_Update() {}
@@ -724,6 +746,61 @@ func (*CampaignUpdate_Heartbeat) isCampaignUpdate_Update() {}
 func (*CampaignUpdate_Segment) isCampaignUpdate_Update() {}
 
 func (*CampaignUpdate_SegmentUpload) isCampaignUpdate_Update() {}
+
+func (*CampaignUpdate_KillSwitch) isCampaignUpdate_Update() {}
+
+// Остановка всех ставок. Состояние с меньшей или той же версией получатель пропускает.
+type KillSwitch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	On            bool                   `protobuf:"varint,1,opt,name=on,proto3" json:"on,omitempty"`
+	Version       uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KillSwitch) Reset() {
+	*x = KillSwitch{}
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KillSwitch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KillSwitch) ProtoMessage() {}
+
+func (x *KillSwitch) ProtoReflect() protoreflect.Message {
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KillSwitch.ProtoReflect.Descriptor instead.
+func (*KillSwitch) Descriptor() ([]byte, []int) {
+	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *KillSwitch) GetOn() bool {
+	if x != nil {
+		return x.On
+	}
+	return false
+}
+
+func (x *KillSwitch) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
 
 // Описание сегмента. Нужно profiler: срок жизни и владелец.
 type Segment struct {
@@ -738,7 +815,7 @@ type Segment struct {
 
 func (x *Segment) Reset() {
 	*x = Segment{}
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[6]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -750,7 +827,7 @@ func (x *Segment) String() string {
 func (*Segment) ProtoMessage() {}
 
 func (x *Segment) ProtoReflect() protoreflect.Message {
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[6]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -763,7 +840,7 @@ func (x *Segment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Segment.ProtoReflect.Descriptor instead.
 func (*Segment) Descriptor() ([]byte, []int) {
-	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{6}
+	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Segment) GetId() uint32 {
@@ -806,7 +883,7 @@ type SegmentUpload struct {
 
 func (x *SegmentUpload) Reset() {
 	*x = SegmentUpload{}
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[7]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -818,7 +895,7 @@ func (x *SegmentUpload) String() string {
 func (*SegmentUpload) ProtoMessage() {}
 
 func (x *SegmentUpload) ProtoReflect() protoreflect.Message {
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[7]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -831,7 +908,7 @@ func (x *SegmentUpload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SegmentUpload.ProtoReflect.Descriptor instead.
 func (*SegmentUpload) Descriptor() ([]byte, []int) {
-	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{7}
+	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SegmentUpload) GetId() uint64 {
@@ -864,7 +941,7 @@ type Heartbeat struct {
 
 func (x *Heartbeat) Reset() {
 	*x = Heartbeat{}
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[8]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -876,7 +953,7 @@ func (x *Heartbeat) String() string {
 func (*Heartbeat) ProtoMessage() {}
 
 func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_dsp_v1_snapshot_proto_msgTypes[8]
+	mi := &file_dsp_v1_snapshot_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -889,7 +966,7 @@ func (x *Heartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
 func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{8}
+	return file_dsp_v1_snapshot_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Heartbeat) GetAtMs() int64 {
@@ -903,13 +980,15 @@ var File_dsp_v1_snapshot_proto protoreflect.FileDescriptor
 
 const file_dsp_v1_snapshot_proto_rawDesc = "" +
 	"\n" +
-	"\x15dsp/v1/snapshot.proto\x12\x06dsp.v1\"\xa6\x01\n" +
+	"\x15dsp/v1/snapshot.proto\x12\x06dsp.v1\"\xdb\x01\n" +
 	"\bSnapshot\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x1d\n" +
 	"\n" +
 	"created_ms\x18\x02 \x01(\x03R\tcreatedMs\x12.\n" +
 	"\tcampaigns\x18\x03 \x03(\v2\x10.dsp.v1.CampaignR\tcampaigns\x121\n" +
-	"\aoffsets\x18\x04 \x03(\v2\x17.dsp.v1.PartitionOffsetR\aoffsets\"P\n" +
+	"\aoffsets\x18\x04 \x03(\v2\x17.dsp.v1.PartitionOffsetR\aoffsets\x123\n" +
+	"\vkill_switch\x18\x05 \x01(\v2\x12.dsp.v1.KillSwitchR\n" +
+	"killSwitch\"P\n" +
 	"\x0fPartitionOffset\x12\x1c\n" +
 	"\tpartition\x18\x01 \x01(\x05R\tpartition\x12\x1f\n" +
 	"\vnext_offset\x18\x02 \x01(\x03R\n" +
@@ -958,14 +1037,20 @@ const file_dsp_v1_snapshot_proto_rawDesc = "" +
 	"landingUrl\x12\x18\n" +
 	"\aadomain\x18\x06 \x01(\tR\aadomain\x12%\n" +
 	"\x0eiab_categories\x18\a \x03(\tR\riabCategories\x12\x12\n" +
-	"\x04erid\x18\b \x01(\tR\x04erid\"\x96\x02\n" +
+	"\x04erid\x18\b \x01(\tR\x04erid\"\xcd\x02\n" +
 	"\x0eCampaignUpdate\x12*\n" +
 	"\x06upsert\x18\x01 \x01(\v2\x10.dsp.v1.CampaignH\x00R\x06upsert\x12.\n" +
 	"\x12delete_campaign_id\x18\x02 \x01(\rH\x00R\x10deleteCampaignId\x121\n" +
 	"\theartbeat\x18\x03 \x01(\v2\x11.dsp.v1.HeartbeatH\x00R\theartbeat\x12+\n" +
 	"\asegment\x18\x04 \x01(\v2\x0f.dsp.v1.SegmentH\x00R\asegment\x12>\n" +
-	"\x0esegment_upload\x18\x05 \x01(\v2\x15.dsp.v1.SegmentUploadH\x00R\rsegmentUploadB\b\n" +
-	"\x06update\"s\n" +
+	"\x0esegment_upload\x18\x05 \x01(\v2\x15.dsp.v1.SegmentUploadH\x00R\rsegmentUpload\x125\n" +
+	"\vkill_switch\x18\x06 \x01(\v2\x12.dsp.v1.KillSwitchH\x00R\n" +
+	"killSwitchB\b\n" +
+	"\x06update\"6\n" +
+	"\n" +
+	"KillSwitch\x12\x0e\n" +
+	"\x02on\x18\x01 \x01(\bR\x02on\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\"s\n" +
 	"\aSegment\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12#\n" +
 	"\radvertiser_id\x18\x02 \x01(\rR\fadvertiserId\x12\x19\n" +
@@ -997,7 +1082,7 @@ func file_dsp_v1_snapshot_proto_rawDescGZIP() []byte {
 }
 
 var file_dsp_v1_snapshot_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_dsp_v1_snapshot_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_dsp_v1_snapshot_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_dsp_v1_snapshot_proto_goTypes = []any{
 	(Goal)(0),               // 0: dsp.v1.Goal
 	(*Snapshot)(nil),        // 1: dsp.v1.Snapshot
@@ -1006,25 +1091,28 @@ var file_dsp_v1_snapshot_proto_goTypes = []any{
 	(*Targeting)(nil),       // 4: dsp.v1.Targeting
 	(*Creative)(nil),        // 5: dsp.v1.Creative
 	(*CampaignUpdate)(nil),  // 6: dsp.v1.CampaignUpdate
-	(*Segment)(nil),         // 7: dsp.v1.Segment
-	(*SegmentUpload)(nil),   // 8: dsp.v1.SegmentUpload
-	(*Heartbeat)(nil),       // 9: dsp.v1.Heartbeat
+	(*KillSwitch)(nil),      // 7: dsp.v1.KillSwitch
+	(*Segment)(nil),         // 8: dsp.v1.Segment
+	(*SegmentUpload)(nil),   // 9: dsp.v1.SegmentUpload
+	(*Heartbeat)(nil),       // 10: dsp.v1.Heartbeat
 }
 var file_dsp_v1_snapshot_proto_depIdxs = []int32{
-	3, // 0: dsp.v1.Snapshot.campaigns:type_name -> dsp.v1.Campaign
-	2, // 1: dsp.v1.Snapshot.offsets:type_name -> dsp.v1.PartitionOffset
-	0, // 2: dsp.v1.Campaign.goal:type_name -> dsp.v1.Goal
-	4, // 3: dsp.v1.Campaign.targeting:type_name -> dsp.v1.Targeting
-	5, // 4: dsp.v1.Campaign.creatives:type_name -> dsp.v1.Creative
-	3, // 5: dsp.v1.CampaignUpdate.upsert:type_name -> dsp.v1.Campaign
-	9, // 6: dsp.v1.CampaignUpdate.heartbeat:type_name -> dsp.v1.Heartbeat
-	7, // 7: dsp.v1.CampaignUpdate.segment:type_name -> dsp.v1.Segment
-	8, // 8: dsp.v1.CampaignUpdate.segment_upload:type_name -> dsp.v1.SegmentUpload
-	9, // [9:9] is the sub-list for method output_type
-	9, // [9:9] is the sub-list for method input_type
-	9, // [9:9] is the sub-list for extension type_name
-	9, // [9:9] is the sub-list for extension extendee
-	0, // [0:9] is the sub-list for field type_name
+	3,  // 0: dsp.v1.Snapshot.campaigns:type_name -> dsp.v1.Campaign
+	2,  // 1: dsp.v1.Snapshot.offsets:type_name -> dsp.v1.PartitionOffset
+	7,  // 2: dsp.v1.Snapshot.kill_switch:type_name -> dsp.v1.KillSwitch
+	0,  // 3: dsp.v1.Campaign.goal:type_name -> dsp.v1.Goal
+	4,  // 4: dsp.v1.Campaign.targeting:type_name -> dsp.v1.Targeting
+	5,  // 5: dsp.v1.Campaign.creatives:type_name -> dsp.v1.Creative
+	3,  // 6: dsp.v1.CampaignUpdate.upsert:type_name -> dsp.v1.Campaign
+	10, // 7: dsp.v1.CampaignUpdate.heartbeat:type_name -> dsp.v1.Heartbeat
+	8,  // 8: dsp.v1.CampaignUpdate.segment:type_name -> dsp.v1.Segment
+	9,  // 9: dsp.v1.CampaignUpdate.segment_upload:type_name -> dsp.v1.SegmentUpload
+	7,  // 10: dsp.v1.CampaignUpdate.kill_switch:type_name -> dsp.v1.KillSwitch
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_dsp_v1_snapshot_proto_init() }
@@ -1038,6 +1126,7 @@ func file_dsp_v1_snapshot_proto_init() {
 		(*CampaignUpdate_Heartbeat)(nil),
 		(*CampaignUpdate_Segment)(nil),
 		(*CampaignUpdate_SegmentUpload)(nil),
+		(*CampaignUpdate_KillSwitch)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1045,7 +1134,7 @@ func file_dsp_v1_snapshot_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dsp_v1_snapshot_proto_rawDesc), len(file_dsp_v1_snapshot_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
