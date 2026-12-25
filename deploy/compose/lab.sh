@@ -35,13 +35,66 @@ for name in bidder lab; do
 	[ "$image" = "dsp-$name:$version" ] ||
 		stop "$name runs $image, and the tree is $version: first make up, or make deploy SVC=$name"
 done
+case $version in
+*-dirty)
+	echo "WARNING: the tree has uncommitted changes, and the tag $version does not tell them apart:" >&2
+	echo "WARNING: what was changed after make up or make deploy is not in the images that are measured" >&2
+	;;
+esac
+
+# lab makes services anew with the LIMITS and OBS of this call, so they must be
+# those the stand was started with. The settings and the environment of the
+# containers hold secrets: they go to awk only.
+config=$("$here"/dc.sh config) || stop "cannot ask Compose for the settings of the stand"
+ids=$("$here"/dc.sh ps -q) || stop "cannot ask Compose for the containers of the stand"
+format='@{{index .Config.Labels "com.docker.compose.service"}} {{.HostConfig.Memory}} {{.HostConfig.CpusetCpus}}{{range .Config.Env}}{{println}}{{.}}{{end}}'
+# shellcheck disable=SC2086 # one word for each container
+running=$(docker inspect -f "$format" $ids) || stop "cannot inspect the containers of the stand"
+differs=$(printf '%s\n' "$running" | config=$config awk '
+function value(line) {
+	sub(/^[^:]*: */, "", line)
+	gsub(/"/, "", line)
+	return line
+}
+function compare(what, has, gets) {
+	if (has != gets) printf "%s: %s is \"%s\", and this call gives \"%s\"\n", name, what, has, gets
+}
+BEGIN {
+	n = split(ENVIRON["config"], lines, "\n")
+	for (i = 1; i <= n; i++) {
+		line = lines[i]
+		if (line ~ /^[^ ]/) services = line == "services:"
+		else if (!services) continue
+		else if (line ~ /^  [^ ]+:$/) { name = substr(line, 3, length(line) - 3); memory[name] = 0 }
+		else if (line ~ /^    mem_limit:/) memory[name] = value(line)
+		else if (line ~ /^    cpuset:/) cpus[name] = value(line)
+		else if (line ~ /^      DSP_OBS_PYROSCOPE_URL:/) url[name] = value(line)
+	}
+	name = ""
+}
+/^@/ {
+	name = substr($1, 2)
+	# Not in the config: the services of observability.
+	if (name in memory) {
+		compare("the memory limit in bytes", $2 + 0, memory[name] + 0)
+		compare("the set of cores", $3 "", cpus[name] "")
+		seen[name] = 1
+	}
+	next
+}
+/^DSP_OBS_PYROSCOPE_URL=/ { sub(/^[^=]*=/, ""); has[name] = $0 }
+END {
+	for (name in seen) compare("the address of Pyroscope", has[name] "", url[name] "")
+}') || stop "cannot compare the settings of the stand"
+[ -z "$differs" ] || stop "$differs
+the stand was started with other settings: give make $command the LIMITS and OBS of make up, or make up anew with these"
 
 url=${DSP_LAB_BIDDER_ADMIN_URL:-http://127.0.0.1:19091}
 # The bidder looks for a new snapshot every few seconds: just after "make seed"
 # it may not have it yet.
 waited=0
 while :; do
-	metrics=$(curl -fsS --max-time 5 "$url/metrics") || stop "the bidder does not answer at $url/metrics: make up"
+	metrics=$(curl -fsS --noproxy '*' --max-time 5 "$url/metrics") || stop "the bidder does not answer at $url/metrics: make up"
 	printf '%s\n' "$metrics" | grep -qx 'bidder_snapshot_version 0' || break
 	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has no snapshot of campaigns: first make seed"
 	waited=$((waited + 1))

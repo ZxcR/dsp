@@ -1,6 +1,7 @@
 package compose_test
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"os/exec"
@@ -15,6 +16,9 @@ type stand struct {
 	loaded   bool              // the second answer of the bidder has one
 	code     int               // of lab
 	env      []string
+	version  string // of the tree, "v1" by default
+	config   string // what "dc.sh config" prints
+	running  string // what docker inspect tells of the running containers
 }
 
 // lab runs lab.sh in a copy of its folder with a docker, curl, go and lab that
@@ -39,8 +43,10 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 		curl = "#!/bin/sh\nif [ -e " + root + "/asked ]; then echo 'bidder_snapshot_version 5'; " +
 			"else : >" + root + "/asked; echo 'bidder_snapshot_version 0'; fi"
 	}
-	dc := "case \"$*\" in\n"
-	docker := "case \"$4\" in\n"
+	// Only a call that goes past a proxy of the shell is answered.
+	curl = strings.Replace(curl, "\n", "\ncase \"$*\" in *\"--noproxy * \"*) ;; *) exit 7 ;; esac\n", 1)
+	dc := "case \"$*\" in\nconfig) cat " + root + "/config ;;\n\"ps -q\") echo all ;;\n"
+	docker := "case \"$3\" in *HostConfig*) cat " + root + "/running; exit ;; esac\ncase \"$4\" in\n"
 	for name, image := range s.images {
 		dc += "*\"ps -q " + name + "\") echo " + name + "-id ;;\n"
 		docker += name + "-id) echo " + image + " ;;\n"
@@ -49,7 +55,9 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 		"echo \"bidder: ${DSP_LAB_BIDDER_ADMIN_URL-}\"; } >" + root + "/ran\nexit " + string(rune('0'+s.code))
 	for path, text := range map[string]string{
 		filepath.Join(here, "lab.sh"):     string(script),
-		filepath.Join(here, "version.sh"): "#!/bin/sh\necho v1",
+		filepath.Join(here, "version.sh"): "#!/bin/sh\necho " + cmp.Or(s.version, "v1"),
+		filepath.Join(root, "config"):     s.config,
+		filepath.Join(root, "running"):    s.running,
 		filepath.Join(here, "dc.sh"):      "#!/bin/sh\n" + dc + "esac",
 		filepath.Join(bin, "docker"):      "#!/bin/sh\n" + docker + "esac",
 		filepath.Join(bin, "curl"):        curl,
@@ -79,8 +87,82 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	return string(output), string(got), code
 }
 
+// The settings of a stand of 8 GB, as Compose and Docker print them.
+const (
+	config = `name: dsp-lab
+services:
+  bidder:
+    cpuset: 0-1
+    environment:
+      DSP_OBS_PYROSCOPE_URL: http://pyroscope:4040
+      DSP_TOKEN_KEYS: not-to-be-printed
+    mem_limit: "1073741824"
+  tracker:
+    mem_limit: "134217728"
+networks:
+  app:
+    name: dsp-lab_app`
+	running = `@bidder 1073741824 0-1
+DSP_TOKEN_KEYS=not-to-be-printed
+DSP_OBS_PYROSCOPE_URL=http://pyroscope:4040
+@tracker 134217728 
+PATH=/bin
+@grafana 1 7`
+)
+
 func upStand(env ...string) stand {
-	return stand{images: map[string]string{"bidder": "dsp-bidder:v1", "lab": "dsp-lab:v1"}, snapshot: "17", env: env}
+	return stand{
+		images: map[string]string{"bidder": "dsp-bidder:v1", "lab": "dsp-lab:v1"}, snapshot: "17", env: env,
+		config: config, running: running,
+	}
+}
+
+// lab makes services anew with the settings of the call: a stand started with
+// other ones is not measured, and nothing is run.
+func TestLabSettings(t *testing.T) {
+	for name, c := range map[string]struct{ old, new, want string }{
+		"limits of another set": {"@tracker 134217728", "@tracker 268435456", `tracker: the memory limit in bytes is "268435456", and this call gives "134217728"`},
+		"other cores":           {"1073741824 0-1", "1073741824 0-3", `bidder: the set of cores is "0-3", and this call gives "0-1"`},
+		"not pinned":            {"1073741824 0-1", "1073741824 ", `bidder: the set of cores is "", and this call gives "0-1"`},
+		"started with OBS=0": {
+			"DSP_OBS_PYROSCOPE_URL=http://pyroscope:4040", "DSP_OBS_PYROSCOPE_URL=",
+			`bidder: the address of Pyroscope is "", and this call gives "http://pyroscope:4040"`,
+		},
+	} {
+		s := upStand("S=smoke")
+		if !strings.Contains(s.running, c.old) {
+			t.Fatalf("%s: no %q", name, c.old)
+		}
+		s.running = strings.Replace(s.running, c.old, c.new, 1)
+		out, ran, code := lab(t, "run", s)
+		if code != 1 || ran != "" || !strings.Contains(out, c.want) || !strings.Contains(out, "LIMITS and OBS of make up") {
+			t.Errorf("%s: code %d, ran %q: %s", name, code, ran, out)
+		}
+		if strings.Contains(out, "not-to-be-printed") {
+			t.Errorf("%s: a secret is printed: %s", name, out)
+		}
+	}
+	// The other way round: this call has OBS=0, the stand has not.
+	s := upStand("S=smoke")
+	s.config = strings.Replace(s.config, "http://pyroscope:4040", `""`, 1)
+	if out, ran, code := lab(t, "ab", s); code != 1 || ran != "" || !strings.Contains(out, `this call gives ""`) {
+		t.Errorf("OBS=0 of the call: code %d, ran %q: %s", code, ran, out)
+	}
+}
+
+// The tag of a changed tree is the same after one more change: the run goes on,
+// and says so.
+func TestLabDirtyTree(t *testing.T) {
+	s := upStand("S=smoke")
+	s.version = "v1-dirty"
+	s.images = map[string]string{"bidder": "dsp-bidder:v1-dirty", "lab": "dsp-lab:v1-dirty"}
+	out, ran, code := lab(t, "run", s)
+	if code != 0 || ran == "" || !strings.Contains(out, "WARNING: the tree has uncommitted changes") {
+		t.Errorf("a changed tree: code %d: %s", code, out)
+	}
+	if out, _, _ := lab(t, "run", upStand("S=smoke")); strings.Contains(out, "WARNING") {
+		t.Errorf("a clean tree: %s", out)
+	}
 }
 
 // The variables of TZ 9.3 reach lab run and lab ab as their arguments.

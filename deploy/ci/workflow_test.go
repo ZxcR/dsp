@@ -116,6 +116,9 @@ func problems(data []byte) []string {
 			if s.If != nil && (conditions[key] == "" || *s.If != conditions[key]) {
 				add("%s: the step %q may not have if: %s", name, s.Run+s.Uses, *s.If)
 			}
+			if key == uploadArtifact && s.If == nil {
+				add("%s: an artifact is kept only after a failure", name)
+			}
 			if s.Run != "" && !makeCall.MatchString(s.Run) {
 				add("%s: a step calls a target of the Makefile, got %q", name, s.Run)
 			}
@@ -172,13 +175,15 @@ func TestTargetsOfCI(t *testing.T) {
 	// What a failed run leaves behind: the journal with the secrets hidden and
 	// the runs, and no other file.
 	var kept []string
-	for _, s := range w.Jobs["stand"].Steps {
-		if strings.HasPrefix(s.Uses, uploadArtifact+"@") && s.If != nil && *s.If == "failure()" {
-			kept = append(kept, strings.Fields(s.With["path"])...)
+	for _, name := range slices.Sorted(maps.Keys(w.Jobs)) {
+		for _, s := range w.Jobs[name].Steps {
+			if strings.HasPrefix(s.Uses, uploadArtifact+"@") {
+				kept = append(kept, name+": "+strings.Join(strings.Fields(s.With["path"]), " "))
+			}
 		}
 	}
-	if got := strings.Join(kept, " "); got != "runs/ ${{ runner.temp }}/diag" {
-		t.Errorf("stand keeps %q after a failure", got)
+	if got := strings.Join(kept, "; "); got != "stand: runs/ ${{ runner.temp }}/diag" {
+		t.Errorf("the artifacts are %q", got)
 	}
 	// buf breaking needs the whole history.
 	if w.Jobs["check"].Steps[0].With["fetch-depth"] != "0" {
@@ -195,6 +200,10 @@ func TestRulesOfWorkflows(t *testing.T) {
 	good := string(data)
 	const checkout = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 	for name, change := range map[string]struct{ old, new, want string }{
+		"always kept": {
+			"- run: make env\n", "- uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n      - run: make env\n",
+			"only after a failure",
+		},
 		"tag":          {checkout, "actions/checkout@v7", "not pinned"},
 		"short hash":   {checkout, "actions/checkout@3d3c42e5aac5 # v7.0.1", "not pinned"},
 		"no version":   {checkout, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "not pinned"},
