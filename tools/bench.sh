@@ -81,9 +81,9 @@ others() {
 			t = $5 - $1
 			if (t <= 0) exit 0
 			load = $7 - (($6 - $2) + ($8 - $4)) / 100 / t
-			printf "other load %s: %.1f cores\n", when, load
+			printf "other load %s: %.2f cores\n", when, load
 			if (load > max) {
-				printf "INVALID measurement, no verdict: other programs kept %.1f cores busy %s, more than %s. Free the machine and run again.\n", load, when, max >"/dev/stderr"
+				printf "INVALID measurement, no verdict: other programs kept %.2f cores busy %s, more than %s. Free the machine and run again.\n", load, when, max >"/dev/stderr"
 				exit 3
 			}
 		}
