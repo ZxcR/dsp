@@ -51,7 +51,21 @@ as() { # service shell-command
 	docker run --rm --volumes-from "$(id_of "$1")" --user 65532:65532 --network none --memory 32m \
 		--entrypoint sh "$tool" -c "$2"
 }
-dc --profile tools create lab-seed >/dev/null 2>&1 || failed=1
+# Its image is that of the running lab: the tag of a tree that has changed since
+# "make up" names no image.
+lab_image=$(docker inspect -f '{{.Config.Image}}' "$(id_of lab)") || lab_image=""
+case $lab_image in
+dsp-lab:?*)
+	if ! out=$(IMAGE_VERSION=${lab_image#dsp-lab:} "$here"/dc.sh --profile tools create lab-seed 2>&1); then
+		echo "FAIL create lab-seed: $out"
+		failed=1
+	fi
+	;;
+*)
+	echo "FAIL create lab-seed: the image of lab is '$lab_image', want dsp-lab:<version>"
+	failed=1
+	;;
+esac
 trap 'dc --profile tools rm -f lab-seed >/dev/null 2>&1 || true' EXIT
 for folder in "snapshots lab-seed bidder tracker control lab" "uploads/segments control profiler" \
 	"raw/events analytics billing" "training analytics trainer" "models trainer bidder"; do
