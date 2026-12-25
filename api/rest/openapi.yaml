@@ -326,7 +326,7 @@ components:
       description: Ещё не сделано
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Unavailable:
-      description: База или хранилище файлов недоступны, повторите позже
+      description: 'База недоступна или не ответила в срок, папка списков не задана или сервис ещё запускается. Повторите позже'
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
   schemas:
     Advertiser:

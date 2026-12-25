@@ -677,6 +677,25 @@ func TestFaultsThatAreNotUnavailability(t *testing.T) {
 	})
 }
 
+// An empty string in a PATCH is a wrong value, not "take the default".
+func TestEmptyStringInPatch(t *testing.T) {
+	s := newStand(t)
+	adv := s.advertiser("UTC")
+	c := ok[catalog.Campaign](s, 201, adminKey, "POST", "/v1/campaigns", "",
+		strings.Replace(campaignJSON(adv.ID), "{", `{"pacing":"asap",`, 1))
+	for _, body := range []string{
+		`{"pacing":""}`, `{"pacing":"","status":"archived"}`, `{"name":""}`, `{"goal":""}`, `{"status":""}`,
+		`{"targeting":{"domains_deny":[""]}}`, `{"targeting":{"os":[""]}}`,
+	} {
+		if got := s.do(adminKey, "PATCH", campaignPath(c.ID), tag(1), body); got.status != 422 {
+			t.Errorf("%s: %d %s", body, got.status, got.body)
+		}
+	}
+	if got := s.get(c.ID); got.Pacing != "asap" || got.Version != 1 || got.Status != "draft" {
+		t.Errorf("%+v", got)
+	}
+}
+
 // A failure after any of the writes, or at the commit, leaves none of them.
 func TestAtomicity(t *testing.T) {
 	s := newStand(t)

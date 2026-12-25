@@ -209,6 +209,11 @@ func (a *api) patchCampaign(c *call) error {
 		if err := decode(data, &patch); err != nil {
 			return false, err
 		}
+		// Only a new campaign without the field gets the default: here the
+		// campaign has a pacing, and an empty one must not replace it.
+		if patch.Pacing == "" {
+			return false, unprocessable("pacing: want even or asap")
+		}
 		_, archive := present["status"]
 		// A campaign that no longer passes the checks, say of an exchange that
 		// was removed, can still be archived: nothing else of it is changed.
