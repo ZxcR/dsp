@@ -96,6 +96,11 @@ func TestControl(t *testing.T) {
 	expect("POST", "/run", `{"run":1,"scenario":"steady"}{}`, 400, "one JSON object")
 	expect("POST", "/run", `{"run":1,"scenario":"nope"}`, 400, "nope")
 
+	// The table, as lab run asks it.
+	expect("GET", "/truth/last-run", "", 200, `{"run":0}`)
+	expect("GET", "/truth/totals", "", 400, "run_id")
+	expect("GET", "/truth/totals?run_id=12", "", 200, `"rows":0`)
+
 	start := `{"run":7,"run_id":"r7","scenario":"steady","seed":5,"set":["duration=1h","market.users=1000",` +
 		`"market.domains=200","seed.campaigns=100"]}`
 	expect("POST", "/run", start, 202, `"run_id":"r7"`)

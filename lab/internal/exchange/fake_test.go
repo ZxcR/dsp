@@ -184,6 +184,37 @@ func (s *table) Present(_ context.Context, run string, ids []string) (uint64, er
 	return n, nil
 }
 
+func (s *table) Totals(_ context.Context, run string) (truth.Totals, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var t truth.Totals
+	for _, r := range s.rows[run] {
+		t.Rows++
+		switch r.Outcome {
+		case truth.Won:
+			t.Won++
+			t.SpendMicros += r.ClearPriceMicros
+		case truth.Invalid:
+			t.Invalid++
+		case truth.Timeout:
+			t.Timeout++
+		}
+	}
+	return t, nil
+}
+
+func (s *table) LastRun(context.Context) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := uint64(0)
+	for run := range s.rows {
+		if n, err := strconv.ParseUint(run, 10, 64); err == nil {
+			last = max(last, n)
+		}
+	}
+	return last, nil
+}
+
 // sorted are the rows of a run in the order of the requests.
 func (s *table) sorted(run string) []truth.Row {
 	s.mu.Lock()

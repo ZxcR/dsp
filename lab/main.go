@@ -8,9 +8,22 @@
 //	                 at DSP_LAB_BIDDER_URL
 //	lab migrate      apply the migrations of the ClickHouse database truth
 //	lab healthcheck  ask /readyz of the running server, exit 0 or 1
-//	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M];
-//	                 settings from DSP_CONFIG_DIR and DSP_PROFILE, files to
-//	                 DSP_LAB_FILES_DIR
+//	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M]
+//	                 [--scenario S] [--seed N] [--set key=value]; settings from
+//	                 DSP_CONFIG_DIR and DSP_PROFILE, files to DSP_LAB_FILES_DIR
+//
+// On the host, from the root of the repository (TZ 7.3 and 7.5):
+//
+//	lab run <scenario> [--rps N] [--duration D] [--seed N] [--set key=value]
+//	                   [--allow-unpinned]
+//	lab ab <scenario>  [--pairs 5] [--variant key=value] and the flags of run
+//	lab verify <run_id> [--check name]
+//	lab report <run_id>
+//	lab compare --base <id,...> --variant <id,...>
+//
+// They keep the runs in DSP_LAB_RUNS_DIR (runs), call lab exchange at
+// DSP_LAB_EXCHANGE_URL and the admin address of the bidder at
+// DSP_LAB_BIDDER_ADMIN_URL, and restart services with deploy/compose/dc.sh.
 package main
 
 import (
@@ -62,6 +75,9 @@ var knownEnv = append([]string{
 	"DSP_LAB_STARTED_MS",
 	filesDirSetting,
 	bidderURLSetting,
+	runsSetting,
+	exchangeURLSetting,
+	bidderAdminSetting,
 }, chmigrate.Settings...)
 
 func main() {
@@ -81,15 +97,19 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		command = args[0]
 	}
 	var sizes seed.Options
-	if command == "seed" {
+	hostCommand := hostCommands[command]
+	switch {
+	case hostCommand != nil:
+	case command == "seed":
 		var err error
 		if sizes, err = seedFlags(args[1:]); err != nil {
 			_, _ = fmt.Fprintf(stderr, "lab seed: %v\n", err)
 			return exitUsage
 		}
-	} else if len(args) > 1 ||
-		(len(args) == 1 && command != "migrate" && command != "healthcheck" && command != "exchange") {
-		_, _ = fmt.Fprintf(stderr, "lab: unknown argument %q: want nothing, exchange, migrate, healthcheck or seed\n",
+	case len(args) > 1 ||
+		(len(args) == 1 && command != "migrate" && command != "healthcheck" && command != "exchange"):
+		_, _ = fmt.Fprintf(stderr,
+			"lab: unknown argument %q: want nothing, exchange, migrate, healthcheck, seed, run, ab, verify, report or compare\n",
 			args[len(args)-1])
 		return exitUsage
 	}
@@ -103,6 +123,15 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	}
 	log := slog.New(slog.NewJSONHandler(stdout, nil)).With("service", admin.Service, "version", admin.BuildVersion())
 	err := checkEnv(environ)
+	if err == nil && hostCommand != nil {
+		// Their output is for a person; the log goes beside it.
+		log = slog.New(slog.NewTextHandler(stderr, nil))
+		code, err := hostCommand(ctx, &cli{environ: environ, out: stdout, log: log, now: time.Now}, args[1:])
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "lab %s: %v\n", command, err)
+		}
+		return code
+	}
 	switch {
 	case err != nil:
 	case command == "migrate":
@@ -185,6 +214,9 @@ func seedFlags(args []string) (seed.Options, error) {
 	f.SetOutput(io.Discard)
 	f.IntVar(&o.Campaigns, "campaigns", 0, "number of campaigns")
 	f.IntVar(&o.Profiles, "profiles", -1, "number of user profiles")
+	f.StringVar(&o.Scenario, "scenario", "", "scenario of the run")
+	f.Uint64Var(&o.Seed, "seed", 0, "seed of the traffic")
+	f.Var((*list)(&o.Sets), "set", "key=value, may be repeated")
 	if err := f.Parse(args); err != nil {
 		return o, err
 	}

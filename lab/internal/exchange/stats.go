@@ -38,6 +38,17 @@ func (h *hist) add(us int64) {
 	h.max = max(h.max, us)
 }
 
+func (h *hist) merge(o *hist) {
+	if len(o.counts) > len(h.counts) {
+		h.counts = append(h.counts, make([]uint32, len(o.counts)-len(h.counts))...)
+	}
+	for i, c := range o.counts {
+		h.counts[i] += c
+	}
+	h.n += o.n
+	h.max = max(h.max, o.max)
+}
+
 // percentile is the value of rank ceil(n * perMille / 1000) among n values and
 // missing more above all of them; -1 if that rank is one of the missing.
 func (h *hist) percentile(perMille, missing uint64) int64 {

@@ -1,0 +1,413 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"go.uber.org/goleak"
+
+	"dsp-lab/lab/internal/exchange"
+	"dsp-lab/lab/internal/host"
+	"dsp-lab/lab/internal/orch"
+	"dsp-lab/lab/internal/settings"
+	"dsp-lab/lab/internal/truth"
+)
+
+func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
+
+const configs = "../../../configs"
+
+// stand is the whole system in memory: the real lab exchange over a fake table,
+// a bidder, Docker Compose and the machine. Faults are set before a run.
+type stand struct {
+	t       *testing.T
+	manager *exchange.Manager
+	routes  *http.ServeMux
+	table   *table
+
+	// The bidder: what it does with a request, numbered from 0.
+	answer func(n int, q *asked) reply
+	// Faults of the stand.
+	countShare   float64 // of the requests that the bidder counts
+	noMetrics    bool
+	noShedSeries bool
+	cpuPerReq    time.Duration
+	machine      func(m *machineState, since time.Duration)
+	control      []float64
+	restartAt    int // the call of Containers from which the bidder is new
+	logs         map[string]string
+	failRestart  func(services []orch.Service) error
+	failSeed     error
+	onStart      func()
+
+	mu        sync.Mutex
+	started   time.Time
+	requests  int
+	shed      int
+	calls     []string
+	restarts  [][]orch.Service
+	seeds     [][]string
+	lists     int
+	controls  int
+	traces    int
+	exchanges []exchange.Request
+}
+
+type asked struct {
+	ID  string   `json:"id"`
+	Cur []string `json:"cur"`
+	Imp []struct {
+		Banner *struct {
+			W int `json:"w"`
+			H int `json:"h"`
+		} `json:"banner"`
+	} `json:"imp"`
+	path string
+}
+
+type reply struct {
+	delay time.Duration
+	shed  bool // 204 and counted as shed
+	bid   bool // a bid at 100 per thousand, else 204
+	body  string
+}
+
+func newStand(t *testing.T, change ...func(*exchange.Config)) *stand {
+	t.Helper()
+	files, err := settings.Load(configs, "laptop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &stand{t: t, table: &table{}, countShare: 1, cpuPerReq: 100 * time.Microsecond, control: []float64{1000},
+		started: time.Now(), routes: http.NewServeMux()}
+	cfg := exchange.Config{
+		Files: files, Store: s.table, Log: slog.New(slog.DiscardHandler), Now: time.Now, Metrics: exchange.NewMetrics(),
+		Target: "http://bidder:8080", PoolSize: 500,
+		Transport: func() http.RoundTripper { return roundTrip(s.bid) },
+	}
+	for _, f := range change {
+		f(&cfg)
+	}
+	s.manager = exchange.NewManager(t.Context(), cfg)
+	t.Cleanup(s.manager.Close)
+	s.manager.Routes(s.routes)
+	return s
+}
+
+func (s *stand) runner(runs string) *Runner {
+	return &Runner{
+		Runs: runs, ConfigDir: configs, Profile: "laptop", Orch: s, Host: host.Host{FS: s}, Now: time.Now,
+		Control: func(context.Context, []int) (float64, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			v := s.control[min(s.controls, len(s.control)-1)]
+			s.controls++
+			if v < 0 {
+				return 0, fmt.Errorf("no affinity")
+			}
+			return v, nil
+		},
+		HTTP:     &http.Client{Transport: roundTrip(s.admin)},
+		Exchange: "http://exchange:9090", Bidder: "http://bidder:9090", Log: slog.New(slog.DiscardHandler),
+	}
+}
+
+// options of a short run.
+func options(set ...string) Options {
+	return Options{
+		Scenario: "steady", RPS: 100, Duration: "30s",
+		Set: append([]string{"warmup=5s", "seed.campaigns=100", "seed.advertisers=10"}, set...),
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func response(status int, body []byte) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}
+}
+
+// admin serves the admin addresses of the exchange and the bidder.
+func (s *stand) admin(req *http.Request) (*http.Response, error) {
+	if req.URL.Host == "exchange:9090" {
+		if req.Method == http.MethodPost && req.URL.Path == "/run" {
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			var body exchange.Request
+			if err := json.Unmarshal(data, &body); err != nil {
+				return nil, err
+			}
+			s.mu.Lock()
+			s.exchanges = append(s.exchanges, body)
+			s.mu.Unlock()
+			req.Body = io.NopCloser(bytes.NewReader(data))
+			if s.onStart != nil {
+				s.onStart()
+			}
+		}
+		w := httptest.NewRecorder()
+		s.routes.ServeHTTP(w, req)
+		return response(w.Code, w.Body.Bytes()), nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch req.URL.Path {
+	case "/metrics":
+		if s.noMetrics {
+			return response(http.StatusServiceUnavailable, nil), nil
+		}
+		counted := int(float64(s.requests) * s.countShare)
+		text := fmt.Sprintf("# TYPE bidder_requests_total counter\n"+
+			"bidder_requests_total{exchange=\"a\"} %d\nbidder_requests_total{exchange=\"b\"} 0\n"+
+			"process_cpu_seconds_total %g\n", counted, (time.Duration(counted) * s.cpuPerReq).Seconds())
+		if !s.noShedSeries {
+			text += fmt.Sprintf("bidder_nobid_total{exchange=\"a\",reason=\"shed\"} %d\n", s.shed)
+		}
+		return response(http.StatusOK, []byte(text)), nil
+	case "/debug/flightrecorder":
+		s.traces++
+		return response(http.StatusOK, []byte("trace")), nil
+	}
+	return response(http.StatusNotFound, nil), nil
+}
+
+// bid is the bidder itself.
+func (s *stand) bid(req *http.Request) (*http.Response, error) {
+	var q asked
+	data, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &q); err != nil {
+		return nil, err
+	}
+	q.path = req.URL.Path
+	s.mu.Lock()
+	n := s.requests
+	s.requests++
+	what := reply{bid: true}
+	if s.answer != nil {
+		what = s.answer(n, &q)
+	}
+	if what.shed {
+		s.shed++
+	}
+	s.mu.Unlock()
+	if what.delay > 0 {
+		select {
+		case <-time.After(what.delay):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	switch {
+	case what.body != "":
+		return response(http.StatusOK, []byte(what.body)), nil
+	case what.bid && !what.shed && q.Imp[0].Banner != nil:
+		return response(http.StatusOK, bidFor(&q)), nil
+	}
+	return response(http.StatusNoContent, nil), nil
+}
+
+func bidFor(q *asked) []byte {
+	token := "E" + strings.Repeat("Ab3_", 28) + "x"
+	burl := `"burl":"https://t.example/v1/bill?p=${AUCTION_PRICE}&t=` + token + `",`
+	if q.path == "/openrtb/lab-noburl" {
+		burl = ""
+	}
+	return []byte(`{"id":"` + q.ID + `","cur":"` + q.Cur[0] + `","seatbid":[{"bid":[{` +
+		`"id":"` + q.ID[:12] + "7" + q.ID[29:] + "8" + q.ID[17:] + `","impid":"1","price":100,` +
+		`"nurl":"https://t.example/v1/win?p=${AUCTION_PRICE}&t=` + token + `",` + burl +
+		`"adm":"<a href=\"https://t.example/v1/click?t=` + token + `\"></a><img src=\"https://t.example/v1/imp?t=` + token + `\">",` +
+		`"adomain":["shop.example"],"cid":"7","crid":"1",` +
+		`"w":` + strconv.Itoa(q.Imp[0].Banner.W) + `,"h":` + strconv.Itoa(q.Imp[0].Banner.H) + `}]}]}`)
+}
+
+// The stand is the Orchestrator.
+
+func (s *stand) Containers(context.Context) ([]orch.Container, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lists++
+	s.calls = append(s.calls, "containers")
+	started := "t0"
+	if s.restartAt > 0 && s.lists >= s.restartAt {
+		started = "t1"
+	}
+	var out []orch.Container
+	for _, name := range []string{"bidder", "clickhouse", "kafka", "lab"} {
+		c := orch.Container{Service: name, ID: name + "1", Image: "dsp-" + name + ":v1", ImageID: "sha256:" + name, Started: "t0"}
+		if name == "bidder" {
+			c.Started = started
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (s *stand) Restart(_ context.Context, services []orch.Service) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := make([]string, len(services))
+	for i, x := range services {
+		names[i] = x.Name
+	}
+	s.calls = append(s.calls, "restart "+strings.Join(names, ","))
+	s.restarts = append(s.restarts, slices.Clone(services))
+	if s.failRestart != nil {
+		return s.failRestart(services)
+	}
+	return nil
+}
+
+func (s *stand) RunOnce(_ context.Context, service orch.Service, args []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, "run "+service.Name+" "+service.Image)
+	s.seeds = append(s.seeds, args)
+	return s.failSeed
+}
+
+func (s *stand) Logs(_ context.Context, service string, _ time.Time) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, "logs "+service)
+	text, ok := s.logs[service]
+	if ok && text == "unreadable" {
+		return nil, fmt.Errorf("docker compose logs: exit status 1")
+	}
+	return []byte(text), nil
+}
+
+// machineState is what the fake /proc and cgroups say since the stand was made.
+type machineState struct {
+	swap                uint64
+	cores               []time.Duration // busy, user time
+	cpu                 map[string]time.Duration
+	atLimit             map[string]uint64
+	bidderCPUs, labCPUs string
+	missing             string // a file that cannot be read
+}
+
+// Open makes the files anew at each read. By default the bidder uses half of
+// its cores, lab a tenth, and nobody else anything on them.
+func (s *stand) Open(name string) (fs.File, error) {
+	s.mu.Lock()
+	since := time.Since(s.started)
+	m := &machineState{
+		cores: make([]time.Duration, 8), cpu: map[string]time.Duration{}, atLimit: map[string]uint64{},
+		bidderCPUs: "0-1", labCPUs: "2-3",
+	}
+	m.cpu["bidder1"], m.cpu["lab1"] = since, since/5
+	m.cores[0], m.cores[1], m.cores[2], m.cores[3] = since/2, since/2, since/10, since/10
+	if s.machine != nil {
+		s.machine(m, since)
+	}
+	s.mu.Unlock()
+
+	files := fstest.MapFS{}
+	put := func(name, format string, args ...any) {
+		files[name] = &fstest.MapFile{Data: fmt.Appendf(nil, format, args...)}
+	}
+	put("proc/vmstat", "pswpin 100\npswpout %d\n", 200+m.swap)
+	put("proc/cpuinfo", "model name\t: Fake CPU\n")
+	stat := "cpu 0 0 0 0 0 0 0 0\n"
+	for i, busy := range m.cores {
+		stat += fmt.Sprintf("cpu%d %d 0 0 1 0 0 0 0\n", i, busy/host.Tick)
+	}
+	put("proc/stat", "%s", stat)
+	for id, cpus := range map[string]string{
+		"bidder1": m.bidderCPUs, "lab1": m.labCPUs, "kafka1": "6-7", "clickhouse1": "6-7",
+	} {
+		dir := "sys/fs/cgroup/docker/" + id
+		put(dir+"/cpu.stat", "usage_usec %d\n", m.cpu[id].Microseconds())
+		put(dir+"/memory.events", "max %d\noom 0\noom_kill 0\n", m.atLimit[id])
+		put(dir+"/memory.current", "%d\n", 100<<20)
+		put(dir+"/cpuset.cpus.effective", "%s\n", cpus)
+	}
+	delete(files, m.missing)
+	return files.Open(name)
+}
+
+// table is truth.auctions in memory.
+type table struct {
+	mu   sync.Mutex
+	rows map[string][]truth.Row
+	lose bool // the table takes rows and keeps none
+	down string
+}
+
+func (t *table) Insert(_ context.Context, run string, rows []truth.Row) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.rows == nil {
+		t.rows = map[string][]truth.Row{}
+	}
+	if !t.lose {
+		t.rows[run] = append(t.rows[run], rows...)
+	}
+	return nil
+}
+
+func (t *table) Count(_ context.Context, run string) (uint64, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return uint64(len(t.rows[run])), nil
+}
+
+func (t *table) Present(context.Context, string, []string) (uint64, error) { return 0, nil }
+
+func (t *table) Totals(_ context.Context, run string) (truth.Totals, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out truth.Totals
+	if t.down == "totals" {
+		return out, fmt.Errorf("store is down")
+	}
+	for _, r := range t.rows[run] {
+		out.Rows++
+		switch r.Outcome {
+		case truth.Won:
+			out.Won++
+			out.SpendMicros += r.ClearPriceMicros
+		case truth.Invalid:
+			out.Invalid++
+		case truth.Timeout:
+			out.Timeout++
+		}
+	}
+	return out, nil
+}
+
+func (t *table) LastRun(context.Context) (uint64, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.down == "last-run" {
+		return 0, fmt.Errorf("store is down")
+	}
+	last := uint64(0)
+	for run := range t.rows {
+		n, err := strconv.ParseUint(run, 10, 64)
+		if err == nil {
+			last = max(last, n)
+		}
+	}
+	return last, nil
+}

@@ -1,0 +1,168 @@
+// Package record is what is known of one run: lab run writes it to
+// runs/<run_id>/run.json, and verify, report and compare read only that.
+package record
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"dsp-lab/lab/internal/exchange"
+	"dsp-lab/lab/internal/truth"
+)
+
+// File of a record in the folder of its run.
+const File = "run.json"
+
+// Record of one run.
+type Record struct {
+	RunID    string `json:"run_id"`
+	Run      uint64 `json:"run"`
+	Scenario string `json:"scenario"`
+	// Shape is load.shape; RPS is load.rps, or start_rps of step.
+	Shape string `json:"shape"`
+	RPS   int    `json:"rps"`
+	Seed  uint64 `json:"seed"`
+	// Sets are the replacements of --set, those of a variant among them; Variant
+	// names what differs from the base of an ab.
+	Sets    []string `json:"sets,omitempty"`
+	Variant []string `json:"variant,omitempty"`
+	Verify  []string `json:"verify"`
+	Limits  Limits   `json:"limits"`
+
+	StartedMs    int64            `json:"started_ms"`
+	EpochMs      int64            `json:"epoch_ms"`
+	SettingsHash string           `json:"settings_hash"`
+	CPUModel     string           `json:"cpu_model"`
+	Images       map[string]Image `json:"images"`
+
+	// Pinned: bidder and lab have cores of their own. Unmeasured: they do not,
+	// and the run was allowed all the same; it is no measurement.
+	Pinned      bool `json:"pinned"`
+	Unmeasured  bool `json:"unmeasured,omitempty"`
+	Interrupted bool `json:"interrupted,omitempty"`
+	// Invalid are the reasons why the measurement does not count.
+	Invalid []string `json:"invalid_reasons,omitempty"`
+	// NotEnforced are the reasons of an unmeasured run.
+	NotEnforced []string `json:"not_enforced,omitempty"`
+	// Skipped is what the scenario asks and this stage does not do.
+	Skipped []string `json:"skipped,omitempty"`
+	Notes   []string `json:"notes,omitempty"`
+
+	Exchange *exchange.Result `json:"exchange,omitempty"`
+	Truth    *truth.Totals    `json:"truth,omitempty"`
+	Env      Env              `json:"env"`
+	Bidder   Bidder           `json:"bidder"`
+	Ramp     *Ramp            `json:"ramp,omitempty"`
+
+	LogsSearched bool   `json:"logs_searched"`
+	Leaks        []Leak `json:"leaks,omitempty"`
+	Trace        string `json:"trace,omitempty"` // file of the flight recorder
+}
+
+// Limits of the scenario; nil means none.
+type Limits struct {
+	TimeoutShareMax    *float64 `json:"timeout_share_max,omitempty"`
+	P99MsMax           *float64 `json:"p99_ms_max,omitempty"`
+	LateAnswerShareMax *float64 `json:"late_answer_share_max,omitempty"`
+	RecoverSMax        *float64 `json:"recover_s_max,omitempty"`
+}
+
+// Image a service ran.
+type Image struct {
+	Ref string `json:"ref"`
+	ID  string `json:"id"`
+}
+
+// Env is what the machine did during the run.
+type Env struct {
+	SwapPages uint64 `json:"swap_pages"`
+	// ForeignShare is the time of the cores of bidder and lab taken by others,
+	// of the whole time of these cores in the measurement.
+	ForeignShare *float64 `json:"foreign_share,omitempty"`
+	// LabBusyShare is the busiest window of the cores of lab.
+	LabBusyShare *float64 `json:"lab_busy_share,omitempty"`
+	// Control calculation before and after the load, blocks a second.
+	ControlBefore float64            `json:"control_before"`
+	ControlAfter  float64            `json:"control_after"`
+	ControlDiff   *float64           `json:"control_diff,omitempty"`
+	Services      map[string]Service `json:"services,omitempty"`
+}
+
+// Service is what one container used.
+type Service struct {
+	CPUSeconds  float64 `json:"cpu_seconds"` // in the measurement
+	MemoryBytes int64   `json:"memory_bytes"`
+	PeakBytes   int64   `json:"memory_peak_bytes,omitempty"` // since the start of the container
+}
+
+// Bidder is what the metrics of the bidder say of the measurement.
+type Bidder struct {
+	Requests   uint64  `json:"requests"`
+	CPUSeconds float64 `json:"cpu_seconds"`
+	// CPUUsPerRequest is nil if it could not be measured.
+	CPUUsPerRequest *float64          `json:"cpu_us_per_request,omitempty"`
+	Nobid           map[string]uint64 `json:"nobid,omitempty"` // by the reason
+	ShedShare       *float64          `json:"shed_share,omitempty"`
+}
+
+// Ramp is the finding of load.shape step, with the share of shed requests that
+// the exchange cannot see.
+type Ramp struct {
+	LastOKRPS   int    `json:"last_ok_rps"` // 0 if no step passed
+	LastOKValid bool   `json:"last_ok_valid"`
+	StoppedBy   string `json:"stopped_by,omitempty"` // bidder, generator or unclear
+	StoppedRPS  int    `json:"stopped_rps,omitempty"`
+	Steps       []Step `json:"steps"`
+}
+
+// Step of a ramp.
+type Step struct {
+	RPS       int      `json:"rps"`
+	Verdict   string   `json:"verdict,omitempty"` // of the exchange
+	ShedShare *float64 `json:"shed_share,omitempty"`
+	LabBusy   *float64 `json:"lab_busy_share,omitempty"`
+}
+
+// Leak is how often something that must not be logged was found. The value
+// itself is kept nowhere.
+type Leak struct {
+	Service string `json:"service"`
+	Kind    string `json:"kind"`
+	Count   int    `json:"count"`
+}
+
+// Read reads the record of the run of the folder runs.
+func Read(runs, runID string) (*Record, error) {
+	if runID == "" || runID != filepath.Base(runID) || runID == "." || runID == ".." {
+		return nil, fmt.Errorf("%q is not the name of a run", runID)
+	}
+	data, err := os.ReadFile(filepath.Join(runs, runID, File))
+	if err != nil {
+		return nil, fmt.Errorf("read the record of run %s: %w", runID, err)
+	}
+	r := &Record{}
+	if err := json.Unmarshal(data, r); err != nil {
+		return nil, fmt.Errorf("record of run %s: %w", runID, err)
+	}
+	return r, nil
+}
+
+// Write puts the record into the folder of its run.
+func Write(runs string, r *Record) error {
+	return writeJSON(filepath.Join(runs, r.RunID, File), r)
+}
+
+func writeJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// Failure keeps the reason why the run could not be done.
+func (r *Record) Failure(err error) {
+	r.Invalid = append(r.Invalid, "прогон не состоялся: "+err.Error())
+}

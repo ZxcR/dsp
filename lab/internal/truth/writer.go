@@ -52,6 +52,21 @@ type Store interface {
 	Count(ctx context.Context, runID string) (uint64, error)
 	// Present is how many rows of the run have one of the requests.
 	Present(ctx context.Context, runID string, requestIDs []string) (uint64, error)
+	// Totals sums up the rows of the run.
+	Totals(ctx context.Context, runID string) (Totals, error)
+	// LastRun is the largest run_id that is a number, 0 if there is none.
+	LastRun(ctx context.Context) (uint64, error)
+}
+
+// Totals are the rows of one run. The spend is what the market charged: the
+// clear price of the rows that were won, and of no other row (an invalid one
+// holds what the DSP sent).
+type Totals struct {
+	Rows        uint64 `json:"rows"`
+	Won         uint64 `json:"won"`
+	Invalid     uint64 `json:"invalid"`
+	Timeout     uint64 `json:"timeout"`
+	SpendMicros int64  `json:"spend_micros"`
 }
 
 // Limits of a Writer.

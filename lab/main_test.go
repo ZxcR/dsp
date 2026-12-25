@@ -156,7 +156,7 @@ func TestExchangeSettings(t *testing.T) {
 }
 
 func TestUnknownArgumentFails(t *testing.T) {
-	for _, arg := range []string{"verify", "--help"} {
+	for _, arg := range []string{"chaos", "--help"} {
 		cmd := program(t, nil, arg)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr

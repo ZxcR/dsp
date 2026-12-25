@@ -462,9 +462,10 @@ func verdictOf(step, told *tally, limits *settings.StopWhen) string {
 		}
 		return VerdictUnclear
 	}
-	missing := told.Sent - done
+	// Of the sends that have begun: one that has not is no fault of the bidder.
+	missing := told.started - done
 	switch {
-	case !within(told.Late+missing, told.Sent, told.latency.percentile(990, missing)):
+	case !within(told.Late+missing, told.started, told.latency.percentile(990, missing)):
 		return VerdictBidder
 	case above(step.Unsent, step.Scheduled):
 		return VerdictUnclear
@@ -771,6 +772,9 @@ func (r *run) statusLocked() Status {
 		State: r.state, Run: r.plan.Run, RunID: r.plan.RunID, Scenario: r.plan.Scenario,
 		Counts: sum(r.total.Counts, r.warmup.Counts),
 	}
+	if r.state == StateRunning {
+		s.RecentP99Us = r.recentP99()
+	}
 	if !r.start.IsZero() {
 		s.StartMs = r.start.UnixMilli()
 	}
@@ -778,6 +782,26 @@ func (r *run) statusLocked() Status {
 		s.Error = r.err.Error()
 	}
 	return s
+}
+
+// recentSeconds is the window of Status.RecentP99Us.
+const recentSeconds = 10
+
+// recentP99 is the p99 of the requests scheduled in the last recentSeconds
+// whole seconds before the previous one, warm-up excluded: an answer still
+// awaited after a second is above any limit. 0 if there are none, -1 if the p99
+// is one of the requests without an answer. r.mu is held.
+func (r *run) recentP99() int64 {
+	to := int(r.cfg.Now().Sub(r.start)/time.Second) - 1
+	var all hist
+	var missing uint64
+	for i := max(to-recentSeconds, 0); i < min(to, len(r.seconds)); i++ {
+		if s := r.seconds[i]; !s.warmup {
+			all.merge(&s.latency)
+			missing += s.Sent - s.done()
+		}
+	}
+	return all.percentile(990, missing)
 }
 
 func sum(a, b Counts) Counts {
@@ -870,13 +894,13 @@ func (r *run) problems() []string {
 			bad, excused = s.Lagged, excused+s.Unsent
 		}
 		if above(bad, s.Scheduled) {
-			out = append(out, fmt.Sprintf("the generator was behind its schedule in %s of %d rps: %d of %d requests",
-				s.Name, s.RPS, bad, s.Scheduled))
+			out = append(out, fmt.Sprintf("%s in %s of %d rps: %d of %d requests",
+				ReasonBehind, s.Name, s.RPS, bad, s.Scheduled))
 		}
 	}
 	scheduled := r.total.Scheduled - after.Scheduled
 	if bad := r.total.Lagged + r.total.Unsent - after.Lagged - after.Unsent - excused; above(bad, scheduled-excused) {
-		out = append(out, fmt.Sprintf("the generator was behind its schedule: %d of %d requests", bad, scheduled))
+		out = append(out, fmt.Sprintf("%s: %d of %d requests", ReasonBehind, bad, scheduled))
 	}
 	if r.writer != nil {
 		if p := r.report.Problem(); p != "" {

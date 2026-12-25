@@ -355,6 +355,13 @@ func (f *Files) isSetting(key string) bool {
 	return ok && name != "" && slices.Contains(serviceSections, section) && yamlstrict.Get(f.defaults, section) != nil
 }
 
+// Knows reports whether key is "section.name" of default.yaml with the profile,
+// for a section that a service reads in a run.
+func (f *Files) Knows(key string) bool {
+	section, name, _ := strings.Cut(key, ".")
+	return f.isSetting(key) && yamlstrict.Get(yamlstrict.Get(f.defaults, section), name) != nil
+}
+
 // seedNames are the keys of the section seed of a profile.
 var seedNames = []string{"advertisers", "campaigns", "profiles"}
 

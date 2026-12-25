@@ -34,6 +34,10 @@ func (s *lossy) Insert(_ context.Context, _ string, rows []Row) error {
 
 func (s *lossy) Count(context.Context, string) (uint64, error) { return uint64(len(s.rows)), nil }
 
+func (s *lossy) Totals(context.Context, string) (Totals, error) { return Totals{}, nil }
+
+func (s *lossy) LastRun(context.Context) (uint64, error) { return 0, nil }
+
 func (s *lossy) Present(_ context.Context, _ string, ids []string) (uint64, error) {
 	if s.lookups++; s.lookups <= s.failedLookups {
 		return 0, errLost

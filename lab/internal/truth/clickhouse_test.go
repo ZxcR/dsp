@@ -152,6 +152,29 @@ func TestClickHouse(t *testing.T) {
 		t.Errorf("%+v", report)
 	}
 
+	// The spend is of the won rows only; an invalid row holds what the DSP sent.
+	money := []Row{
+		{SentAt: at, RequestID: "a", Outcome: Won, BidID: NoBidID},
+		{SentAt: at, RequestID: "b", Outcome: Won, BidID: NoBidID},
+		{SentAt: at, RequestID: "c", Outcome: Invalid, BidID: NoBidID},
+		{SentAt: at, RequestID: "d", Outcome: Timeout, BidID: NoBidID},
+	}
+	money[0].ClearPriceMicros, money[1].ClearPriceMicros = 9_007_199_254_740_993, 2
+	money[2].ClearPriceMicros, money[3].ClearPriceMicros = 1_000_000, 1_000_000
+	if err := store.Insert(ctx, "41", money); err != nil {
+		t.Fatal(err)
+	}
+	want41 := Totals{Rows: 4, Won: 2, Invalid: 1, Timeout: 1, SpendMicros: 9_007_199_254_740_995}
+	if got, err := store.Totals(ctx, "41"); err != nil || got != want41 {
+		t.Error(got, err)
+	}
+	if got, err := store.Totals(ctx, "no-such-run"); err != nil || got != (Totals{}) {
+		t.Error(got, err)
+	}
+	if n, err := store.LastRun(ctx); err != nil || n != 41 {
+		t.Error("last run:", n, err)
+	}
+
 	// No error quotes the password.
 	wrong := cfg
 	wrong.Password = "hunter2hunter2"

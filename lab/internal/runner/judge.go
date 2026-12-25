@@ -1,0 +1,282 @@
+package runner
+
+import (
+	"fmt"
+	"maps"
+	"math"
+	"strings"
+	"time"
+
+	"dsp-lab/lab/internal/exchange"
+	"dsp-lab/lab/internal/record"
+)
+
+// judge turns what was read into the record and says whether the measurement
+// counts.
+func (s *session) judge() {
+	rec := s.rec
+	// measurement are the reasons about the measurement, not about the work of
+	// the system: a machine without cores of its own may be allowed them.
+	var measurement []string
+	bad := func(format string, args ...any) { measurement = append(measurement, fmt.Sprintf(format, args...)) }
+	res := rec.Exchange
+	for _, reason := range resReasons(res) {
+		if strings.HasPrefix(reason, exchange.ReasonBehind) {
+			measurement = append(measurement, "отставание генератора: "+reason)
+		} else {
+			s.fail("биржа: %s", reason)
+		}
+	}
+	s.judgeRows()
+	for _, service := range s.restarts {
+		s.fail("перезапуск сервиса %s во время прогона", service)
+	}
+	if rec.Interrupted {
+		s.fail("прогон прерван")
+	}
+	s.judgeMachine(bad)
+	s.judgeBidder()
+	s.judgeRamp(bad)
+
+	if rec.Unmeasured = !rec.Pinned && s.before != nil && s.plan.AllowUnpinned; rec.Unmeasured {
+		rec.NotEnforced = append([]string{"у bidder и lab нет своих ядер"}, measurement...)
+	} else {
+		rec.Invalid = append(rec.Invalid, measurement...)
+	}
+	rec.Invalid = append(rec.Invalid, s.broken...)
+	if rec.Ramp != nil {
+		// What spoils the whole run spoils the steps that passed, unlike a
+		// generator that was behind at a later step.
+		rec.Ramp.LastOKValid = rec.Ramp.LastOKValid && !rec.Unmeasured && len(s.broken) == 0 &&
+			!strings.Contains(strings.Join(rec.Invalid, "\n"), wholeRun)
+	}
+}
+
+// wholeRun marks the reasons of the machine, which are about all steps.
+const wholeRun = "(весь прогон)"
+
+func resReasons(res *exchange.Result) []string {
+	if res == nil {
+		return nil
+	}
+	return res.InvalidReasons
+}
+
+// judgeRows: each sent request of the measurement has its row.
+func (s *session) judgeRows() {
+	res, t := s.rec.Exchange, s.rec.Truth
+	if res == nil {
+		return
+	}
+	if res.Run != s.rec.Run || res.Campaigns != s.plan.settings.Keys.Seed.Campaigns {
+		s.fail("биржа работала с другими настройками: прогон %d и %d кампаний", res.Run, res.Campaigns)
+	}
+	if p := res.Truth.Problem(); p != "" {
+		s.fail("потеряны строки truth.auctions: %s", p)
+	}
+	if t != nil && (t.Rows != res.Total.Sent || t.Won != res.Total.Won || t.Invalid != res.Total.Invalid ||
+		t.Timeout != res.Total.Timeout) {
+		s.fail("строки truth.auctions не сходятся с биржей: %d строк и %d побед против %d запросов и %d побед",
+			t.Rows, t.Won, res.Total.Sent, res.Total.Won)
+	}
+}
+
+func (s *session) judgeMachine(bad func(string, ...any)) {
+	rec := s.rec
+	if s.before == nil {
+		return
+	}
+	bidder, lab := s.before.host.Groups[s.ids["bidder"]], s.before.host.Groups[s.ids["lab"]]
+	all := len(s.before.host.Cores)
+	rec.Pinned = len(bidder.CPUs) > 0 && len(lab.CPUs) > 0 && len(bidder.CPUs) < all && len(lab.CPUs) < all &&
+		len(s.cores()) == len(bidder.CPUs)+len(lab.CPUs)
+	if !rec.Pinned && !s.plan.AllowUnpinned {
+		bad("у bidder и lab нет своих ядер %s", wholeRun)
+	}
+	if before, after := rec.Env.ControlBefore, rec.Env.ControlAfter; before > 0 && after > 0 {
+		diff := math.Abs(after-before) / before
+		rec.Env.ControlDiff = &diff
+		if diff > maxControlDiff {
+			bad("контрольный расчёт разошёлся на %.1f %% %s", 100*diff, wholeRun)
+		}
+	}
+	end := s.end
+	if end == nil || s.begin == nil {
+		if rec.Exchange != nil {
+			s.fail("замер не начался или не кончился: машина не прочитана")
+		}
+		return
+	}
+	first, last := s.before.host, end.host
+	if last.SwapPages > first.SwapPages {
+		rec.Env.SwapPages = last.SwapPages - first.SwapPages
+		bad("swap: %d страниц %s", rec.Env.SwapPages, wholeRun)
+	}
+	rec.Env.Services = map[string]record.Service{}
+	maps.Copy(rec.Env.Services, s.others)
+	var used time.Duration
+	for _, name := range []string{"bidder", "lab"} {
+		id := s.ids[name]
+		a, b, to := first.Groups[id], s.begin.host.Groups[id], last.Groups[id]
+		if to.AtLimit > a.AtLimit || to.OOM > a.OOM || to.OOMKill > a.OOMKill {
+			bad("контейнер %s упёрся в предел памяти %s", name, wholeRun)
+		}
+		used += to.CPU - b.CPU
+		rec.Env.Services[name] = record.Service{CPUSeconds: (to.CPU - b.CPU).Seconds(), MemoryBytes: to.Memory, PeakBytes: to.Peak}
+	}
+	if !rec.Pinned {
+		return
+	}
+	window := end.at.Sub(s.begin.at)
+	var tasks time.Duration
+	cores := s.cores()
+	for _, c := range cores {
+		tasks += last.Cores[c].Tasks - s.begin.host.Cores[c].Tasks
+	}
+	if window > 0 {
+		foreign := max(0, float64(tasks-used)/float64(window)/float64(len(cores)))
+		rec.Env.ForeignShare = &foreign
+		if foreign > maxForeign {
+			bad("чужая нагрузка на ядрах bidder и lab: %.1f %% %s", 100*foreign, wholeRun)
+		}
+	}
+	// The steps of a ramp are told one by one.
+	if len(s.steps) == 0 && s.plan.settings.Scenario.Load.Shape != "step" {
+		rec.Env.LabBusyShare = s.busiest(s.begin, end)
+		if v := rec.Env.LabBusyShare; v != nil && *v > maxLabBusy {
+			bad("ядра lab заняты на %.0f %%: задержка генератора неотличима от задержки бидера %s", 100**v, wholeRun)
+		}
+		return
+	}
+	for i, step := range s.steps {
+		if step.lab == nil {
+			continue
+		}
+		if rec.Env.LabBusyShare == nil || *step.lab > *rec.Env.LabBusyShare {
+			rec.Env.LabBusyShare = step.lab
+		}
+		if *step.lab > maxLabBusy {
+			bad("ядра lab заняты на %.0f %% на ступени %d", 100**step.lab, i+1)
+		}
+	}
+}
+
+// busiest is the largest share of the cores of lab over any busyWindow of the
+// measurement, or over all of it if it is shorter.
+func (s *session) busiest(from, to *reading) *float64 {
+	points := []busy{{from.at, s.labBusyTime(from.host)}}
+	points = append(points, s.lab...)
+	var out *float64
+	i := 0
+	for j := range points {
+		for i+1 < j && points[j].at.Sub(points[i+1].at) >= busyWindow {
+			i++
+		}
+		if over := points[j].at.Sub(points[i].at); over >= busyWindow {
+			if v := s.labShare(points[j].busy-points[i].busy, over); v != nil && (out == nil || *v > *out) {
+				out = v
+			}
+		}
+	}
+	if out == nil {
+		last := points[len(points)-1]
+		out = s.labShare(last.busy-points[0].busy, last.at.Sub(points[0].at))
+	}
+	return out
+}
+
+// judgeBidder takes the processor time for a request (TZ 6.1) and checks that
+// the bidder has counted what was sent.
+func (s *session) judgeBidder() {
+	rec := s.rec
+	if rec.Exchange == nil || s.begin == nil || s.end == nil || !s.begin.ok || !s.end.ok {
+		if rec.Exchange != nil {
+			s.fail("процессор на запрос не измерен")
+		}
+		return
+	}
+	a, b := s.begin.metrics, s.end.metrics
+	requests, cpu := b.requests-a.requests, b.cpu-a.cpu
+	if requests <= 0 || cpu < 0 {
+		s.fail("счётчики бидера не выросли или пошли назад: бидер перезапускался или не получал запросов")
+		return
+	}
+	perRequest := cpu / requests * 1e6
+	rec.Bidder = record.Bidder{Requests: uint64(requests), CPUSeconds: cpu, CPUUsPerRequest: &perRequest, Nobid: map[string]uint64{}}
+	for reason, v := range b.nobid {
+		if d := v - a.nobid[reason]; d > 0 {
+			rec.Bidder.Nobid[reason] = uint64(d)
+		}
+	}
+	if from, ok := a.shed(); ok {
+		if to, ok := b.shed(); ok && to >= from {
+			share := (to - from) / requests
+			rec.Bidder.ShedShare = &share
+		}
+	}
+	total := rec.Exchange.Total
+	sent := float64(total.Sent)
+	// A request without an answer may or may not have reached the bidder.
+	if requests < sent-float64(total.Errors)-requestSlack*sent || requests > sent*(1+requestSlack) {
+		s.fail("бидер насчитал %.0f запросов, а отправлено %d", requests, total.Sent)
+	}
+}
+
+// judgeRamp finds the knee: the last step where the limits of the scenario held
+// and at most maxShed of the requests were shed, all steps before it too.
+func (s *session) judgeRamp(bad func(string, ...any)) {
+	rec := s.rec
+	res := rec.Exchange
+	if res == nil || res.Ramp == nil {
+		return
+	}
+	ramp := &record.Ramp{}
+	index := 0
+	for _, seg := range res.Segs {
+		if seg.Name != "step" {
+			continue
+		}
+		step := record.Step{RPS: seg.RPS, Verdict: seg.Verdict}
+		if index < len(s.steps) {
+			step.ShedShare, step.LabBusy = s.steps[index].shed, s.steps[index].lab
+		}
+		index++
+		ramp.Steps = append(ramp.Steps, step)
+	}
+	for _, step := range ramp.Steps {
+		by := stepEnd(step)
+		if by == "" {
+			ramp.LastOKRPS = step.RPS
+			continue
+		}
+		if by != unjudged {
+			ramp.StoppedBy, ramp.StoppedRPS = by, step.RPS
+		}
+		break
+	}
+	ramp.LastOKValid = ramp.LastOKRPS > 0 && res.Ramp.LastOKValid
+	rec.Ramp = ramp
+}
+
+// unjudged is a step that was cut short.
+const unjudged = "unjudged"
+
+// stepEnd says who ends the ramp at this step, "" if it passed. A busy lab
+// never lets the bidder be blamed.
+func stepEnd(step record.Step) string {
+	busy := step.LabBusy != nil && *step.LabBusy > maxLabBusy
+	shed := step.ShedShare != nil && *step.ShedShare > maxShed
+	switch {
+	case shed && !busy, step.Verdict == exchange.VerdictBidder && !busy:
+		return exchange.VerdictBidder
+	case shed, step.Verdict == exchange.VerdictBidder, step.Verdict == exchange.VerdictUnclear:
+		return exchange.VerdictUnclear
+	case step.Verdict == exchange.VerdictGenerator, busy:
+		return exchange.VerdictGenerator
+	case step.Verdict == "":
+		return unjudged
+	case step.ShedShare == nil:
+		return exchange.VerdictUnclear
+	}
+	return ""
+}

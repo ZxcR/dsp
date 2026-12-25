@@ -403,6 +403,9 @@ func TestVerdictOfAStep(t *testing.T) {
 		// requests on time without an answer.
 		"sends not begun":          {step(1000, 700, 0, 0, 700), VerdictGenerator},
 		"not begun, on time waits": {step(1000, 600, 0, 0, 700), VerdictUnclear},
+		// 10 sends of 1000 have not begun: they are not requests of the bidder
+		// without an answer. 5 of the 990 begun ones are.
+		"not begun are no answers": {step(1000, 985, 0, 0, 990), VerdictOK},
 		"lag and unsent":           {unsent(step(1000, 1000, 0, 100, 1000), 1), VerdictUnclear},
 		"unsent alone":             {unsent(step(1000, 1000, 0, 0, 1000), 500), VerdictUnclear},
 		"unsent and late":          {unsent(step(1000, 500, 0, 0, 1000), 500), VerdictBidder},

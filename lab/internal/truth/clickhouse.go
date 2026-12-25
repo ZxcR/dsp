@@ -79,6 +79,24 @@ func (c *ClickHouse) Present(ctx context.Context, runID string, requestIDs []str
 	return n, c.clean("look up", err)
 }
 
+// Totals sums up the rows of the run.
+func (c *ClickHouse) Totals(ctx context.Context, runID string) (Totals, error) {
+	var t Totals
+	err := c.conn.QueryRow(ctx, totalsQuery, runID).Scan(&t.Rows, &t.Won, &t.Invalid, &t.Timeout, &t.SpendMicros)
+	return t, c.clean("sum up", err)
+}
+
+// LastRun is the largest run_id that is a number.
+func (c *ClickHouse) LastRun(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := c.conn.QueryRow(ctx, "SELECT max(toUInt64OrZero(toString(run_id))) FROM truth.auctions").Scan(&n)
+	return n, c.clean("find the last run in", err)
+}
+
+const totalsQuery = `SELECT count(), countIf(outcome = 'won'), countIf(outcome = 'invalid'),
+	countIf(outcome = 'timeout'), toInt64(sumIf(clear_price_micros, outcome = 'won'))
+	FROM truth.auctions WHERE run_id = ?`
+
 // clean wraps an error without the password.
 func (c *ClickHouse) clean(what string, err error) error {
 	if err == nil {

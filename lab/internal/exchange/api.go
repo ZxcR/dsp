@@ -1,6 +1,7 @@
 package exchange
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,8 @@ const maxRequest = 64 << 10
 //	GET  /run         Status                                200
 //	POST /run/stop    stop the sending                      202, 404
 //	GET  /run/result  Result of the run that has ended      200, 404, 409
+//	GET  /truth/last-run             {"run": N}             200, 503
+//	GET  /truth/totals?run_id=       truth.Totals           200, 400, 503
 //
 // An error is {"error": "..."}.
 func (m *Manager) Routes(mux *http.ServeMux) {
@@ -46,6 +49,31 @@ func (m *Manager) Routes(mux *http.ServeMux) {
 			return
 		}
 		reply(w, http.StatusAccepted, m.Status())
+	})
+	mux.HandleFunc("GET /truth/last-run", func(w http.ResponseWriter, req *http.Request) {
+		ctx, cancel := context.WithTimeout(req.Context(), countLimit)
+		defer cancel()
+		n, err := m.cfg.Store.LastRun(ctx)
+		if err != nil {
+			fail(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		reply(w, http.StatusOK, map[string]uint64{"run": n})
+	})
+	mux.HandleFunc("GET /truth/totals", func(w http.ResponseWriter, req *http.Request) {
+		runID := req.URL.Query().Get("run_id")
+		if runID == "" {
+			fail(w, http.StatusBadRequest, errors.New("want run_id"))
+			return
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), countLimit)
+		defer cancel()
+		totals, err := m.cfg.Store.Totals(ctx, runID)
+		if err != nil {
+			fail(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		reply(w, http.StatusOK, totals)
 	})
 	mux.HandleFunc("GET /run/result", func(w http.ResponseWriter, _ *http.Request) {
 		res, err := m.Result()

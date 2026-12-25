@@ -83,7 +83,14 @@ type Status struct {
 	StartMs  int64  `json:"start_ms,omitempty"` // 0 while preparing
 	Error    string `json:"error,omitempty"`
 	Counts   Counts `json:"counts"` // warm-up included
+	// RecentP99Us is the p99 of the last 10 seconds of the measurement, only
+	// while running: 0 if there is none yet, -1 if above every answer.
+	RecentP99Us int64 `json:"recent_p99_us,omitempty"`
 }
+
+// ReasonBehind starts every invalid reason about a generator that did not keep
+// its schedule.
+const ReasonBehind = "the generator was behind its schedule"
 
 // Result of a run that has ended.
 type Result struct {

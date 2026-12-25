@@ -1,0 +1,221 @@
+package record
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Names of the files of a report.
+const (
+	ResultFile = "result.json"
+	ReportFile = "report.md"
+)
+
+// Result is result.json: the fields of TZ 7.5 on top of the whole record.
+type Result struct {
+	Passed bool `json:"passed"`
+	// Responses are the shares of the measurement by kind, of the sent ones.
+	Responses map[string]float64 `json:"responses,omitempty"`
+	LatencyUs map[string]int64   `json:"latency_us,omitempty"`
+	// SpendMicros is what the market charged in the measurement, from
+	// truth.auctions; nil if the table could not be read.
+	SpendMicros *int64 `json:"spend_micros,omitempty"`
+	Checks      Checks `json:"checks"`
+	*Record
+}
+
+// NewResult verifies the run and sums it up.
+func NewResult(r *Record) *Result {
+	out := &Result{Record: r, Checks: Verify(r, "")}
+	out.Passed = out.Checks.Passed()
+	if r.Truth != nil {
+		out.SpendMicros = &r.Truth.SpendMicros
+	}
+	if requests(r) {
+		t := r.Exchange.Total
+		share := func(n uint64) float64 { return float64(n) / float64(t.Sent) }
+		out.Responses = map[string]float64{
+			"won": share(t.Won), "lost": share(t.Lost), "nobid": share(t.Nobid), "invalid": share(t.Invalid),
+			"timeout": share(t.Timeout), "late": share(t.Late), "errors": share(t.Errors),
+		}
+		out.LatencyUs = map[string]int64{"p50": t.P50Us, "p90": t.P90Us, "p99": t.P99Us, "p999": t.P999Us, "max": t.MaxUs}
+	}
+	return out
+}
+
+// Report writes result.json and report.md into the folder of the run.
+func Report(runs string, r *Record) (*Result, error) {
+	res := NewResult(r)
+	dir := filepath.Join(runs, r.RunID)
+	if err := writeJSON(filepath.Join(dir, ResultFile), res); err != nil {
+		return nil, fmt.Errorf("write %s: %w", ResultFile, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ReportFile), []byte(Markdown(res)), 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", ReportFile, err)
+	}
+	return res, nil
+}
+
+// Rubles writes micro-units without fractions of a float.
+func Rubles(micros int64) string {
+	sign, u := "", uint64(micros)
+	if micros < 0 {
+		sign, u = "-", -u
+	}
+	return fmt.Sprintf("%s%d.%06d ₽", sign, u/1_000_000, u%1_000_000)
+}
+
+var statusNames = map[string]string{
+	OK: "пройдена", Failed: "НЕ ПРОЙДЕНА", Skipped: "пропущена", NotEnforced: "не засчитывается",
+}
+
+// Markdown is report.md.
+func Markdown(res *Result) string {
+	r := res.Record
+	var b strings.Builder
+	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	verdict := "ПРОЙДЕН"
+	switch {
+	case len(r.Invalid) > 0:
+		verdict = "НЕДЕЙСТВИТЕЛЕН"
+	case !res.Passed:
+		verdict = "ПРОВАЛЕН"
+	case r.Unmeasured:
+		verdict = "ответы проверены, замер не засчитан"
+	}
+	line("# Прогон %s: %s", r.RunID, r.Scenario)
+	line("")
+	line("**Итог: %s.**", verdict)
+	line("")
+	if len(r.Invalid) > 0 {
+		line("## Почему прогон недействителен")
+		line("")
+		for _, reason := range r.Invalid {
+			line("- %s", reason)
+		}
+		line("")
+	}
+	line("## Проверки")
+	line("")
+	line("| Проверка | Итог | Подробности |")
+	line("| --- | --- | --- |")
+	for _, c := range res.Checks {
+		line("| `%s` | %s | %s |", c.Name, statusNames[c.Status], strings.ReplaceAll(c.Detail, "|", "\\|"))
+	}
+	line("")
+	for _, s := range r.Skipped {
+		line("- Пропущено: %s", s)
+	}
+	if r.Exchange != nil {
+		for _, f := range r.Exchange.SkippedFaults {
+			line("- Пропущено: сбой `%s` (этап 3)", f)
+		}
+	}
+	line("")
+	line("## Условия")
+	line("")
+	line("| | |")
+	line("| --- | --- |")
+	line("| Нагрузка | %s, %d запр/с |", r.Shape, r.RPS)
+	line("| Зерно | %d |", r.Seed)
+	line("| Замены | %s |", list(r.Sets))
+	line("| Вариант | %s |", list(r.Variant))
+	line("| Хеш настроек | `%s` |", r.SettingsHash)
+	line("| Процессор | %s |", r.CPUModel)
+	for _, name := range slices.Sorted(maps.Keys(r.Images)) {
+		line("| Образ `%s` | `%s` (`%s`) |", name, r.Images[name].Ref, r.Images[name].ID)
+	}
+	line("")
+	if requests(r) {
+		t := r.Exchange.Total
+		line("## Замер")
+		line("")
+		line("| Показатель | Значение |")
+		line("| --- | --- |")
+		line("| Отправлено | %d |", t.Sent)
+		for _, k := range []string{"won", "lost", "nobid", "invalid", "timeout", "late", "errors"} {
+			line("| Доля %s | %s |", k, percent(res.Responses[k]))
+		}
+		line("| p50 / p90 | %s / %s |", milliseconds(t.P50Us), milliseconds(t.P90Us))
+		line("| p99 / p99.9 | %s / %s |", milliseconds(t.P99Us), milliseconds(t.P999Us))
+		line("| Максимум | %s |", milliseconds(t.MaxUs))
+		line("| Отставание генератора | %s |", percent(t.LagShare))
+		if v := r.Bidder.CPUUsPerRequest; v != nil {
+			line("| Процессор бидера на запрос | %.1f мкс |", *v)
+		} else {
+			line("| Процессор бидера на запрос | не измерен |")
+		}
+		if v := r.Bidder.ShedShare; v != nil {
+			line("| Доля отказов `shed` | %s |", percent(*v))
+		}
+		for _, name := range slices.Sorted(maps.Keys(r.Env.Services)) {
+			s := r.Env.Services[name]
+			line("| Память `%s`, сейчас / пик | %d / %d МиБ |", name, s.MemoryBytes>>20, s.PeakBytes>>20)
+		}
+		if res.SpendMicros != nil {
+			line("| Расход замера (без прогрева) | %s |", Rubles(*res.SpendMicros))
+		} else {
+			line("| Расход замера | таблица не прочитана |")
+		}
+		line("")
+	}
+	if r.Ramp != nil {
+		line("## Ступени")
+		line("")
+		valid := "засчитана"
+		if !r.Ramp.LastOKValid {
+			valid = "не засчитана"
+		}
+		line("Последняя успешная ступень: %d запр/с (%s). Остановил: %s на %d запр/с.",
+			r.Ramp.LastOKRPS, valid, cmpOr(r.Ramp.StoppedBy, "никто"), r.Ramp.StoppedRPS)
+		line("")
+		line("| запр/с | Вердикт биржи | Доля shed | Занятость ядер lab |")
+		line("| ---: | --- | ---: | ---: |")
+		for _, s := range r.Ramp.Steps {
+			line("| %d | %s | %s | %s |", s.RPS, cmpOr(s.Verdict, "не вынесен"), optional(s.ShedShare), optional(s.LabBusy))
+		}
+		line("")
+	}
+	line("## Машина")
+	line("")
+	line("| | |")
+	line("| --- | --- |")
+	line("| Страниц swap | %d |", r.Env.SwapPages)
+	line("| Чужая нагрузка на ядрах bidder и lab | %s |", optional(r.Env.ForeignShare))
+	line("| Занятость ядер lab, худшее окно | %s |", optional(r.Env.LabBusyShare))
+	line("| Контрольный расчёт до / после | %.0f / %.0f |", r.Env.ControlBefore, r.Env.ControlAfter)
+	line("| Расхождение расчёта | %s |", optional(r.Env.ControlDiff))
+	if r.Trace != "" {
+		line("| Трасса бидера | `%s` |", r.Trace)
+	}
+	for _, n := range r.Notes {
+		line("")
+		line("Замечание: %s", n)
+	}
+	return b.String()
+}
+
+func optional(share *float64) string {
+	if share == nil {
+		return "не измерено"
+	}
+	return percent(*share)
+}
+
+func list(values []string) string {
+	if len(values) == 0 {
+		return "нет"
+	}
+	return "`" + strings.Join(values, "`, `") + "`"
+}
+
+func cmpOr(v, otherwise string) string {
+	if v == "" {
+		return otherwise
+	}
+	return v
+}

@@ -1,0 +1,146 @@
+package record
+
+import (
+	"math"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// measured is a good run with the two main figures.
+func measured(id int, cpu, p99 float64) *Record {
+	r := good()
+	r.RunID = strconv.Itoa(id)
+	r.Bidder.CPUUsPerRequest = &cpu
+	r.Exchange.Total.P99Us = int64(p99)
+	return r
+}
+
+// pairs draws runs with 2 % of noise; the variant is shifted by factor.
+func pairs(r *rand.Rand, n int, factor float64) (base, variant []*Record) {
+	draw := func(mean float64) float64 { return mean * (1 + 0.02*r.NormFloat64()) }
+	for i := range n {
+		base = append(base, measured(2*i+1, draw(200), draw(10_000)))
+		variant = append(variant, measured(2*i+2, draw(200*factor), draw(10_000*factor)))
+	}
+	return base, variant
+}
+
+// With equal distributions a comparison says "better" or "worse" about any of
+// the main figures in at most 5 % of the cases.
+func TestNoFalseConclusions(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for _, n := range []int{3, 5} {
+		const repeats = 2000
+		wrong := 0
+		for range repeats {
+			c, err := Compare(pairs(r, n, 1))
+			if err != nil || !c.Concluded() {
+				t.Fatal(err, c)
+			}
+			if c.Metrics[0].Verdict != Same || c.Metrics[1].Verdict != Same {
+				wrong++
+			}
+		}
+		t.Logf("%d pairs: %d of %d", n, wrong, repeats)
+		if wrong*100 > 5*repeats {
+			t.Errorf("%d pairs: %d false conclusions of %d", n, wrong, repeats)
+		}
+		// The interval is not so wide that it never concludes.
+		if wrong*100 < 2*repeats {
+			t.Errorf("%d pairs: only %d false conclusions of %d", n, wrong, repeats)
+		}
+	}
+}
+
+// A real difference of 10 % at 2 % of noise is found with five pairs: in 99 of
+// 100 cases at least, as the deviation is estimated from five values only.
+func TestRealDifferenceIsFound(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for factor, want := range map[float64]string{1.1: Worse, 0.9: Better} {
+		const repeats = 2000
+		missed := 0
+		for range repeats {
+			c, err := Compare(pairs(r, 5, factor))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range c.Metrics[:2] {
+				if m.Verdict != want {
+					missed++
+				} else if !(m.Low <= m.Change && m.Change <= m.High) {
+					t.Fatalf("factor %v: %+v", factor, m)
+				}
+			}
+		}
+		t.Logf("factor %v: missed %d of %d", factor, missed, 2*repeats)
+		if missed*100 > 2*repeats {
+			t.Errorf("factor %v: missed %d times", factor, missed)
+		}
+	}
+}
+
+// The table of Student's t against the density integrated here.
+func TestQuantiles(t *testing.T) {
+	for i, q := range tQuantiles {
+		df := float64(i + 1)
+		lg := func(x float64) float64 { v, _ := math.Lgamma(x); return v }
+		norm := math.Exp(lg((df+1)/2)-lg(df/2)) / math.Sqrt(df*math.Pi)
+		// Simpson over (0, q): the probability between is 0.5 - 0.0125.
+		const steps = 20_000
+		sum, h := 0.0, q/steps
+		for k := range steps + 1 {
+			x := float64(k) * h
+			w := 2.0
+			switch {
+			case k == 0 || k == steps:
+				w = 1
+			case k%2 == 1:
+				w = 4
+			}
+			sum += w * norm * math.Pow(1+x*x/df, -(df+1)/2)
+		}
+		if got := sum * h / 3; math.Abs(got-0.4875) > 1e-4 {
+			t.Errorf("df %d: %v holds %v", i+1, q, got)
+		}
+	}
+}
+
+func TestCompareRefuses(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	// Two pairs: no conclusion, however large the difference.
+	c, err := Compare(pairs(r, 2, 2))
+	if err != nil || c.Concluded() || c.Metrics[0].Verdict != None || !strings.Contains(c.Markdown(), "вывода нет") {
+		t.Error(err, c.Metrics[0])
+	}
+	// An invalid run, a failed check and runs that are no pair drop their pair.
+	for name, spoil := range map[string]func(r *Record){
+		"invalid":     func(r *Record) { r.Invalid = []string{"swap"} },
+		"failed":      func(r *Record) { r.Exchange.Total.Invalid = 1 },
+		"leak":        func(r *Record) { r.Leaks = []Leak{{"lab", "токен", 1}} },
+		"unmeasured":  func(r *Record) { r.Unmeasured = true },
+		"interrupted": func(r *Record) { r.Invalid = []string{"прогон прерван"}; r.Interrupted = true },
+		"other seed":  func(r *Record) { r.Seed = 9 },
+	} {
+		base, variant := pairs(r, 3, 1)
+		spoil(variant[1])
+		c, err := Compare(base, variant)
+		if err != nil || len(c.Used) != 2 || len(c.Dropped) != 1 || c.Concluded() {
+			t.Errorf("%s: %v %+v", name, err, c)
+		}
+	}
+	base, variant := pairs(r, 3, 1)
+	if _, err := Compare(base, variant[:2]); err == nil {
+		t.Error("uneven")
+	}
+	if _, err := Compare(base, base); err == nil {
+		t.Error("the same runs")
+	}
+	// A figure that was not measured is left out, not taken for zero.
+	base[0].Bidder.CPUUsPerRequest = nil
+	c, err = Compare(base, variant)
+	if err != nil || c.Metrics[0].Pairs != 2 || c.Metrics[1].Pairs != 3 || c.Concluded() {
+		t.Error(err, c.Metrics)
+	}
+}

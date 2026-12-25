@@ -11,3 +11,4 @@ coverage.out
 *.test
 .claude/settings.local.json
 .claude/worktrees/
+/runs/
