@@ -30,8 +30,14 @@ type service struct {
 	Networks    yaml.Node         `yaml:"networks"`
 	Volumes     []string          `yaml:"volumes"`
 	Ports       []string          `yaml:"ports"`
+	Command     []string          `yaml:"command"`
+	NetworkMode string            `yaml:"network_mode"`
+	PullPolicy  string            `yaml:"pull_policy"`
+	Build       *struct{}         `yaml:"build"`
 	Restart     string            `yaml:"restart"`
-	Healthcheck *struct{}         `yaml:"healthcheck"`
+	Healthcheck *struct {
+		Interval string `yaml:"interval"`
+	} `yaml:"healthcheck"`
 }
 
 func services(t *testing.T) map[string]service {
@@ -135,8 +141,9 @@ func TestMemorySets(t *testing.T) {
 		small   int
 		big     int
 	}{
-		{[]string{"bidder"}, 384, 1024},
-		{[]string{"lab"}, 384, 1024},
+		// 1 GB on both sets: decision 011, 1.
+		{[]string{"bidder"}, 1024, 1024},
+		{[]string{"lab"}, 1024, 1024},
 		{[]string{"tracker", "budgeter", "profiler", "analytics", "control", "billing", "trainer"}, 768, 1536},
 		{[]string{"aerospike"}, 768, 1536},
 		{[]string{"redis", "postgres"}, 384, 512},
@@ -163,7 +170,7 @@ func TestMemorySets(t *testing.T) {
 		t.Fatalf("running containers %v, table %v", running, grouped)
 	}
 
-	for set, total := range map[string]int{"limits-8gb.env": 5632, "limits-12gb.env": 11264} {
+	for set, total := range map[string]int{"limits-8gb.env": 6912, "limits-12gb.env": 11264} {
 		vars := envFile(t, set)
 		limit := func(name string) int { return megabytes(t, vars[referenced(all[name].MemLimit)]) }
 		sum := 0
@@ -215,7 +222,7 @@ func TestMemorySets(t *testing.T) {
 // its own secrets.
 func TestAccess(t *testing.T) {
 	want := map[string]struct{ networks, secrets string }{
-		"bidder":      {"app kafka aerospike", "DSP_TOKEN_KEYS"},
+		"bidder":      {"app kafka aerospike pyroscope", "DSP_TOKEN_KEYS"},
 		"tracker":     {"app kafka", "DSP_TOKEN_KEYS"},
 		"budgeter":    {"app kafka redis", ""},
 		"profiler":    {"app kafka aerospike", ""},
@@ -223,7 +230,8 @@ func TestAccess(t *testing.T) {
 		"control":     {"app kafka postgres", "POSTGRES_CONTROL_PASSWORD"},
 		"billing":     {"app kafka postgres", "POSTGRES_BILLING_PASSWORD"},
 		"trainer":     {"app", ""},
-		"lab":         {"app postgres clickhouse redis aerospike", "CLICKHOUSE_LAB_PASSWORD"},
+		"lab":         {"app postgres clickhouse redis aerospike pyroscope", "CLICKHOUSE_LAB_PASSWORD"},
+		"lab-seed":    {"", ""},
 		"kafkactl":    {"kafka", ""},
 		"kafka":       {"kafka", ""},
 		"postgres":    {"postgres", "POSTGRES_ADMIN_PASSWORD POSTGRES_BILLING_PASSWORD POSTGRES_CONTROL_PASSWORD POSTGRES_LAB_PASSWORD"},
@@ -232,7 +240,7 @@ func TestAccess(t *testing.T) {
 		"aerospike":   {"aerospike", ""},
 		"prometheus":  {"app obs", ""},
 		"grafana":     {"obs", "GRAFANA_ADMIN_PASSWORD"},
-		"pyroscope":   {"obs", ""},
+		"pyroscope":   {"obs pyroscope", ""},
 		"redis-lease": {"lease", ""},
 	}
 	all := services(t)
@@ -260,19 +268,55 @@ func TestAccess(t *testing.T) {
 		if databases[name] != "" && first != databases[name] {
 			t.Errorf("%s: the network of the highest priority is %q, want %q", name, first, databases[name])
 		}
-		// Only Grafana is reachable from the computer, and only from itself.
-		for _, p := range s.Ports {
-			if !strings.HasPrefix(p, "127.0.0.1:") || name != "grafana" {
-				t.Errorf("%s publishes %s", name, p)
+		// From the computer: Grafana, and the admin addresses that "lab run"
+		// uses. All on 127.0.0.1, and not the port of the exchanges.
+		ports := map[string][]string{
+			"grafana": {"127.0.0.1:${GRAFANA_PORT:-13000}:3000"},
+			"bidder":  {"127.0.0.1:${BIDDER_ADMIN_PORT:-19091}:9090"},
+			"lab":     {"127.0.0.1:${LAB_PORT:-19090}:9090"},
+		}
+		if !slices.Equal(s.Ports, ports[name]) {
+			t.Errorf("%s publishes %v, want %v", name, s.Ports, ports[name])
+		}
+	}
+}
+
+// The programs of stage 1 get what they need to work.
+func TestStandOfStage1(t *testing.T) {
+	all := services(t)
+	for name, want := range map[string]map[string]string{
+		"bidder": {
+			"DSP_BIDDER_EVENT_URL":  "http://tracker:8080",
+			"DSP_FILES_DIR":         "/var/lib/dsp",
+			"DSP_OBS_PYROSCOPE_URL": "${PYROSCOPE_URL-}",
+		},
+		"lab":      {"DSP_PROFILE": "laptop", "DSP_LAB_BIDDER_URL": "http://bidder:8080"},
+		"lab-seed": {"DSP_PROFILE": "laptop", "DSP_LAB_FILES_DIR": "/var/lib/dsp"},
+	} {
+		for variable, value := range want {
+			if got := all[name].Environment[variable]; got != value {
+				t.Errorf("%s: %s=%q, want %q", name, variable, got, value)
 			}
 		}
+	}
+	if !slices.Equal(all["lab"].Command, []string{"exchange"}) {
+		t.Errorf("lab runs %v", all["lab"].Command)
+	}
+	// The one-off seed reaches nothing, and takes the image built for "lab":
+	// it is never looked for in a registry.
+	seed := all["lab-seed"]
+	if !slices.Equal(seed.Command, []string{"seed"}) || !slices.Equal(seed.Profiles, []string{"tools"}) ||
+		seed.NetworkMode != "none" || seed.PullPolicy != "never" || seed.Build != nil ||
+		seed.Restart != "" || seed.Image != all["lab"].Image {
+		t.Errorf("lab-seed: %+v", seed)
 	}
 }
 
 // TZ 3.3: every folder has one writer, and the others read it only.
 func TestFileFolders(t *testing.T) {
 	want := map[string]string{
-		"snapshots":        "control:rw bidder:ro tracker:ro",
+		// One writer at stage 1: the one-off "lab seed" (decision 011).
+		"snapshots":        "lab-seed:rw control:ro bidder:ro tracker:ro lab:ro",
 		"uploads-segments": "control:rw profiler:ro",
 		"raw-events":       "analytics:rw billing:ro",
 		"training":         "analytics:rw trainer:ro",
@@ -317,9 +361,23 @@ func TestFileFolders(t *testing.T) {
 func TestContainers(t *testing.T) {
 	cpus := map[string]string{
 		"bidder": "0-1", "lab": "2-3",
+		// lab-seed is a one-off container, with the other ones on 4-5.
 		"kafka": "6-7", "clickhouse": "6-7", "prometheus": "6-7", "grafana": "6-7", "pyroscope": "6-7",
 	}
 	pinned, free := envFile(t, "cpus-pinned.env"), envFile(t, "cpus-free.env")
+	// With enough cores lab gets more of them, the rest stays as it was.
+	wide := envFile(t, "cpus-wide.env")
+	for name, value := range pinned {
+		if name == "CPUSET_LAB" {
+			value = "2-3,8-11"
+		}
+		if wide[name] != value {
+			t.Errorf("cpus-wide.env: %s=%q, want %q", name, wide[name], value)
+		}
+	}
+	if len(wide) != len(pinned) {
+		t.Errorf("the files of cores define different names: %v and %v", wide, pinned)
+	}
 	// Both files define the same names, and the free one leaves all empty.
 	if a, b := slices.Sorted(maps.Keys(pinned)), slices.Sorted(maps.Keys(free)); !slices.Equal(a, b) {
 		t.Errorf("the files of cores define different names: %v and %v", a, b)
@@ -342,8 +400,12 @@ func TestContainers(t *testing.T) {
 		if s.Cpus != "" {
 			t.Errorf("%s: cpus %q is not handled for a small machine", name, s.Cpus)
 		}
-		if slices.Contains(programs, name) || name == "kafkactl" {
-			if !strings.HasPrefix(s.Image, "dsp-"+name+":${IMAGE_VERSION") {
+		image := name
+		if name == "lab-seed" {
+			image = "lab"
+		}
+		if slices.Contains(programs, image) || name == "kafkactl" {
+			if !strings.HasPrefix(s.Image, "dsp-"+image+":${IMAGE_VERSION") {
 				t.Errorf("%s: image %s", name, s.Image)
 			}
 		} else if !regexp.MustCompile(`:[^:@]+@sha256:[0-9a-f]{64}$`).MatchString(s.Image) || strings.Contains(s.Image, ":latest") {
@@ -359,6 +421,12 @@ func TestContainers(t *testing.T) {
 		}
 	}
 	all := services(t)
+	// A check runs on the cores of its container: rare on the measured ones.
+	for _, name := range []string{"bidder", "lab"} {
+		if h := all[name].Healthcheck; h == nil || h.Interval != "10s" {
+			t.Errorf("%s: health check %+v, want an interval of 10s", name, h)
+		}
+	}
 	if all["bidder"].Environment["GOMAXPROCS"] != "2" {
 		t.Error("bidder: want GOMAXPROCS=2")
 	}

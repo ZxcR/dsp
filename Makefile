@@ -16,11 +16,15 @@ LIMITS ?= 8gb
 OBS ?= 1
 # 1 makes "make down" delete the volumes, with all the data of the stand.
 VOLUMES ?=
+# 1 makes "make bench" write bench/baseline.txt instead of comparing with it.
+SAVE ?=
+# "make bench" fails on a change for the worse above this many percent.
+BENCH_MAX_SLOWDOWN ?=
 # Folder of "make build-cache".
 BUILD_CACHE ?=
 # One program for check-fast, check, image, deploy and logs.
 SVC ?=
-export ENV_FILE LIMITS OBS SVC
+export ENV_FILE LIMITS OBS SVC SAVE BENCH_MAX_SLOWDOWN
 
 DC = deploy/compose/dc.sh
 OBS_PROFILE = $(if $(filter 0,$(OBS)),,--profile obs)
@@ -182,8 +186,21 @@ boundaries-buf-breaking:
 boundaries-db:
 	deploy/compose/boundaries-db.sh $(STORES)
 
+# The campaigns of the profile, as a snapshot that the running bidder takes up.
+# "lab-seed" has no build of its own: it runs the image of "lab".
+seed:
+	$(call BUILD,lab)
+	$(DC) --profile tools run --rm -T --no-deps lab-seed
+
+# Benchmarks against bench/baseline.txt through benchstat; SAVE=1 writes that
+# file instead.
+bench:
+	sh tools/bench.sh
+
 # --- Targets of later stages (TZ 12).
-bench seed run ab e2e:
+# TODO stage 1, task 109 part 2: run, ab and e2e call "lab run" and "lab ab" of
+# task 108.
+run ab e2e:
 	@echo "make $@ появится на этапе 1"; exit 1
 
 kind-e2e cluster-up cluster-down:

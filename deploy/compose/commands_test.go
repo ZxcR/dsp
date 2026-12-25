@@ -25,7 +25,7 @@ func fakeDocker(t *testing.T, secrets string, shell ...string) (string, error) {
 func fakeCompose(t *testing.T, secrets string, args []string, shell ...string) (string, error) {
 	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\n[ \"$1\" != info ] || { echo \"${FAKE_NCPU-20}\"; exit 0; }\necho \"args: $*\"\necho \"keys: ${DSP_TOKEN_KEYS-unset}\"\necho \"redis: ${REDIS_LAB_PASSWORD-unset}\"\necho \"cpuset: ${CPUSET_BIDDER-unset}\"\n"
+	script := "#!/bin/sh\n[ \"$1\" != info ] || { echo \"${FAKE_NCPU-20}\"; exit 0; }\necho \"args: $*\"\necho \"keys: ${DSP_TOKEN_KEYS-unset}\"\necho \"redis: ${REDIS_LAB_PASSWORD-unset}\"\necho \"cpuset: ${CPUSET_BIDDER-unset}\"\necho \"pyroscope: ${PYROSCOPE_URL-unset}\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -69,13 +69,14 @@ func TestProjectOfDc(t *testing.T) {
 }
 
 // Docker refuses cores it does not have: a small machine gets no sets of cores,
-// a large one keeps those of TZ 9.1, for both projects. The shell replaces
+// one of 8 keeps those of TZ 9.1 and one of 12 gives lab more, for both projects. The shell replaces
 // neither.
 func TestCoresByMachine(t *testing.T) {
 	for _, project := range []string{"dsp-lab", "dsp-lab-check"} {
 		for ncpu, file := range map[string]string{
 			"2": "cpus-free.env", "4": "cpus-free.env", "7": "cpus-free.env",
-			"8": "cpus-pinned.env", "20": "cpus-pinned.env",
+			"8": "cpus-pinned.env", "11": "cpus-pinned.env",
+			"12": "cpus-wide.env", "20": "cpus-wide.env",
 		} {
 			out, err := fakeDocker(t, "", "FAKE_NCPU="+ncpu, "DC_PROJECT="+project, "CPUSET_BIDDER=30-31")
 			if err != nil || !strings.Contains(out, "/"+file+" ") || strings.Count(out, "/cpus-") != 1 ||
@@ -116,10 +117,39 @@ func TestSmallMachineWarns(t *testing.T) {
 	}
 }
 
+// OBS=0 leaves Pyroscope out, and then the programs get no address of it.
+func TestProfilesByObs(t *testing.T) {
+	for obs, want := range map[string]string{"": "http://pyroscope:4040", "1": "http://pyroscope:4040", "0": ""} {
+		out, err := fakeDocker(t, "", "OBS="+obs, "PYROSCOPE_URL=http://from-shell")
+		if err != nil || !strings.Contains(out, "pyroscope: "+want+"\n") {
+			t.Errorf("OBS=%q: want %q: %v: %s", obs, want, err, out)
+		}
+	}
+}
+
+// The seed has the image of the tree as it is now, and its exit code is that of
+// make.
+func TestSeedTarget(t *testing.T) {
+	if _, err := os.ReadFile("../../Makefile"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("make", "-n", "--no-print-directory", "-C", "../..", "seed")
+	cmd.Env = append(os.Environ(), "MAKEFLAGS=", "MFLAGS=", "MAKELEVEL=")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	build, run, ok := strings.Cut(string(out), "\n")
+	if !ok || !strings.Contains(build, "for s in lab; do") || !strings.Contains(build, "build $s || exit 1") ||
+		!strings.Contains(run, "--profile tools run --rm -T --no-deps lab-seed\n") {
+		t.Errorf("make seed: %s", out)
+	}
+}
+
 // TZ 12: a target of a later stage says so and fails.
 func TestTargetsOfLaterStages(t *testing.T) {
 	for target, stage := range map[string]string{
-		"bench": "1", "seed": "1", "run": "1", "ab": "1", "e2e": "1",
+		"run": "1", "ab": "1", "e2e": "1",
 		"kind-e2e": "8", "cluster-up": "8", "cluster-down": "8",
 	} {
 		out, err := exec.Command("make", "--no-print-directory", "-C", "../..", target).CombinedOutput()

@@ -6,9 +6,10 @@
 #            from the current folder. A variable of the shell with a name from
 #            this file does not replace its value.
 #   DC_PROJECT  dsp-lab (default) or dsp-lab-check, the project of the checks
-# Containers are pinned to cores (cpus-pinned.env) only if Docker has at least 8
-# of them, otherwise not at all (cpus-free.env), which "up" and "run" say on
-# stderr.
+#   OBS      0: the programs send no profiles (there is no Pyroscope)
+# Containers are pinned to cores only if Docker has at least 8 of them
+# (cpus-pinned.env; with 12 or more cpus-wide.env, where lab gets more),
+# otherwise not at all (cpus-free.env), which "up" and "run" say on stderr.
 set -eu
 here=$(dirname "$0")
 LIMITS=${LIMITS:-8gb}
@@ -28,6 +29,7 @@ case $ncpu in
 '' | 0 | *[!0-9]*) echo "cannot ask Docker for its number of cores, got '$ncpu'" >&2; exit 1 ;;
 esac
 cpus=$here/cpus-pinned.env
+[ "$ncpu" -lt 12 ] || cpus=$here/cpus-wide.env
 if [ "$ncpu" -lt 8 ]; then
 	cpus=$here/cpus-free.env
 	# Only where containers start: callers compare the whole output of "exec".
@@ -55,6 +57,9 @@ for name in $(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z
 	*) unset "$name" ;;
 	esac
 done
+PYROSCOPE_URL=""
+[ "${OBS:-1}" = 0 ] || PYROSCOPE_URL=http://pyroscope:4040
+export PYROSCOPE_URL
 project=${DC_PROJECT:-dsp-lab}
 case $project in
 dsp-lab | dsp-lab-check) ;;

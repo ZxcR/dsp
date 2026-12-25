@@ -1,0 +1,9 @@
+# The panels of deploy/grafana (TZ 8), read from files: they are not edited in
+# the browser.
+apiVersion: 1
+providers:
+  - name: dsp
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

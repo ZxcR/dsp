@@ -14,6 +14,16 @@ x-program: &program
     retries: 6
     start_period: 20s
 
+# For bidder and lab, whose cores are measured: a check is a process of its own
+# there, 15 to 20 ms of a core (docs/decisions/015-stand.md). Docker 24 makes the
+# first check one interval after the start.
+x-measured-healthcheck: &measured-healthcheck
+  test: ["CMD", "/app", "healthcheck"]
+  interval: 10s
+  timeout: 4s
+  retries: 6
+  start_period: 20s
+
 x-storage: &storage
   restart: unless-stopped
   stop_grace_period: 60s
@@ -25,6 +35,7 @@ services:
   # highest one of a program with a database is the network of that database.
   bidder:
     <<: *program
+    healthcheck: *measured-healthcheck
     image: dsp-bidder:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: bidder, VERSION: "${IMAGE_VERSION:?set by make}"}}
     cpuset: "${CPUSET_BIDDER?}"
@@ -36,10 +47,20 @@ services:
       DSP_KAFKA_BROKERS: kafka:9092
       DSP_KAFKA_REPLICATION: "1"
       DSP_TOKEN_KEYS: ${DSP_TOKEN_KEYS:?run make env}
+      DSP_BIDDER_EVENT_URL: http://tracker:8080
+      DSP_FILES_DIR: /var/lib/dsp
+      # Set by dc.sh: empty with OBS=0, and then no profiles are sent.
+      DSP_OBS_PYROSCOPE_URL: ${PYROSCOPE_URL-}
+    # The admin address for lab run on the computer: it expects these ports
+    # (DSP_LAB_BIDDER_ADMIN_URL and DSP_LAB_EXCHANGE_URL change them). The port of
+    # the exchanges, 8080, is not published.
+    ports:
+      - "127.0.0.1:${BIDDER_ADMIN_PORT:-19091}:9090"
     networks:
       app: {priority: 30}
       kafka: {priority: 20}
       aerospike: {priority: 10}
+      pyroscope: {priority: 5}
     volumes:
       - snapshots:/var/lib/dsp/snapshots:ro
       - models:/var/lib/dsp/models:ro
@@ -139,7 +160,8 @@ services:
       kafka: {priority: 10}
       postgres: {priority: 30}
     volumes:
-      - snapshots:/var/lib/dsp/snapshots
+      # The writer from stage 2 on; until then "lab-seed" is.
+      - snapshots:/var/lib/dsp/snapshots:ro
       - uploads-segments:/var/lib/dsp/uploads/segments
 
   billing:
@@ -180,12 +202,16 @@ services:
 
   lab:
     <<: *program
+    healthcheck: *measured-healthcheck
     image: dsp-lab:${IMAGE_VERSION:?set by make}
     build: {context: ../.., args: {SERVICE: lab, VERSION: "${IMAGE_VERSION:?set by make}"}}
     cpuset: "${CPUSET_LAB?}"
     mem_limit: ${LIMIT_LAB:?}
+    command: ["exchange"]
     environment:
+      DSP_PROFILE: laptop
       GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
+      DSP_LAB_BIDDER_URL: http://bidder:8080
       DSP_LAB_CLICKHOUSE_ADDR: clickhouse:9000
       DSP_LAB_CLICKHOUSE_USER: lab
       DSP_LAB_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_LAB_PASSWORD:?run make env}
@@ -195,6 +221,29 @@ services:
       clickhouse: {priority: 50}
       redis: {priority: 20}
       aerospike: {priority: 10}
+      pyroscope: {priority: 5}
+    # The control of the runs for lab run on the computer.
+    ports:
+      - "127.0.0.1:${LAB_PORT:-19090}:9090"
+    volumes:
+      - snapshots:/var/lib/dsp/snapshots:ro
+
+  # "make seed": writes the campaign snapshot and ends (TZ 7.3, stage 1). The
+  # image is the one of "lab".
+  lab-seed:
+    profiles: [tools]
+    image: dsp-lab:${IMAGE_VERSION:?set by make}
+    pull_policy: never
+    cpuset: "${CPUSET_SERVICES?}"
+    mem_limit: ${LIMIT_LAB:?}
+    command: ["seed"]
+    environment:
+      DSP_PROFILE: laptop
+      GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
+      DSP_LAB_FILES_DIR: /var/lib/dsp
+    network_mode: none
+    volumes:
+      - snapshots:/var/lib/dsp/snapshots
 
   # Storage.
   kafka:
@@ -369,6 +418,8 @@ services:
     volumes:
       - grafana-data:/var/lib/grafana
       - ./grafana/datasources.yaml:/etc/grafana/provisioning/datasources/dsp.yaml:ro
+      - ./grafana/dashboards.yaml:/etc/grafana/provisioning/dashboards/dsp.yaml:ro
+      - ../grafana:/etc/grafana/dashboards:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 5s
@@ -384,7 +435,9 @@ services:
     mem_limit: ${LIMIT_PYROSCOPE:?}
     environment:
       GOMEMLIMIT: ${GOMEMLIMIT_PYROSCOPE:?}
-    networks: [obs]
+    networks:
+      obs: {priority: 20}
+      pyroscope: {priority: 10}
     volumes:
       - pyroscope-data:/data
       - pyroscope-compactor:/data-compactor
@@ -434,6 +487,8 @@ networks:
   redis: {}
   aerospike: {}
   obs: {}
+  # Profiles of bidder and lab to Pyroscope, apart from the rest of obs.
+  pyroscope: {}
   lease: {internal: true}
 
 volumes:
