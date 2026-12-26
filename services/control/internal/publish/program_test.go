@@ -114,7 +114,10 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 // drain_s, not one after the other, and the committed batch of the import
 // stays. It takes the 11 s of the drain.
 func TestProgramStopsImportsAndRequestsAtOnce(t *testing.T) {
-	const drain = 11 * time.Second // the least the program takes
+	// The least the program takes, and the most it takes after that (decision
+	// 019, 17): a connection to the admin port that comes at the end and sends
+	// nothing holds it for 5 s. One server after the other would take 2 * drain.
+	const drain, rest = 11 * time.Second, 9 * time.Second
 	s := newStand(t)
 	f := newFiles(t)
 	out := &logs{}
@@ -209,8 +212,8 @@ func TestProgramStopsImportsAndRequestsAtOnce(t *testing.T) {
 	stop()
 	select {
 	case err := <-done:
-		if took := time.Since(begin); took < drain || took > drain+5*time.Second {
-			t.Errorf("the stop took %v of %v", took, drain)
+		if took := time.Since(begin); took < drain || took > drain+rest {
+			t.Errorf("the stop took %v of %v\n%s", took, drain, out.String())
 		}
 		if err == nil || !strings.Contains(err.Error(), "grpc") || !strings.Contains(err.Error(), "http") {
 			t.Errorf("got %v", err)
