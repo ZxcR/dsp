@@ -312,7 +312,6 @@ func (r *Runner) restore(ctx context.Context) (said string, err error) {
 const (
 	listLimit    = time.Minute
 	restartLimit = 5 * time.Minute // "up --wait" itself waits 3 minutes
-	onceLimit    = 5 * time.Minute
 	logsLimit    = 2 * time.Minute
 )
 
@@ -337,12 +336,6 @@ func (b bounded) Restart(ctx context.Context, services []orch.Service) error {
 	ctx, cancel := context.WithTimeout(ctx, restartLimit)
 	defer cancel()
 	return b.of.Restart(ctx, services)
-}
-
-func (b bounded) RunOnce(ctx context.Context, service orch.Service, args []string) error {
-	ctx, cancel := context.WithTimeout(ctx, onceLimit)
-	defer cancel()
-	return b.of.RunOnce(ctx, service, args)
 }
 
 func (b bounded) Logs(ctx context.Context, service string, since time.Time) ([]byte, error) {

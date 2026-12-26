@@ -163,17 +163,6 @@ func (c *Compose) Restart(ctx context.Context, services []Service) error {
 	return err
 }
 
-// RunOnce runs a container of the profile tools and removes it.
-func (c *Compose) RunOnce(ctx context.Context, service Service, command []string) error {
-	args, err := c.override([]Service{service})
-	if err != nil {
-		return err
-	}
-	args = append(args, "--profile", "tools", "run", "--rm", "-T", "--no-deps", service.Name)
-	_, err = c.compose(ctx, "run "+service.Name, append(args, command...)...)
-	return err
-}
-
 // Logs of one service.
 func (c *Compose) Logs(ctx context.Context, service string, since time.Time) ([]byte, error) {
 	return c.compose(ctx, "logs", "logs", "--no-color", "--no-log-prefix",

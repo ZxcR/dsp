@@ -443,11 +443,6 @@ func (s *stand) Restart(ctx context.Context, services []orch.Service) error {
 	return failed
 }
 
-func (s *stand) RunOnce(context.Context, orch.Service, []string) error {
-	s.t.Error("nothing runs a one-off service any more")
-	return nil
-}
-
 func (s *stand) Logs(ctx context.Context, service string, _ time.Time) ([]byte, error) {
 	if err := s.hang(ctx, "logs"); err != nil {
 		return nil, err

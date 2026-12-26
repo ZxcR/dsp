@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -79,17 +78,9 @@ func TestRestartNamesOnlyItsServices(t *testing.T) {
 
 }
 
-func TestRunOnceAndLogs(t *testing.T) {
-	f := &fake{out: map[string]string{"logs": "line\n", "--profile": "", "image": "sha256:abc\n"}}
-	dir := t.TempDir()
-	c := &Compose{Script: "dc", Run: f.run, Dir: dir}
-	if err := c.RunOnce(t.Context(), Service{Name: "lab-seed"}, []string{"seed", "--seed", "3"}); err != nil {
-		t.Fatal(err)
-	}
-	var o override
-	if err := json.Unmarshal([]byte(f.files[0]), &o); err != nil || o.Services["lab-seed"].PullPolicy != "never" {
-		t.Error(err, f.files[0])
-	}
+func TestLogsAndImageID(t *testing.T) {
+	f := &fake{out: map[string]string{"logs": "line\n", "image": "sha256:abc\n"}}
+	c := &Compose{Script: "dc", Run: f.run, Dir: t.TempDir()}
 	since := time.Date(2026, 12, 25, 10, 0, 0, 0, time.FixedZone("", 3600))
 	out, err := c.Logs(t.Context(), "bidder", since)
 	if err != nil || string(out) != "line\n" {
@@ -100,7 +91,6 @@ func TestRunOnceAndLogs(t *testing.T) {
 		t.Fatal(id, err)
 	}
 	want := []string{
-		"dc -f " + filepath.Join(dir, "override.yaml") + " --profile tools run --rm -T --no-deps lab-seed seed --seed 3",
 		"dc logs --no-color --no-log-prefix --since 2026-12-25T09:00:00Z bidder",
 		"docker image inspect --format {{.Id}} dsp-bidder:v1",
 	}

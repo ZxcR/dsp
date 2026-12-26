@@ -39,9 +39,6 @@ type Orchestrator interface {
 	// Restart makes the named services anew with their replacements and returns
 	// when they are ready. A service without replacements is as configured.
 	Restart(ctx context.Context, services []Service) error
-	// RunOnce runs a one-off service to its end; args follow the name of the
-	// image.
-	RunOnce(ctx context.Context, service Service, args []string) error
 	// Logs are what the service wrote since the moment.
 	Logs(ctx context.Context, service string, since time.Time) ([]byte, error)
 }
