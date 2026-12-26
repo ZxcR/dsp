@@ -36,7 +36,8 @@ type Metrics struct {
 	PauseSeconds    prometheus.Observer
 }
 
-// Options of a State. All are required.
+// Options of a State. All are required; Metrics may be given later, by
+// Instrument.
 type Options struct {
 	Now   func() time.Time // technical time
 	Fresh *admission.Freshness
@@ -105,10 +106,15 @@ func New(o Options) *State {
 	return &State{o: o, entries: map[uint32]*entry{}, floor: map[int32]int64{}, marks: map[int32]time.Time{}}
 }
 
+// Instrument sets the Metrics of a State that was made without them, before its
+// first Install or Handle: the gauges that read the State are registered
+// together with these, so the State comes first.
+func (s *State) Instrument(m Metrics) { s.o.Metrics = m }
+
 // Install puts a snapshot under what the messages have told. A campaign keeps
 // its known version if the snapshot has an older one; one that the snapshot
-// does not have, and about which nothing came after its offsets, leaves the
-// index. The snapshot must not change afterwards.
+// does not have, and about which nothing came after its offsets, is stopped at
+// once and leaves the next index. The snapshot must not change afterwards.
 func (s *State) Install(snap *dspv1.Snapshot) {
 	floor := map[int32]int64{}
 	var partitions []int32
@@ -148,6 +154,11 @@ func (s *State) Install(snap *dspv1.Snapshot) {
 		// Without a message since the offsets of the snapshot.
 		if _, ok := listed[id]; !ok && (e.offset < 0 || e.offset < floor[e.partition]) {
 			e.campaign = nil
+			// Also in the index in use, which after a Reset is the only place
+			// that still has it.
+			if e.stop != nil {
+				e.stop.Store(true)
+			}
 		}
 	}
 	if k := snap.GetKillSwitch(); k != nil {
@@ -321,9 +332,10 @@ func (s *State) Open() {
 }
 
 // Reset forgets everything that was applied, for a topic that was reset. It
-// must not run beside Handle. The kill switch and the freshness stay as they
-// are, the second running out by itself, and the flags of the stops stay, so
-// that a stop read anew still reaches the index in use.
+// must not run beside Handle. The campaigns stop being fresh at once: until the
+// new topic is read to its end no pause and no kill switch could be seen. The
+// kill switch stays as it is, and the flags of the stops stay, so that a stop
+// read anew still reaches the index in use.
 func (s *State) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -333,6 +345,7 @@ func (s *State) Reset() {
 	s.version, s.floor, s.partitions, s.marks = 0, map[int32]int64{}, nil, map[int32]time.Time{}
 	s.synced, s.dirty, s.received, s.duplicates = false, false, nil, 0
 	s.killKnown, s.killOn, s.killVersion = false, false, 0
+	s.o.Fresh.Forget()
 }
 
 // Build is what an index is made of.

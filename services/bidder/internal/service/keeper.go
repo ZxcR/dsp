@@ -34,7 +34,6 @@ type reading struct {
 	stop     context.CancelFunc
 	done     chan error
 	caughtUp <-chan struct{} // nil once it has been acted on
-	base     uint64          // the snapshot whose offsets it started from
 }
 
 // keeper keeps the engine on the campaigns of control, in one goroutine: it
@@ -63,7 +62,7 @@ type keeper struct {
 	version, skipped atomic.Uint64
 
 	have     uint64 // the snapshot installed, 0: none
-	rejected uint64 // the snapshot the topic no longer continues
+	rejected uint64 // no snapshot up to this version is taken after a reset
 	reading  *reading
 	synced   bool // the topic of the reader has been read to its end
 	warmed   bool
@@ -85,9 +84,9 @@ func (k *keeper) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			start := k.now()
 			k.cycle(ctx)
-			timer.Reset(k.every - k.now().Sub(start))
+			// From the end: after a long load the next build still waits.
+			timer.Reset(k.every)
 		case <-caughtUp:
 			k.reading.caughtUp = nil
 			k.sync(ctx)
@@ -138,7 +137,7 @@ func (k *keeper) poll(ctx context.Context) {
 	case err != nil:
 		k.errs.Error("snapshot pointer cannot be read", "error", err.Error())
 		return
-	case version == k.rejected:
+	case version <= k.rejected:
 		k.errs.Error("waiting for a snapshot written after the reset of the topic", "snapshot_version", version)
 		return
 	case version == k.have && k.reading != nil:
@@ -173,7 +172,7 @@ func (k *keeper) startReading(ctx context.Context, s *dspv1.Snapshot) {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	r := &reading{stop: cancel, done: make(chan error, 1), caughtUp: reader.CaughtUp(), base: s.GetVersion()}
+	r := &reading{stop: cancel, done: make(chan error, 1), caughtUp: reader.CaughtUp()}
 	go func() { r.done <- reader.Run(ctx) }()
 	k.reading = r
 }
@@ -191,12 +190,13 @@ func (k *keeper) stopReading() {
 }
 
 // reset starts over after a reader that has ended: what it has told is thrown
-// away, and a snapshot newer than the one it started from is waited for. The
-// index in work stays until then, and its freshness runs out.
+// away, the bids stop, and a snapshot newer than every one taken so far is
+// waited for, as any of those may be from before the reset. Versions only grow
+// (docs/decisions/019, 7).
 func (k *keeper) reset(err error) {
 	k.errs.Error("campaign updates cannot be read on, waiting for a new snapshot", "error", err.Error())
 	k.reading.stop()
-	k.rejected, k.have, k.synced = k.reading.base, 0, false
+	k.rejected, k.have, k.synced = max(k.rejected, k.have), 0, false
 	k.reading = nil
 	k.state.Reset()
 }

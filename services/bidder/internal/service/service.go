@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/bizclock"
 	"dsp-lab/platform/blob"
@@ -61,6 +63,52 @@ func check(c *config.Config) error {
 		return errors.New("bidder.explore_share: want from 0 to 1")
 	}
 	return nil
+}
+
+// measures is what the metrics of the bidder are made of.
+type measures struct {
+	reg        prometheus.Registerer
+	exchanges  []string
+	gate       *admission.Gate
+	fresh      *admission.Freshness
+	errs       *obs.Throttle
+	partitions int
+}
+
+// measure makes the state of the updates and registers the metrics. The admin
+// server answers by then, so every gauge can be read from the moment it is
+// registered.
+func (k *keeper) measure(m measures) *metrics.Metrics {
+	k.state = updates.New(updates.Options{
+		Now: k.now, Fresh: m.fresh, Kill: &m.gate.Kill, Errors: m.errs, Partitions: m.partitions,
+	})
+	counted := metrics.New(m.reg, m.exchanges, metrics.Gauges{
+		Inflight:         func() float64 { return float64(m.gate.Inflight()) },
+		SnapshotAge:      func() float64 { return m.fresh.Age(k.now()).Seconds() },
+		SnapshotVersion:  func() float64 { return float64(k.version.Load()) },
+		SnapshotRejected: func() float64 { return float64(k.skipped.Load()) },
+		ModelVersion:     func() float64 { return float64(model.Stub{}.Version()) },
+		Campaigns: func() float64 {
+			known, _ := k.state.Counts()
+			return float64(known)
+		},
+		CampaignsStopped: func() float64 {
+			_, stopped := k.state.Counts()
+			return float64(stopped)
+		},
+		KillSwitch: func() float64 {
+			if m.gate.Kill.Load() {
+				return 1
+			}
+			return 0
+		},
+	})
+	k.state.Instrument(updates.Metrics{
+		SkippedVersion: counted.SkippedVersion, SkippedSnapshot: counted.SkippedSnapshot,
+		Unknown: counted.UpdatesUnknown, PauseSeconds: counted.ApplyPause,
+	})
+	k.rebuilt, k.applied = counted.Rebuild, counted.ApplyRebuild
+	return counted
 }
 
 func millis(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -131,35 +179,9 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	for i, e := range exchanges {
 		names[i] = e.Name
 	}
-	counted := metrics.New(app.Metrics, names, metrics.Gauges{
-		Inflight:         func() float64 { return float64(gate.Inflight()) },
-		SnapshotAge:      func() float64 { return fresh.Age(now()).Seconds() },
-		SnapshotVersion:  func() float64 { return float64(k.version.Load()) },
-		SnapshotRejected: func() float64 { return float64(k.skipped.Load()) },
-		ModelVersion:     func() float64 { return float64(model.Stub{}.Version()) },
-		Campaigns: func() float64 {
-			known, _ := k.state.Counts()
-			return float64(known)
-		},
-		CampaignsStopped: func() float64 {
-			_, stopped := k.state.Counts()
-			return float64(stopped)
-		},
-		KillSwitch: func() float64 {
-			if gate.Kill.Load() {
-				return 1
-			}
-			return 0
-		},
-	})
-	k.rebuilt, k.applied = counted.Rebuild, counted.ApplyRebuild
-	k.state = updates.New(updates.Options{
-		Now: now, Fresh: fresh, Kill: &gate.Kill, Errors: app.Errors,
-		Partitions: cfg.Kafka.Partitions.CampaignUpdates,
-		Metrics: updates.Metrics{
-			SkippedVersion: counted.SkippedVersion, SkippedSnapshot: counted.SkippedSnapshot,
-			Unknown: counted.UpdatesUnknown, PauseSeconds: counted.ApplyPause,
-		},
+	counted := k.measure(measures{
+		reg: app.Metrics, exchanges: names, gate: gate, fresh: fresh, errs: app.Errors,
+		partitions: cfg.Kafka.Partitions.CampaignUpdates,
 	})
 	handler := httpapi.New(httpapi.Options{
 		Now: now, Engine: core, Gate: gate, Metrics: counted, Errors: app.Errors,

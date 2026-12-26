@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,13 +147,24 @@ type testEngine struct {
 	// during runs in the middle of a build, once the campaigns are chosen;
 	// before the swap of the index and after it.
 	during, after func()
-	builds        []int // campaigns of each index
+
+	mu    sync.Mutex
+	sizes []int // campaigns of each index
+}
+
+// builds returns the campaigns of each index built so far.
+func (e *testEngine) builds() []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.sizes)
 }
 
 func (e *testEngine) SetCampaigns(version uint64, campaigns []*dspv1.Campaign,
 	stop func(uint32) *atomic.Bool,
 ) map[targeting.Reason]int {
-	e.builds = append(e.builds, len(campaigns))
+	e.mu.Lock()
+	e.sizes = append(e.sizes, len(campaigns))
+	e.mu.Unlock()
 	skipped := e.Engine.SetCampaigns(version, campaigns, func(id uint32) *atomic.Bool {
 		if f := e.during; f != nil {
 			e.during = nil
@@ -362,6 +374,14 @@ func (b *bidder) ask(id uint32) string {
 		b.t.Fatal(res.Code)
 	}
 	return res.Body.String()
+}
+
+// indexed tells whether the index in use would bid for the campaign, past the
+// admission.
+func (b *bidder) indexed(id uint32) bool {
+	b.t.Helper()
+	body := fmt.Sprintf(`{"id":"r","imp":[{"id":"1","banner":{"w":300,"h":250}}],"device":{"geo":{"region":"R%d"}}}`, id)
+	return b.handler.Warm(context.Background(), "x", strings.NewReader(body), "") == http.StatusOK
 }
 
 // bidding returns which of the campaigns 1..n bid.
@@ -578,14 +598,14 @@ func TestEditsAndVersions(t *testing.T) {
 		b.want(2, "1 2")
 
 		// An old version and a repeat change nothing and start no build.
-		builds := len(b.engine.builds)
+		builds := len(b.engine.builds())
 		b.upsert(price(1, 5, 70_000_000))
 		b.upsert(price(1, 6, 70_000_000))
 		b.upsert(paused(1, 4))
 		next(3 * every)
 		is("150")
-		if len(b.engine.builds) != builds || counted(t, b.metrics.SkippedVersion) != 3 {
-			t.Fatal(b.engine.builds, counted(t, b.metrics.SkippedVersion))
+		if len(b.engine.builds()) != builds || counted(t, b.metrics.SkippedVersion) != 3 {
+			t.Fatal(b.engine.builds(), counted(t, b.metrics.SkippedVersion))
 		}
 
 		// A pause acts at once, with no build.
@@ -597,8 +617,8 @@ func TestEditsAndVersions(t *testing.T) {
 		// An edit builds the index without it; it stays known.
 		b.upsert(price(1, 7, 150_000_000))
 		next(every)
-		if b.engine.builds[len(b.engine.builds)-1] != 1 {
-			t.Fatal(b.engine.builds)
+		if b.engine.builds()[len(b.engine.builds())-1] != 1 {
+			t.Fatal(b.engine.builds())
 		}
 		b.upsert(campaign(2, 2)) // older than the pause, and not in the index
 		b.upsert(campaign(2, 3))
@@ -636,7 +656,7 @@ func TestBuildsAreSpaced(t *testing.T) {
 		for v := uint64(2); time.Since(start) < 4*every; v++ {
 			b.upsert(campaign(1, v))
 			next(every / 25)
-			if n := len(b.engine.builds); n != last {
+			if n := len(b.engine.builds()); n != last {
 				built, last = append(built, time.Since(start)), n
 			}
 		}
@@ -733,6 +753,78 @@ func TestNewSnapshot(t *testing.T) {
 	})
 }
 
+// The bidder that started without a snapshot takes the first one that appears:
+// "make up", then "make seed".
+func TestSnapshotAppears(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBidder(t)
+		b.start()
+		next(3 * every)
+		if b.ready != 1 || len(b.readers) != 0 || b.ask(1) != "" {
+			t.Fatal("before the snapshot", b.ready, len(b.readers))
+		}
+		publish(t, b.store, snap(1, 101, campaign(1, 1)))
+		next(every)
+		b.offset = 100
+		b.heartbeat(0, 0)
+		b.caughtUp()
+		b.want(1, "1")
+		if b.ready != 1 || b.keeper.version.Load() != 1 || len(b.warmed) != 1 {
+			t.Fatal(b.ready, b.keeper.version.Load(), b.warmed)
+		}
+	})
+}
+
+// A load that took longer than the interval is not followed by a build at once.
+func TestBuildsAreSpacedAfterALongLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := running(t, campaign(1, 1))
+		b.store.mu.Lock()
+		b.store.holdKey = "snapshots/2.pb.zst"
+		b.store.mu.Unlock()
+		publish(t, b.store, snap(2, 101, campaign(1, 1)))
+		next(3 * every)
+		// An edit that comes while the loaded snapshot is being indexed waits
+		// for the next interval like any other.
+		builds := len(b.engine.builds()) + 1
+		b.engine.during = func() { b.upsert(campaign(1, 2)) }
+		b.store.held <- struct{}{}
+		synctest.Wait()
+		next(every - time.Millisecond)
+		if len(b.engine.builds()) != builds {
+			t.Fatal("built again within the interval", b.engine.builds())
+		}
+		next(time.Millisecond)
+		if len(b.engine.builds()) != builds+1 {
+			t.Fatal("not built", b.engine.builds())
+		}
+	})
+}
+
+// A new snapshot without a campaign stops it in the index in use: after a reset
+// that index lives until the new topic is read to its end.
+func TestDroppedCampaignIsStoppedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := running(t, campaign(1, 10), campaign(2, 10))
+		b.reader().fail <- kafka.ErrLogReset
+		synctest.Wait()
+		// 1 was paused: the new snapshot does not list it.
+		publish(t, b.store, snap(2, 3, campaign(2, 1)))
+		next(every)
+		if b.indexed(1) || !b.indexed(2) {
+			t.Fatal("in the index in use", b.indexed(1), b.indexed(2))
+		}
+		b.offset = 3
+		b.heartbeat(0, 0)
+		b.caughtUp()
+		b.want(2, "2")
+		// It comes back with a snapshot that lists it.
+		publish(t, b.store, snap(3, 4, campaign(1, 2), campaign(2, 1)))
+		next(every)
+		b.want(2, "1 2")
+	})
+}
+
 // A pause that comes while the next snapshot is loaded or the next index is
 // built is not lost when the index is swapped in.
 func TestPauseDuringBuild(t *testing.T) {
@@ -788,6 +880,11 @@ func TestPauseDuringBuild(t *testing.T) {
 				point(b, func() {
 					done = true
 					b.upsert(paused(1, 9))
+					// At once, also in the index in use while another is
+					// being built.
+					if b.indexed(1) {
+						t.Error("the index in use bids for a paused campaign")
+					}
 				})
 				if !done {
 					t.Fatal("the point was not reached")
@@ -913,18 +1010,20 @@ func TestTopicReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := running(t, campaign(1, 10), campaign(2, 10))
 		b.upsert(paused(2, 11))
+		b.want(2, "1")
 		old := b.reader()
 		old.fail <- fmt.Errorf("partition 0: %w", kafka.ErrLogReset)
 		synctest.Wait()
-		// The same snapshot is of no use: it is waited for a newer one, the
-		// index in work staying until its freshness runs out.
+		// No bids at once: no pause and no kill switch could be seen now.
+		b.want(2, "")
+		if b.refusals(admission.StaleSnapshot) == 0 {
+			t.Fatal("not stale_snapshot")
+		}
+		// The same snapshot is of no use: a newer one is waited for.
 		next(10 * every)
 		if len(b.readers) != 1 || old.running.Load() || !strings.Contains(b.logs.String(), "after the reset") {
 			t.Fatal(len(b.readers), b.logs.String())
 		}
-		b.want(2, "1")
-		next(maxAge)
-		b.want(2, "")
 
 		// The versions start over, and so do the offsets.
 		publish(t, b.store, snap(2, 3, campaign(1, 1), campaign(2, 1)))
@@ -932,10 +1031,12 @@ func TestTopicReset(t *testing.T) {
 		if len(b.readers) != 2 || b.reader().offsets[0] != 3 {
 			t.Fatal(len(b.readers))
 		}
-		b.offset = 3
-		b.heartbeat(0, 0)
 		b.want(2, "") // not before the end of the new topic
 		b.caughtUp()
+		// The heartbeat of the old topic is forgotten with the rest.
+		b.want(2, "")
+		b.offset = 3
+		b.heartbeat(0, 0)
 		b.want(2, "1 2")
 		b.upsert(campaign(3, 1))
 		next(every)
@@ -946,8 +1047,8 @@ func TestTopicReset(t *testing.T) {
 	})
 }
 
-// After a reset the old index is still in use: a stop read from the new topic
-// acts on it too.
+// After a reset the old index is still there, though not bid from: a stop read
+// from the new topic acts on it too.
 func TestStopDuringResync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := running(t, campaign(1, 10), campaign(2, 10))
@@ -955,23 +1056,43 @@ func TestStopDuringResync(t *testing.T) {
 		synctest.Wait()
 		publish(t, b.store, snap(2, 3, campaign(1, 1), campaign(2, 1)))
 		next(every)
-		b.want(2, "1 2")
+		if !b.indexed(1) || !b.indexed(2) {
+			t.Fatal("the index in use is gone")
+		}
 		b.offset = 3
 		b.upsert(paused(1, 2))
-		b.want(2, "2")
+		if b.indexed(1) || !b.indexed(2) {
+			t.Fatal(b.indexed(1), b.indexed(2))
+		}
 		b.kill(true, 1)
 		b.want(2, "")
+		if b.refusals(admission.KillSwitch) != 2 {
+			t.Fatal("not kill_switch")
+		}
 	})
 }
 
-// A snapshot written after the reset but loaded before the reader told of it is
-// read again from: only the one the failed reader started from is of no use.
-func TestResetAfterNewerSnapshot(t *testing.T) {
+// A snapshot taken before the reset was told of may be from before the reset,
+// with the pauses and the kill switch of then: none of those is taken again.
+func TestOlderSnapshotsAfterReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := running(t, campaign(1, 1))
-		publish(t, b.store, snap(2, 3, campaign(1, 1), campaign(2, 1)))
+		b := running(t, campaign(1, 10), campaign(2, 10))
+		publish(t, b.store, snap(2, 3, campaign(1, 10), campaign(2, 10)))
 		next(every)
+		b.offset = 3
+		b.upsert(paused(1, 11))
+		b.kill(true, 1)
 		b.reader().fail <- kafka.ErrLogReset
+		next(3 * every) // the pointer still names snapshot 2
+		if len(b.readers) != 1 || !b.gate.Kill.Load() {
+			t.Fatal("taken again", len(b.readers), b.gate.Kill.Load())
+		}
+		publish(t, b.store, snap(1, 0, campaign(1, 10))) // nor an older one
+		next(3 * every)
+		if len(b.readers) != 1 {
+			t.Fatal("an older snapshot is taken", len(b.readers))
+		}
+		publish(t, b.store, snap(3, 3, campaign(2, 1)))
 		next(every)
 		if len(b.readers) != 2 || b.reader().offsets[0] != 3 {
 			t.Fatal(len(b.readers))
@@ -983,4 +1104,79 @@ func TestResetAfterNewerSnapshot(t *testing.T) {
 			t.Fatal(len(b.readers))
 		}
 	})
+}
+
+// A snapshot after the reset without a kill switch says that it was never
+// touched: it is released once the new topic is read to its end, not before.
+func TestKillSwitchAcrossReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := running(t, campaign(1, 1))
+		b.kill(true, 5)
+		b.reader().fail <- kafka.ErrLogReset
+		synctest.Wait()
+		publish(t, b.store, snap(2, 3, campaign(1, 1)))
+		next(every)
+		b.want(1, "")
+		if !b.gate.Kill.Load() || b.refusals(admission.KillSwitch) != 1 {
+			t.Fatal("released before the end of the topic")
+		}
+		b.offset = 3
+		b.heartbeat(0, 0)
+		b.caughtUp()
+		b.want(1, "1")
+	})
+}
+
+// A newer version that the index refuses does not leave the older one bidding.
+func TestRefusedVersionDoesNotBid(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := running(t, campaign(1, 10), campaign(2, 10))
+		b.upsert(campaign(1, 11, func(c *dspv1.Campaign) { c.Timezone = "Nowhere/City" }))
+		next(every)
+		b.want(2, "2")
+		if b.keeper.skipped.Load() != 1 {
+			t.Fatal(b.keeper.skipped.Load())
+		}
+	})
+}
+
+// The admin server answers while the program is being put together: metrics
+// collected right after any of them is registered must not fail.
+func TestMetricsAreReadableAsTheyAreRegistered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fresh := admission.NewFreshness(time.Now(), maxAge)
+		k := &keeper{now: time.Now}
+		reg := &scraped{Registry: prometheus.NewRegistry(), t: t}
+		k.measure(measures{
+			reg: reg, exchanges: []string{"x"}, gate: admission.NewGate(fresh, 1, time.Second), fresh: fresh,
+			errs: obs.NewThrottle(slog.New(slog.DiscardHandler)), partitions: 1,
+		})
+		if reg.scrapes == 0 {
+			t.Fatal("nothing was registered")
+		}
+	})
+}
+
+// scraped is a registry that is collected after every registration.
+type scraped struct {
+	*prometheus.Registry
+	t       *testing.T
+	scrapes int
+}
+
+func (s *scraped) scrape() {
+	s.scrapes++
+	if _, err := s.Gather(); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *scraped) Register(c prometheus.Collector) error {
+	defer s.scrape()
+	return s.Registry.Register(c)
+}
+
+func (s *scraped) MustRegister(cs ...prometheus.Collector) {
+	defer s.scrape()
+	s.Registry.MustRegister(cs...)
 }

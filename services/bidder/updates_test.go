@@ -364,11 +364,16 @@ func memory(pid int, field string) int {
 	return 0
 }
 
-// 50 000 campaigns and 200 edits a second: ready within 30 s, a pause acts
-// within 1 s, other edits within two intervals of the builds (TZ 6.2, I6).
+// Many campaigns and 200 edits a second: ready within 30 s, a pause acts within
+// 1 s, other edits within two intervals of the builds (TZ 6.2, I6). The measure
+// of the task is at 50 000 campaigns, without -race: DSP_BIDDER_SCALE=1. A run
+// of every day takes a tenth of them, for the memory of a shared machine.
 func TestKafkaScale(t *testing.T) {
+	crowded := 5_000
+	if os.Getenv("DSP_BIDDER_SCALE") != "" {
+		crowded = 50_000
+	}
 	const (
-		crowded  = 50_000
 		targets  = 12
 		interval = 5 * time.Second
 	)
@@ -395,10 +400,10 @@ func TestKafkaScale(t *testing.T) {
 		batch := make([]*dspv1.CampaignUpdate, 20)
 		for i := range batch {
 			n := edits.Add(1)
-			c := campaigns[n%crowded]
+			c := campaigns[n%uint64(crowded)]
 			batch[i] = upsert(&dspv1.Campaign{
 				Id: c.Id, AdvertiserId: c.AdvertiserId, Active: true, Timezone: c.Timezone, PacingAsap: true,
-				Version: 2 + n/crowded, Goal: c.Goal, GoalPriceMicros: c.GoalPriceMicros + 1,
+				Version: 2 + n/uint64(crowded), Goal: c.Goal, GoalPriceMicros: c.GoalPriceMicros + 1,
 				MaxBidMicros: c.MaxBidMicros, Targeting: c.Targeting, Creatives: c.Creatives,
 			})
 		}
@@ -448,7 +453,7 @@ func TestKafkaScale(t *testing.T) {
 	peakAtSwap := memory(pid, "VmHWM")
 
 	builds := r.metric("bidder_rebuild_seconds_count")
-	t.Logf("ready in %s; worst pause %s, worst edit %s, at %.0f edits/s", readyIn, worstPause, worstEdit, rate)
+	t.Logf("%d campaigns, ready in %s; worst pause %s, worst edit %s, at %.0f edits/s", crowded, readyIn, worstPause, worstEdit, rate)
 	t.Logf("builds %d, mean %.3f s", int(builds), r.metric("bidder_rebuild_seconds_sum")/builds)
 	t.Logf("memory, MiB: at start %d (peak %d), peak with the new snapshot %d", atStart, peakAtStart, peakAtSwap)
 	if worstPause > time.Second {
