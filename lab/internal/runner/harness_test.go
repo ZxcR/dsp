@@ -21,6 +21,9 @@ import (
 
 	"go.uber.org/goleak"
 
+	dspv1 "dsp-lab/gen/dsp/v1"
+	"dsp-lab/lab/internal/controlapi"
+	"dsp-lab/lab/internal/controltest"
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/host"
 	"dsp-lab/lab/internal/orch"
@@ -54,8 +57,19 @@ type stand struct {
 	logs         map[string]string
 	failRestart  func(services []orch.Service) error
 	failSeed     error
-	hangs        string // the call of the Orchestrator that never returns by itself
-	onStart      func()
+	ctl          *controltest.Control
+	// pauseDelay is how long the bidder bids on after a pause; below zero: it
+	// never learns of one. revive: an edit makes it bid again.
+	pauseDelay time.Duration
+	revive     bool
+	// cids picks the campaign of the bid of request n; nil means campaign 7.
+	cids func(n int) int
+	// noTop and noBids: the exchange does not tell of the bids.
+	noTop, noBids bool
+	// noOther: no campaign bids in place of a paused one.
+	noOther bool
+	hangs   string // the call of the Orchestrator that never returns by itself
+	onStart func()
 	// stall is how long the status of the exchange takes, by the time since the
 	// stand was made.
 	stall func(since time.Duration) time.Duration
@@ -66,7 +80,7 @@ type stand struct {
 	shed      int
 	calls     []string
 	restarts  [][]orch.Service
-	seeds     [][]string
+	imports   []int // campaigns of each import
 	lists     int
 	controls  int
 	traces    int
@@ -105,7 +119,7 @@ func newStand(t *testing.T, change ...func(*exchange.Config)) *stand {
 		t.Fatal(err)
 	}
 	s := &stand{t: t, table: &table{}, countShare: 1, cpuPerReq: 100 * time.Microsecond, control: []float64{1000},
-		started: time.Now(), routes: http.NewServeMux()}
+		started: time.Now(), routes: http.NewServeMux(), ctl: controltest.New(time.Now)}
 	cfg := exchange.Config{
 		Files: files, Store: s.table, Log: slog.New(slog.DiscardHandler), Now: time.Now, Metrics: exchange.NewMetrics(),
 		Target: "http://bidder:8080", PoolSize: 500,
@@ -135,7 +149,31 @@ func (s *stand) runner(runs string) *Runner {
 		},
 		HTTP:     &http.Client{Transport: roundTrip(s.admin)},
 		Exchange: "http://exchange:9090", Bidder: "http://bidder:9090", Log: slog.New(slog.DiscardHandler),
+		API: s.api(), CPUTime: func() (time.Duration, error) { return time.Since(s.started) / 100, nil },
 	}
+}
+
+// api is the client of the fake control, in memory.
+func (s *stand) api() *controlapi.Client {
+	c := controlapi.New([]string{
+		controlapi.URLSetting + "=http://control:8080", controlapi.AdminSetting + "=http://control:9090",
+		controlapi.KeySetting + "=" + controltest.Key,
+	}, roundTrip(s.admin))
+	c.Import = func(ctx context.Context, list []*dspv1.Campaign) (*dspv1.ImportSummary, error) {
+		if err := s.hang(ctx, "import"); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.calls = append(s.calls, "import")
+		s.imports = append(s.imports, len(list))
+		failed := s.failSeed
+		s.mu.Unlock()
+		if failed != nil {
+			return nil, failed
+		}
+		return s.ctl.Import(ctx, list)
+	}
+	return c
 }
 
 // options of a short run.
@@ -154,9 +192,21 @@ func response(status int, body []byte) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}
 }
 
-// admin serves the admin addresses of the exchange and the bidder.
+// admin serves the addresses of control and the admin addresses of the
+// exchange and the bidder.
 func (s *stand) admin(req *http.Request) (*http.Response, error) {
+	if strings.HasPrefix(req.URL.Host, "control:") {
+		w := httptest.NewRecorder()
+		s.ctl.ServeHTTP(w, req)
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		return response(w.Code, w.Body.Bytes()), nil
+	}
 	if req.URL.Host == "exchange:9090" {
+		if (s.noTop && req.URL.Path == "/run/bids/top") || (s.noBids && req.URL.Path == "/run/bids") {
+			return response(http.StatusServiceUnavailable, nil), nil
+		}
 		if req.Method == http.MethodPost && req.URL.Path == "/run" {
 			data, err := io.ReadAll(req.Body)
 			if err != nil {
@@ -234,13 +284,49 @@ func (s *stand) bid(req *http.Request) (*http.Response, error) {
 			return nil, req.Context().Err()
 		}
 	}
+	cid := 7
+	if s.cids != nil {
+		if cid = s.cids(n); !s.bids(cid) {
+			cid = s.other(n)
+		}
+		if cid == 0 {
+			return response(http.StatusNoContent, nil), nil
+		}
+	}
 	switch {
 	case what.body != "":
 		return response(http.StatusOK, []byte(what.body)), nil
 	case !what.nobid && !what.shed && q.Imp[0].Banner != nil:
-		return response(http.StatusOK, bidFor(&q)), nil
+		return response(http.StatusOK, bytes.Replace(bidFor(&q), []byte(`"cid":"7"`),
+			[]byte(`"cid":"`+strconv.Itoa(cid)+`"`), 1)), nil
 	}
 	return response(http.StatusNoContent, nil), nil
+}
+
+// bids says whether the bidder of the stand still bids on the campaign.
+func (s *stand) bids(cid int) bool {
+	c, ok := s.ctl.Get(uint32(cid))
+	if !ok || c.PausedAt.IsZero() {
+		return !ok || c.Status == "active"
+	}
+	if s.pauseDelay < 0 || (s.revive && c.Edits > 0 && time.Since(c.PausedAt) > s.pauseDelay+time.Second) {
+		return true
+	}
+	return time.Since(c.PausedAt) <= s.pauseDelay
+}
+
+// other is a campaign that is not one of the most active.
+func (s *stand) other(n int) int {
+	if s.noOther {
+		return 0
+	}
+	total, _ := s.ctl.Count()
+	for k := range total {
+		if cid := 1 + (n+k)%total; s.bids(cid) && cid > 5 {
+			return cid
+		}
+	}
+	return 0
 }
 
 func bidFor(q *asked) []byte {
@@ -272,7 +358,7 @@ func (s *stand) Containers(ctx context.Context) ([]orch.Container, error) {
 		started = "t1"
 	}
 	var out []orch.Container
-	for _, name := range []string{"bidder", "clickhouse", "kafka", "lab"} {
+	for _, name := range []string{"bidder", "clickhouse", "control", "kafka", "lab"} {
 		c := orch.Container{Service: name, ID: name + "1", Image: "dsp-" + name + ":v1", ImageID: "sha256:" + name, Started: "t0"}
 		if name == cmp.Or(s.restarted, "bidder") {
 			c.Started = started
@@ -352,15 +438,9 @@ func (s *stand) Restart(ctx context.Context, services []orch.Service) error {
 	return failed
 }
 
-func (s *stand) RunOnce(ctx context.Context, service orch.Service, args []string) error {
-	if err := s.hang(ctx, "run"); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls = append(s.calls, "run "+service.Name+" "+service.Image)
-	s.seeds = append(s.seeds, args)
-	return s.failSeed
+func (s *stand) RunOnce(context.Context, orch.Service, []string) error {
+	s.t.Error("nothing runs a one-off service any more")
+	return nil
 }
 
 func (s *stand) Logs(ctx context.Context, service string, _ time.Time) ([]byte, error) {
@@ -424,7 +504,7 @@ func (s *stand) Open(name string) (fs.File, error) {
 	}
 	put("proc/stat", "%s", stat)
 	for id, cpus := range map[string]string{
-		"bidder1": m.bidderCPUs, "lab1": m.labCPUs, "kafka1": "6-7", "clickhouse1": "6-7",
+		"bidder1": m.bidderCPUs, "lab1": m.labCPUs, "kafka1": "6-7", "clickhouse1": "6-7", "control1": "4-5",
 	} {
 		dir := "sys/fs/cgroup/docker/" + id
 		put(dir+"/cpu.stat", "usage_usec %d\n", m.cpu[id].Microseconds())

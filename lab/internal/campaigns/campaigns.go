@@ -1,5 +1,5 @@
-// Package campaigns makes the advertisers and campaigns of a run and their
-// snapshot (TZ 7.2, 7.3). Money here is whole micro-units only.
+// Package campaigns makes the advertisers and campaigns of a run and the
+// messages of their import into control (TZ 7.2, 7.3). Money here is whole micro-units only.
 package campaigns
 
 import (
@@ -18,11 +18,20 @@ import (
 	"dsp-lab/lab/internal/settings"
 )
 
+// timezoneSeed, not the seed of the traffic, gives the timezone of an
+// advertiser: control keeps advertisers between runs and refuses a campaign in
+// another timezone (decision 021). It is the seed of traffic.yaml.
+const timezoneSeed = 1
+
+// startsMs is the start of every campaign, 1 January 2020 UTC: before any
+// business day of a run and before the clock of a stand without one.
+const startsMs = 1_577_836_800_000
+
 // creativesPerCampaign spaces the numbers of creatives: campaign*10 + k.
 const creativesPerCampaign = 10
 
 // Set is the advertisers 1..Advertisers and campaigns 1..len(Campaigns) of a
-// seed. Campaigns have no budgets and no active flag yet: Snapshot sets them.
+// seed. Campaigns have no budgets and no active flag yet: Messages sets them.
 // Do not change them.
 type Set struct {
 	seed        uint64
@@ -32,7 +41,7 @@ type Set struct {
 
 // Timezone is the timezone of an advertiser; its campaigns use the same.
 func (s *Set) Timezone(advertiser uint32) string {
-	r := rng.New(rng.Timezone, s.seed, uint64(advertiser))
+	r := rng.New(rng.Timezone, timezoneSeed, uint64(advertiser))
 	return choices.Timezones[r.IntN(len(choices.Timezones))]
 }
 
@@ -227,11 +236,8 @@ const (
 	PacingEven Pacing = true
 )
 
-// SnapshotOptions are what a run changes in the campaigns (TZ 7.3).
-type SnapshotOptions struct {
-	CreatedMs int64
-	// Version 0 means CreatedMs; the writer of the files raises it if needed.
-	Version uint64
+// Options are what a run changes in the campaigns (TZ 7.3).
+type Options struct {
 	// Active is how many campaigns are on; 0 means all. The choice is by the
 	// seed, and a smaller number is a part of a larger one.
 	Active int
@@ -241,18 +247,15 @@ type SnapshotOptions struct {
 	Pacing      Pacing
 }
 
-// Snapshot builds a new message; the set is not changed. Campaigns that are off
-// stay in it with active = false. There are no segments and no frequency caps at
-// stage 1.
-func (s *Set) Snapshot(o SnapshotOptions) (*dspv1.Snapshot, error) {
+// Messages are new messages of all campaigns; the set is not changed.
+// Campaigns that are off stay among them with active = false. There are no
+// segments and no frequency caps at stage 2.
+func (s *Set) Messages(o Options) ([]*dspv1.Campaign, error) {
 	if o.Active < 0 || o.Active > len(s.Campaigns) {
 		return nil, errors.New("campaigns: more active campaigns than there are")
 	}
 	active := s.activeSet(o.Active)
-	snap := &dspv1.Snapshot{
-		Version: cmp.Or(o.Version, uint64(o.CreatedMs)), CreatedMs: o.CreatedMs,
-		Campaigns: make([]*dspv1.Campaign, len(s.Campaigns)),
-	}
+	out := make([]*dspv1.Campaign, len(s.Campaigns))
 	for i, c := range s.Campaigns {
 		clone := proto.CloneOf(c)
 		clone.Active = active == nil || active[i]
@@ -261,9 +264,10 @@ func (s *Set) Snapshot(o SnapshotOptions) (*dspv1.Snapshot, error) {
 			clone.DailyBudgetMicros = o.DailyBudget(c.Id)
 		}
 		clone.PacingAsap = o.Pacing == PacingAsap
-		snap.Campaigns[i] = clone
+		clone.StartsMs = startsMs
+		out[i] = clone
 	}
-	return snap, nil
+	return out, nil
 }
 
 // activeSet returns nil when all are active.

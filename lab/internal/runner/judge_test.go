@@ -441,7 +441,7 @@ func TestSkippedIsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for scenario, want := range map[string]string{"burst": "demand_factor 6", "updates": "control", "steady": ""} {
+	for scenario, want := range map[string]string{"burst": "demand_factor 6", "updates": "", "steady": ""} {
 		run, err := files.Resolve(scenario, nil)
 		if err != nil {
 			t.Fatal(err)

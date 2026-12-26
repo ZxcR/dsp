@@ -6,10 +6,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 )
 
 // maxRequest bounds the body of a start.
 const maxRequest = 64 << 10
+
+// maxBidCampaigns bounds one question about bids.
+const maxBidCampaigns = 10_000
 
 // Routes adds the control of the runs to mux (lab run is its client):
 //
@@ -17,6 +22,11 @@ const maxRequest = 64 << 10
 //	GET  /run         Status                                200
 //	POST /run/stop    stop the sending                      202, 404
 //	GET  /run/result  Result of the run that has ended      200, 404, 409
+//	GET  /run/bids/top?n=            the campaigns with most bids  200, 400, 404, 409
+//	GET  /run/bids?campaigns=1,2     Bids of them                  200, 400, 404, 409
+//
+// The last two answer 409 in a run that pauses no campaigns.
+//
 //	GET  /truth/last-run             {"run": N}             200, 503
 //	GET  /truth/totals?run_id=       truth.Totals           200, 400, 503
 //
@@ -75,6 +85,36 @@ func (m *Manager) Routes(mux *http.ServeMux) {
 		}
 		reply(w, http.StatusOK, totals)
 	})
+	mux.HandleFunc("GET /run/bids/top", func(w http.ResponseWriter, req *http.Request) {
+		n, err := strconv.Atoi(req.URL.Query().Get("n"))
+		if err != nil || n <= 0 {
+			fail(w, http.StatusBadRequest, errors.New("want n above zero"))
+			return
+		}
+		runID, top, err := m.TopBids(n)
+		if err != nil {
+			fail(w, statusOf(err, http.StatusInternalServerError), err)
+			return
+		}
+		reply(w, http.StatusOK, map[string]any{"run_id": runID, "campaigns": top})
+	})
+	mux.HandleFunc("GET /run/bids", func(w http.ResponseWriter, req *http.Request) {
+		var campaigns []uint32
+		for text := range strings.SplitSeq(req.URL.Query().Get("campaigns"), ",") {
+			id, err := strconv.ParseUint(text, 10, 32)
+			if err != nil || len(campaigns) >= maxBidCampaigns {
+				fail(w, http.StatusBadRequest, errors.New("want campaigns: numbers with commas"))
+				return
+			}
+			campaigns = append(campaigns, uint32(id))
+		}
+		bids, err := m.BidsOf(campaigns)
+		if err != nil {
+			fail(w, statusOf(err, http.StatusInternalServerError), err)
+			return
+		}
+		reply(w, http.StatusOK, bids)
+	})
 	mux.HandleFunc("GET /run/result", func(w http.ResponseWriter, _ *http.Request) {
 		res, err := m.Result()
 		if err != nil {
@@ -87,7 +127,7 @@ func (m *Manager) Routes(mux *http.ServeMux) {
 
 func statusOf(err error, other int) int {
 	switch {
-	case errors.Is(err, ErrBusy):
+	case errors.Is(err, ErrBusy), errors.Is(err, ErrNoBids):
 		return http.StatusConflict
 	case errors.Is(err, ErrNoRun):
 		return http.StatusNotFound

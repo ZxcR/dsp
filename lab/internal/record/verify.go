@@ -23,11 +23,12 @@ const (
 	CheckLogs        = "logs"        // TZ 4, I9
 	checkLatency     = "latency"
 	checkValid       = "valid"
+	checkPause       = "pause"
 )
 
 // laterStages are the checks of TZ 7.6 that this stage does not do.
 var laterStages = map[string]int{
-	"pause": 2, "events": 3, "budget": 4, "over": 4, "pacing": 4, "frequency": 5, "model": 6, "billing": 7,
+	"events": 3, "budget": 4, "over": 4, "pacing": 4, "frequency": 5, "model": 6, "billing": 7,
 }
 
 // Check of one kind.
@@ -83,6 +84,8 @@ func Verify(r *Record, only string) Checks {
 			c.Status, c.Detail = valid(r)
 		case CheckLogs:
 			c.Status, c.Detail = logs(r)
+		case checkPause:
+			c.Status, c.Detail = pause(r)
 		default:
 			c.Status, c.Detail = Skipped, "неизвестная проверка"
 			if stage, ok := laterStages[name]; ok {
@@ -277,3 +280,89 @@ func milliseconds(us int64) string {
 	}
 	return fmt.Sprintf("%.2f мс", float64(us)/1000)
 }
+
+// pause is I6: no paused campaign has a bid in an answer to a request sent
+// later than pause_s_max after the answer of the API (TZ 7.6). Whatever is not
+// known makes the check fail.
+func pause(r *Record) (string, string) {
+	if r.Format < formatControl {
+		return Skipped, "пропущена: прогон записан до этапа 2, паузы в нём не было"
+	}
+	if text := empty(r); text != "" {
+		return Failed, text
+	}
+	if r.Control == nil || r.Control.Pause == nil {
+		return Failed, "нет данных о паузе"
+	}
+	p := r.Control.Pause
+	switch {
+	case r.Limits.PauseSMax == nil:
+		return Failed, "у сценария нет предела pause_s_max"
+	case p.Error != "":
+		return Failed, "пауза не проверена: " + p.Error
+	case len(p.Campaigns) == 0:
+		return Failed, "ни одна кампания не остановлена"
+	case !p.Read:
+		return Failed, "ставки остановленных кампаний не прочитаны у биржи"
+	case p.Asked <= 0 || len(p.Campaigns) < p.Asked:
+		return Failed, fmt.Sprintf("остановлено кампаний %d из %d", len(p.Campaigns), p.Asked)
+	}
+	limit := int64(math.Round(*r.Limits.PauseSMax * 1e6))
+	var worst, sum int64
+	unanswered, idle, short, late, unedited := 0, 0, 0, 0, 0
+	lateText := ""
+	fewest := math.MaxInt
+	first := int64(math.MaxInt64)
+	edits := r.Control.Edits != nil && r.Control.Edits.PerSecond > 0
+	for _, c := range p.Campaigns {
+		if c.AckUs <= 0 {
+			unanswered++
+			continue
+		}
+		first = min(first, c.AckUs)
+		fewest = min(fewest, c.BidsBefore)
+		delay := max(c.LastBidUs-c.AckUs, 0)
+		worst, sum = max(worst, delay), sum+delay
+		if c.BidsBefore == 0 {
+			idle++
+		}
+		if p.LastSentUs <= c.AckUs+limit || p.LastBidUs <= c.AckUs+limit {
+			short++
+		}
+		if c.BidsAfter > 0 || delay > limit {
+			if late++; lateText == "" {
+				lateText = fmt.Sprintf("кампания %d, bid_id %s, через %s после ответа API",
+					c.ID, c.LateBidID, seconds(delay))
+			}
+		}
+		if edits && c.EditsAfter == 0 {
+			unedited++
+		}
+	}
+	var problems []string
+	add := func(n int, format string, args ...any) {
+		if n > 0 {
+			problems = append(problems, fmt.Sprintf(format, args...))
+		}
+	}
+	add(late, "ставки позже предела %g с у %d кампаний (%s)", *r.Limits.PauseSMax, late, lateText)
+	add(unanswered, "пауза без ответа API у %d кампаний", unanswered)
+	add(idle, "не ставили до паузы %d кампаний: проверить нечем", idle)
+	add(short, "нагрузка или ставки кончились раньше предела у %d кампаний", short)
+	add(unedited, "после паузы нет ни одной принятой правки у %d кампаний: не проверено, что правка не оживляет", unedited)
+	if p.InvalidSentUs > 0 && first < math.MaxInt64 && p.InvalidSentUs > first+limit {
+		problems = append(problems, "после предела есть ответы invalid: в них могла быть ставка")
+	}
+	answered := len(p.Campaigns) - unanswered
+	detail := fmt.Sprintf("остановлено %d кампаний", len(p.Campaigns))
+	if answered > 0 {
+		detail += fmt.Sprintf("; задержка последней ставки после ответа API: худшая %s, средняя %s; "+
+			"до паузы у каждой не меньше %d ставок", seconds(worst), seconds(sum/int64(answered)), fewest)
+	}
+	if len(problems) > 0 {
+		return Failed, detail + "; " + strings.Join(problems, "; ")
+	}
+	return OK, detail
+}
+
+func seconds(us int64) string { return fmt.Sprintf("%.3f с", float64(us)/1e6) }

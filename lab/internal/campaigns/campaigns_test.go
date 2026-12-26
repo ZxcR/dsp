@@ -23,7 +23,7 @@ type world struct {
 	run  *settings.Run
 	m    *market.Model
 	set  *Set
-	snap *dspv1.Snapshot
+	list []*dspv1.Campaign
 }
 
 func build(t *testing.T, count int, sets ...string) world {
@@ -44,11 +44,11 @@ func build(t *testing.T, count int, sets ...string) world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, err := set.Snapshot(SnapshotOptions{CreatedMs: 1000})
+	list, err := set.Messages(Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return world{run, m, set, snap}
+	return world{run, m, set, list}
 }
 
 // The known date of decision 011, item 10: hour 0 is Monday 00:00 of the client.
@@ -140,8 +140,8 @@ func TestMatchingCampaigns(t *testing.T) {
 		t.Fatal(err)
 	}
 	locations := map[string]*time.Location{}
-	zones := make([]*time.Location, len(w.snap.Campaigns))
-	for i, c := range w.snap.Campaigns {
+	zones := make([]*time.Location, len(w.list))
+	for i, c := range w.list {
 		loc := locations[c.Timezone]
 		if loc == nil {
 			if loc, err = time.LoadLocation(c.Timezone); err != nil {
@@ -175,7 +175,7 @@ func TestMatchingCampaigns(t *testing.T) {
 				local[loc] = moment.In(loc)
 			}
 			n := 0
-			for k, c := range w.snap.Campaigns {
+			for k, c := range w.list {
 				if matches(c, &q, p.Exchange(i).ID, local[zones[k]]) {
 					n++
 				}
@@ -230,7 +230,7 @@ func TestCampaigns(t *testing.T) {
 	values := map[dspv1.Goal][]float64{}
 	creativeIDs := map[uint32]bool{}
 	var hours, weekend int
-	for i, c := range w.snap.Campaigns {
+	for i, c := range w.list {
 		var value float64
 		switch c.Goal {
 		case dspv1.Goal_GOAL_CPM:
@@ -316,22 +316,22 @@ func TestMaxBidLimit(t *testing.T) {
 	}
 }
 
-func TestSnapshotOptions(t *testing.T) {
+func TestMessageOptions(t *testing.T) {
 	w := build(t, 2000)
 	active := func(n int) map[uint32]bool {
-		snap, err := w.set.Snapshot(SnapshotOptions{
-			CreatedMs: 5, Version: 9, Active: n, Pacing: PacingEven,
+		list, err := w.set.Messages(Options{
+			Active: n, Pacing: PacingEven,
 			DailyBudget: func(id uint32) int64 { return int64(id) * 10 },
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		out := map[uint32]bool{}
-		for _, c := range snap.Campaigns {
+		for _, c := range list {
 			if c.Active {
 				out[c.Id] = true
 			}
-			if c.DailyBudgetMicros != int64(c.Id)*10 || c.PacingAsap || snap.Version != 9 || snap.CreatedMs != 5 {
+			if c.DailyBudgetMicros != int64(c.Id)*10 || c.PacingAsap || c.StartsMs != startsMs {
 				t.Fatalf("%v", c)
 			}
 		}
@@ -348,14 +348,18 @@ func TestSnapshotOptions(t *testing.T) {
 	}
 	// The set itself is not changed.
 	if w.set.Campaigns[0].Active || w.set.Campaigns[0].DailyBudgetMicros != 0 {
-		t.Error("Snapshot changed the campaigns")
+		t.Error("Messages changed the campaigns")
 	}
-	if _, err := w.set.Snapshot(SnapshotOptions{Active: 2001}); err == nil {
+	if _, err := w.set.Messages(Options{Active: 2001}); err == nil {
 		t.Error("more active campaigns than there are")
 	}
 	again := build(t, 2000)
 	other := build(t, 2000, "market.seed=2")
-	if !proto.Equal(w.snap, again.snap) || proto.Equal(w.snap, other.snap) {
+	if !same(w.list, again.list) || same(w.list, other.list) {
 		t.Error("the campaigns must follow the seed")
 	}
+}
+
+func same(a, b []*dspv1.Campaign) bool {
+	return slices.EqualFunc(a, b, func(x, y *dspv1.Campaign) bool { return proto.Equal(x, y) })
 }

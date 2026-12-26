@@ -38,6 +38,7 @@ func (s *session) judge() {
 	}
 	s.judgeMachine(bad)
 	s.judgeBidder()
+	s.judgeEdits(bad)
 	s.judgeRamp(bad)
 
 	if rec.Unmeasured = !rec.Pinned && s.before != nil && s.plan.AllowUnpinned; rec.Unmeasured {
@@ -419,4 +420,25 @@ func stepEnd(step record.Step) string {
 		return exchange.VerdictUnclear
 	}
 	return ""
+}
+
+// judgeEdits: edits that did not keep their schedule spoil the measurement,
+// failed ones the run.
+func (s *session) judgeEdits(bad func(string, ...any)) {
+	c := s.rec.Control
+	// Without a whole load there is nothing to judge: the run is invalid anyway.
+	if s.plan.settings.Scenario.Control == nil || s.plan.settings.Scenario.Control.EditsPerS <= 0 || s.rec.Exchange == nil {
+		return
+	}
+	if c == nil || c.Edits == nil || c.Edits.Scheduled == 0 {
+		s.fail("правки по сценарию не отправлялись")
+		return
+	}
+	e := c.Edits
+	if e.Failed*100 > e.Scheduled {
+		s.fail("ошибки у %d правок из %d, больше 1 %% (первая: %s)", e.Failed, e.Scheduled, e.Error)
+	}
+	if e.Lagged*100 > e.Scheduled {
+		bad("правки отставали от расписания: %d из %d позже на %v и больше, больше 1 %%", e.Lagged, e.Scheduled, editLag)
+	}
 }

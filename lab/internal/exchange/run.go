@@ -177,6 +177,8 @@ type run struct {
 	seconds  []*second
 	examples []Example
 	ramp     Ramp
+	// bids is nil in a run that pauses no campaigns.
+	bids *bidLog
 	// stoppedAt is the step that ended the ramp, nil if none did.
 	stoppedAt *segment
 	// transportErrors are the requests without an answer, by the kind of error.
@@ -593,6 +595,14 @@ func (r *run) one(j job) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inflight--
+	if r.bids != nil {
+		var campaign uint32
+		bidID := ""
+		if bid != nil {
+			campaign, bidID = bid.CampaignID, bid.ID
+		}
+		r.bids.note(sentAt.UnixMicro(), campaign, bidID, reason != answer.OK)
+	}
 	if !lagged {
 		r.segments[j.seg].onTime.add(latency.Microseconds())
 	}

@@ -14,10 +14,12 @@ import (
 	"strings"
 	"time"
 
+	"dsp-lab/lab/internal/controlapi"
 	"dsp-lab/lab/internal/host"
 	"dsp-lab/lab/internal/orch"
 	"dsp-lab/lab/internal/record"
 	"dsp-lab/lab/internal/runner"
+	"dsp-lab/lab/internal/seed"
 )
 
 // Settings of the commands that run on the host.
@@ -37,7 +39,7 @@ const (
 
 // hostCommands run on the host and write into the folder of runs.
 var hostCommands = map[string]func(context.Context, *cli, []string) (int, error){
-	"run": runCommand, "ab": abCommand, "verify": verifyCommand, "report": reportCommand, "compare": compareCommand,
+	"seed": seedCommand, "run": runCommand, "ab": abCommand, "verify": verifyCommand, "report": reportCommand, "compare": compareCommand,
 }
 
 type cli struct {
@@ -56,8 +58,11 @@ func (c *cli) printf(format string, args ...any) { _, _ = fmt.Fprintf(c.out, for
 
 func (c *cli) runner() (*runner.Runner, func()) {
 	// No proxy of the environment: the admin addresses are local.
-	transport := &http.Transport{}
+	// The edits of a run keep many connections to control.
+	transport := &http.Transport{MaxIdleConnsPerHost: 64}
 	r := &runner.Runner{
+		API:     controlapi.New(c.environ, transport),
+		Confine: host.Confine, CPUTime: host.ProcessCPU,
 		Runs: c.runs(), ConfigDir: cmp.Or(lookup(c.environ, "DSP_CONFIG_DIR"), defaultConfigDir),
 		Profile: cmp.Or(lookup(c.environ, "DSP_PROFILE"), defaultProfile), Environ: c.environ,
 		Host: host.Host{FS: os.DirFS("/")},
@@ -114,6 +119,44 @@ func (c *cli) summary(r *record.Record) bool {
 	}
 	c.printf("report: %s/%s/%s\n", c.runs(), r.RunID, record.ReportFile)
 	return checks.Passed()
+}
+
+func seedCommand(ctx context.Context, c *cli, args []string) (int, error) {
+	o := seed.Options{Profiles: -1, Environ: c.environ}
+	f := flag.NewFlagSet("seed", flag.ContinueOnError)
+	f.IntVar(&o.Campaigns, "campaigns", 0, "number of campaigns")
+	f.IntVar(&o.Profiles, "profiles", -1, "number of user profiles")
+	f.StringVar(&o.Scenario, "scenario", "", "scenario of the run")
+	f.Uint64Var(&o.Seed, "seed", 0, "seed of the traffic")
+	f.Var((*list)(&o.Sets), "set", "key=value, may be repeated")
+	if _, err := parse(f, args, ""); err != nil {
+		return exitUsage, err
+	}
+	var wrong error
+	f.Visit(func(fl *flag.Flag) {
+		if (fl.Name == "campaigns" && o.Campaigns <= 0) || (fl.Name == "profiles" && o.Profiles < 0) {
+			wrong = fmt.Errorf("%w: --%s: want a number of records", errUsage, fl.Name)
+		}
+	})
+	if wrong != nil {
+		return exitUsage, wrong
+	}
+	r, done := c.runner()
+	defer done()
+	// A seed during a run would change its campaigns.
+	unlock, err := r.Lock()
+	if err != nil {
+		return exitError, err
+	}
+	defer unlock()
+	o.ConfigDir, o.Profile = r.ConfigDir, r.Profile
+	result, err := seed.Run(ctx, o, r.API, c.now, c.log)
+	if err != nil {
+		return exitError, err
+	}
+	c.printf("кампаний: %d, записано новых и изменённых: %d, всего с доставкой в Kafka: %.1f с\n",
+		len(result.Campaigns)+result.Off, result.Imported, result.Took.Seconds())
+	return exitOK, nil
 }
 
 func runCommand(ctx context.Context, c *cli, args []string) (int, error) {

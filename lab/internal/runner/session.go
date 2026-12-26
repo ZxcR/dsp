@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/host"
 	"dsp-lab/lab/internal/orch"
 	"dsp-lab/lab/internal/record"
+	"dsp-lab/lab/internal/seed"
 )
 
 // session is one run while it is done.
@@ -47,6 +49,9 @@ type session struct {
 	idle map[string]host.Cgroup
 	// stopped: lab run itself has stopped the load.
 	stopped bool
+	// driver does the edits and the pause of a scenario with control; nil
+	// without one.
+	driver *driver
 	// broken are the sources that could not be read; each is a reason.
 	broken []string
 }
@@ -118,16 +123,13 @@ func (s *session) do(ctx context.Context) error {
 	}
 	// Restarted programs run the images they ran, not what their tags name now.
 	running = s.asRunning(ctx, running)
-	seed := orch.Service{Name: SeedService, Image: p.Variant.Images["lab"]}
-	if seed.Image == "" {
-		seed.Image = imageOf(running, "lab")
+	s.note("importing the campaigns into control")
+	seeded, err := s.seed(ctx)
+	if err != nil {
+		return fmt.Errorf("import the campaigns: %w", err)
 	}
-	if seed.Image == "" {
-		return errors.New("service lab is not running: make up first")
-	}
-	s.note("writing the snapshot")
-	if err := s.stand().RunOnce(ctx, seed, p.seedArgs()); err != nil {
-		return fmt.Errorf("write the snapshot: %w", err)
+	if err := s.prepareDriver(ctx, seeded); err != nil {
+		return fmt.Errorf("prepare the edits and the pause: %w", err)
 	}
 
 	// The business clock of the services begins at started.
@@ -195,6 +197,9 @@ func (s *session) do(ctx context.Context) error {
 		rec.Notes = append(rec.Notes, fmt.Sprintf("подготовка была дольше %v: деловое время нагрузки сдвинуто", startLead-leadLeft))
 	}
 	rec.EpochMs = day.Add(start.Sub(started) * time.Duration(scale)).UnixMilli()
+	// Until the load is over: the calculation after it is made as the one before.
+	release := sync.OnceFunc(s.confine(cores))
+	defer release()
 	err = s.x.start(ctx, exchange.Request{
 		Run: rec.Run, RunID: rec.RunID, Scenario: p.Scenario, Set: p.sets, Seed: p.seed,
 		StartMs: start.UnixMilli(), EpochMs: rec.EpochMs, TimeScale: scale,
@@ -205,7 +210,9 @@ func (s *session) do(ctx context.Context) error {
 	s.note("the load is running", "start_ms", start.UnixMilli())
 	// From here an interrupt stops the load, and what was done is still read.
 	steady := context.WithoutCancel(ctx)
-	if err := s.load(ctx, steady, start); err != nil {
+	err = s.loadAndDrive(ctx, steady, start)
+	release()
+	if err != nil {
 		return err
 	}
 	if rec.Exchange, err = s.x.result(steady); err != nil {
@@ -231,6 +238,81 @@ func (s *session) do(ctx context.Context) error {
 	}
 	s.searchLogs(steady, since)
 	return nil
+}
+
+// prepareDriver reads what the edits and the pause need, before the load.
+func (s *session) prepareDriver(ctx context.Context, seeded seed.Result) error {
+	scenario := s.plan.settings.Scenario
+	c := scenario.Control
+	if c == nil {
+		return nil
+	}
+	bids := map[uint32]int64{}
+	for _, campaign := range seeded.Campaigns {
+		if campaign.GetActive() {
+			bids[campaign.GetId()] = campaign.GetMaxBidMicros()
+		}
+	}
+	d := &driver{
+		api: s.API, x: s.x, clock: s.Now, cpu: s.CPUTime, runID: s.rec.RunID, seed: s.plan.seed,
+		perSecond: c.EditsPerS, pauses: c.Pause.Campaigns, limitMicros: s.plan.settings.Keys.GlobalMaxBidMicros,
+	}
+	if err := d.prepareTargets(ctx, bids); err != nil {
+		return err
+	}
+	s.driver = d
+	return nil
+}
+
+// confine keeps lab run off the cores that are measured. The check of the
+// foreign load is what decides whether it was enough.
+func (s *session) confine(cores []int) (restore func()) {
+	if s.Confine == nil {
+		return func() {}
+	}
+	// The other threads of those physical cores count too.
+	avoid := slices.Clone(cores)
+	for _, core := range cores {
+		avoid = append(avoid, s.before.host.Siblings[core]...)
+	}
+	restore, err := s.Confine(avoid)
+	if err != nil {
+		s.rec.Notes = append(s.rec.Notes, "lab run не убран с ядер bidder и lab: "+err.Error())
+		return func() {}
+	}
+	return restore
+}
+
+// loadAndDrive gives the load and, beside it, the edits and the pause. What
+// they did is read after the load.
+func (s *session) loadAndDrive(ctx, steady context.Context, start time.Time) error {
+	d := s.driver
+	if d == nil {
+		return s.load(ctx, steady, start)
+	}
+	scenario := s.plan.settings.Scenario
+	d.measure = start.Add(time.Duration(scenario.Warmup))
+	d.end = d.measure.Add(time.Duration(scenario.Duration))
+	d.pauseAt = d.measure.Add(time.Duration(scenario.Control.Pause.At))
+	driving, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.run(driving)
+	}()
+	err := s.load(ctx, steady, start)
+	// A load that ended early takes the edits and the pause with it.
+	if err != nil || s.stopped || s.Now().Before(d.end.Add(-time.Second)) {
+		cancel()
+	}
+	<-done
+	if ctx.Err() == nil {
+		s.rec.Control = d.finish(steady, scenario.Limits.PauseSMax)
+	} else {
+		s.rec.Control = d.finish(steady, nil)
+	}
+	return err
 }
 
 // otherGroups are the cgroups of the containers that are not measured; what
@@ -305,7 +387,7 @@ func (s *session) control(ctx context.Context, cores []int) host.Speed {
 
 func (s *session) searchLogs(ctx context.Context, since time.Time) {
 	logs := map[string][]byte{}
-	for _, service := range []string{"bidder", "lab"} {
+	for _, service := range []string{"bidder", "control", "lab"} {
 		text, err := s.stand().Logs(ctx, service, since)
 		if err != nil {
 			s.fail("логи %s не прочитаны: %v", service, err)

@@ -9,12 +9,12 @@
 //	                 run, go to DSP_OBS_PYROSCOPE_URL if it is set
 //	lab migrate      apply the migrations of the ClickHouse database truth
 //	lab healthcheck  ask /readyz of the running server, exit 0 or 1
-//	lab seed         write the campaign snapshot: [--campaigns N] [--profiles M]
-//	                 [--scenario S] [--seed N] [--set key=value]; settings from
-//	                 DSP_CONFIG_DIR and DSP_PROFILE, files to DSP_LAB_FILES_DIR
 //
 // On the host, from the root of the repository (TZ 7.3 and 7.5):
 //
+//	lab seed           import the campaigns into control and wait until they are
+//	                   in Kafka: [--campaigns N] [--profiles M] [--scenario S]
+//	                   [--seed N] [--set key=value]
 //	lab run <scenario> [--rps N] [--duration D] [--seed N] [--set key=value]
 //	                   [--allow-unpinned]
 //	lab ab <scenario>  [--pairs 5] [--variant key=value] and the flags of run
@@ -25,13 +25,13 @@
 // They keep the runs in DSP_LAB_RUNS_DIR (runs), call lab exchange at
 // DSP_LAB_EXCHANGE_URL and the admin address of the bidder at
 // DSP_LAB_BIDDER_ADMIN_URL, and restart services with deploy/compose/dc.sh.
+// seed, run and ab call control at DSP_LAB_CONTROL_GRPC, DSP_LAB_CONTROL_URL
+// and DSP_LAB_CONTROL_ADMIN_URL with the key DSP_LAB_CONTROL_KEY.
 package main
 
 import (
 	"cmp"
 	"context"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -44,9 +44,9 @@ import (
 
 	"dsp-lab/lab/internal/admin"
 	"dsp-lab/lab/internal/chmigrate"
+	"dsp-lab/lab/internal/controlapi"
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/profiles"
-	"dsp-lab/lab/internal/seed"
 	"dsp-lab/lab/internal/settings"
 	"dsp-lab/lab/internal/truth"
 	"dsp-lab/lab/migrations"
@@ -56,7 +56,6 @@ const (
 	envPrefix   = "DSP_LAB_"
 	defaultAddr = ":9090"
 
-	filesDirSetting  = "DSP_LAB_FILES_DIR"
 	defaultConfigDir = "configs"
 	bidderURLSetting = "DSP_LAB_BIDDER_URL"
 	defaultBidderURL = "http://bidder:8080"
@@ -77,12 +76,11 @@ var knownEnv = append([]string{
 	"DSP_LAB_TIME_SCALE",
 	"DSP_LAB_EPOCH_MS",
 	"DSP_LAB_STARTED_MS",
-	filesDirSetting,
 	bidderURLSetting,
 	runsSetting,
 	exchangeURLSetting,
 	bidderAdminSetting,
-}, chmigrate.Settings...)
+}, slices.Concat(chmigrate.Settings, controlapi.Settings)...)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -100,16 +98,9 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	if len(args) > 0 {
 		command = args[0]
 	}
-	var sizes seed.Options
 	hostCommand := hostCommands[command]
 	switch {
 	case hostCommand != nil:
-	case command == "seed":
-		var err error
-		if sizes, err = seedFlags(args[1:]); err != nil {
-			_, _ = fmt.Fprintf(stderr, "lab seed: %v\n", err)
-			return exitUsage
-		}
 	case len(args) > 1 ||
 		(len(args) == 1 && command != "migrate" && command != "healthcheck" && command != "exchange"):
 		_, _ = fmt.Fprintf(stderr,
@@ -140,12 +131,6 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	case err != nil:
 	case command == "migrate":
 		err = migrate(ctx, environ, log)
-	case command == "seed":
-		sizes.Environ, sizes.NowMs = environ, time.Now().UnixMilli()
-		sizes.ConfigDir = cmp.Or(lookup(environ, "DSP_CONFIG_DIR"), defaultConfigDir)
-		sizes.Profile = lookup(environ, "DSP_PROFILE")
-		sizes.FilesDir = lookup(environ, filesDirSetting)
-		err = seed.Run(sizes, log)
 	case command == "exchange":
 		err = serveExchange(ctx, environ, log)
 	default:
@@ -212,32 +197,6 @@ func checkEnv(environ []string) error {
 	}
 	slices.Sort(unknown)
 	return fmt.Errorf("unknown settings: %s", strings.Join(unknown, ", "))
-}
-
-// seedFlags reads the flags of lab seed. A number that is not given is taken
-// from the profile.
-func seedFlags(args []string) (seed.Options, error) {
-	o := seed.Options{Profiles: -1}
-	f := flag.NewFlagSet("seed", flag.ContinueOnError)
-	f.SetOutput(io.Discard)
-	f.IntVar(&o.Campaigns, "campaigns", 0, "number of campaigns")
-	f.IntVar(&o.Profiles, "profiles", -1, "number of user profiles")
-	f.StringVar(&o.Scenario, "scenario", "", "scenario of the run")
-	f.Uint64Var(&o.Seed, "seed", 0, "seed of the traffic")
-	f.Var((*list)(&o.Sets), "set", "key=value, may be repeated")
-	if err := f.Parse(args); err != nil {
-		return o, err
-	}
-	if f.NArg() > 0 {
-		return o, fmt.Errorf("unknown argument %q", f.Arg(0))
-	}
-	var wrong error
-	f.Visit(func(fl *flag.Flag) {
-		if (fl.Name == "campaigns" && o.Campaigns <= 0) || (fl.Name == "profiles" && o.Profiles < 0) {
-			wrong = errors.New("--" + fl.Name + ": want a number of records")
-		}
-	})
-	return o, wrong
 }
 
 func adminAddr(environ []string) string {

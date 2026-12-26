@@ -18,8 +18,11 @@ const File = "run.json"
 
 // Format is the format of the records that are written now. In a record without
 // it the logs were not searched for addresses and User-Agents, and the
-// processor time of the services besides bidder and lab was not read.
-const Format = 1
+// processor time of the services besides bidder and lab was not read. Before
+// formatControl no run changed campaigns or paused them.
+const Format = 2
+
+const formatControl = 2
 
 // Record of one run.
 type Record struct {
@@ -62,6 +65,7 @@ type Record struct {
 	Env      Env              `json:"env"`
 	Bidder   Bidder           `json:"bidder"`
 	Ramp     *Ramp            `json:"ramp,omitempty"`
+	Control  *Control         `json:"control,omitempty"` // of a scenario with control
 
 	LogsSearched bool   `json:"logs_searched"`
 	Leaks        []Leak `json:"leaks,omitempty"`
@@ -101,6 +105,7 @@ type Limits struct {
 	// ShedShareMax bounds the shed requests of the measurement: MaxShedShare
 	// in steady, no limit elsewhere (decision 011, 9).
 	ShedShareMax *float64 `json:"shed_share_max,omitempty"`
+	PauseSMax    *float64 `json:"pause_s_max,omitempty"`
 }
 
 // Image a service ran.
@@ -220,4 +225,60 @@ func writeJSON(path string, v any) error {
 // Failure keeps the reason why the run could not be done.
 func (r *Record) Failure(err error) {
 	r.Invalid = append(r.Invalid, "прогон не состоялся: "+err.Error())
+}
+
+// Control is the work of the API during the load (TZ 7.3).
+type Control struct {
+	Edits *Edits `json:"edits,omitempty"`
+	Pause *Pause `json:"pause,omitempty"`
+	// CPUSeconds is the processor time of the whole lab run over WindowS, the
+	// part of the load with edits; nil if it could not be read.
+	CPUSeconds *float64 `json:"cpu_seconds,omitempty"`
+	WindowS    float64  `json:"window_s,omitempty"`
+}
+
+// Edits are the changes of campaigns sent by their schedule.
+type Edits struct {
+	PerSecond int    `json:"per_second"`
+	Scheduled uint64 `json:"scheduled"` // whose moment has come
+	Done      uint64 `json:"done"`
+	Failed    uint64 `json:"failed"`
+	Lagged    uint64 `json:"lagged"`    // sent later than 5 ms after the moment
+	Conflicts uint64 `json:"conflicts"` // 412, then sent again
+	MaxLagUs  int64  `json:"max_lag_us"`
+	P99Us     int64  `json:"p99_us"` // of the answers of control
+	Error     string `json:"first_error,omitempty"`
+}
+
+// Pause is what was paused and what the exchange saw of it. All moments are of
+// the clock of the computer, in microseconds.
+type Pause struct {
+	Asked int `json:"asked"` // control.pause.campaigns
+	// Read: the bids of the paused campaigns were read from the exchange.
+	Read       bool             `json:"read"`
+	Campaigns  []PausedCampaign `json:"campaigns"`
+	LastSentUs int64            `json:"last_sent_us"` // of any request
+	LastBidUs  int64            `json:"last_bid_us"`  // of any campaign
+	// InvalidSentUs is when the last request with an invalid answer was sent:
+	// such an answer may hide a bid.
+	InvalidSentUs int64  `json:"invalid_sent_us,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// PausedCampaign is one of them.
+type PausedCampaign struct {
+	ID    uint32 `json:"id"`
+	AckUs int64  `json:"ack_us"` // when the answer of the pause came; 0: none
+	Error string `json:"error,omitempty"`
+	// Bids in the answers to the requests sent before AckUs, up to the limit
+	// after it and later.
+	BidsBefore int `json:"bids_before"`
+	BidsWithin int `json:"bids_within"`
+	BidsAfter  int `json:"bids_after"`
+	// LastBidUs is when the request of the last bid was sent; 0: no bid.
+	LastBidUs int64 `json:"last_bid_us"`
+	// LateBidID is the first bid after the limit.
+	LateBidID string `json:"late_bid_id,omitempty"`
+	// EditsAfter are the edits that control took after the pause.
+	EditsAfter int `json:"edits_after"`
 }

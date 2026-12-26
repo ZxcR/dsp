@@ -42,5 +42,8 @@ const (
 	RequestID Label = "request id"
 )
 
+// Edit is the stream of the campaigns that the edits of a run change.
+const Edit Label = "edit"
+
 // Arrival is the stream of the moments of sending (TZ 7.1).
 const Arrival Label = "arrival"

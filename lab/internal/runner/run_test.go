@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,13 +37,14 @@ func TestGoodRun(t *testing.T) {
 		}
 		// The order of TZ 7.3.
 		want := []string{
-			"containers", "run lab-seed dsp-lab:v1", "restart bidder", "containers", "containers", "logs bidder", "logs lab",
+			"containers", "import", "restart bidder,control,lab", "containers", "containers",
+			"logs bidder", "logs control", "logs lab",
 		}
 		if !slices.Equal(s.calls, want) {
 			t.Error("calls", s.calls)
 		}
-		// Only the bidder is restarted, with the variables of the lab, on the
-		// image it ran.
+		// bidder, control and lab are restarted with the variables of the lab, on
+		// the images they ran.
 		b := s.restarts[0][0]
 		day := time.Date(2030, 1, 8, 12, 0, 0, 0, time.UTC).UnixMilli()
 		if b.Image != "dsp-bidder:v1" || len(b.Env) != 4 || b.Env["DSP_LAB_RUN_ID"] != "1" ||
@@ -53,10 +55,14 @@ func TestGoodRun(t *testing.T) {
 		if req.EpochMs != day || strconv.FormatInt(req.StartMs, 10) != b.Env["DSP_LAB_STARTED_MS"] || req.Run != 1 {
 			t.Errorf("%+v %v", req, b.Env)
 		}
-		wantSeed := "seed --scenario steady --campaigns 100 --seed 1 --set load.rps=100 --set duration=30s " +
-			"--set warmup=5s --set seed.campaigns=100 --set seed.advertisers=10"
-		if got := strings.Join(s.seeds[0], " "); got != wantSeed {
-			t.Error(got)
+		// The control and lab get the same business clock.
+		for _, other := range s.restarts[0][1:] {
+			if !maps.Equal(other.Env, b.Env) || other.Mark != "" {
+				t.Errorf("%+v", other)
+			}
+		}
+		if campaigns, imports := s.ctl.Count(); campaigns != 100 || imports != 1 || !slices.Equal(s.imports, []int{100}) {
+			t.Error(campaigns, imports, s.imports)
 		}
 		// 100 µs of the bidder for a request.
 		if v := rec.Bidder.CPUUsPerRequest; v == nil || *v < 99 || *v > 101 {
@@ -78,7 +84,7 @@ func TestGoodRun(t *testing.T) {
 		if v := rec.Env.LabBusyShare; v == nil || *v < 0.08 || *v > 0.12 {
 			t.Error("lab busy", v)
 		}
-		if rec.Env.Services["kafka"].MemoryBytes != 100<<20 || len(rec.Env.Services) != 4 {
+		if rec.Env.Services["kafka"].MemoryBytes != 100<<20 || len(rec.Env.Services) != 5 {
 			t.Error(rec.Env.Services)
 		}
 		if s.traces != 0 {
@@ -285,17 +291,18 @@ func TestVariantReachesTheServices(t *testing.T) {
 		var err error
 		o.Variant, err = ParseVariant([]string{
 			"bidder.top_k=10", "env.bidder.GOGC=400", "env.lab.GOMAXPROCS=2", "image.bidder=pgo", "budget.bid_exp_s=30",
+			"snapshot.max_age_s=200",
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		rec := must(t, s.runner(runs), o)
-		if !record.Verify(rec, "").Passed() || *rec.Limits.P99MsMax != 20 || len(rec.Variant) != 5 {
+		if !record.Verify(rec, "").Passed() || *rec.Limits.P99MsMax != 20 || len(rec.Variant) != 6 {
 			t.Error(rec.Invalid, rec.Variant)
 		}
 		first := s.restarts[0]
-		if len(first) != 2 || first[0].Name != "bidder" || first[1].Name != "lab" || first[0].Image != "dsp-bidder:pgo" ||
-			first[1].Image != "dsp-lab:v1" {
+		if len(first) != 3 || first[0].Name != "bidder" || first[1].Name != "control" || first[2].Name != "lab" ||
+			first[0].Image != "dsp-bidder:pgo" || first[1].Image != "dsp-control:v1" || first[2].Image != "dsp-lab:v1" {
 			t.Fatalf("%+v", first)
 		}
 		env := first[0].Env
@@ -307,12 +314,20 @@ func TestVariantReachesTheServices(t *testing.T) {
 				t.Errorf("%s = %q", key, env[key])
 			}
 		}
-		if first[1].Env["GOMAXPROCS"] != "2" || first[1].Env["DSP_LAB_RUN_ID"] != "" {
-			t.Error(first[1].Env)
+		// A key of a shared section goes to both of its readers, the others to
+		// their one.
+		control := first[1].Env
+		if control["DSP_SNAPSHOT_MAX_AGE_S"] != "200" || env["DSP_SNAPSHOT_MAX_AGE_S"] != "200" ||
+			control["DSP_BIDDER_TOP_K"] != "" || control["DSP_BUDGET_BID_EXP_S"] != "" || first[1].Mark == "" {
+			t.Error(control, env)
+		}
+		if first[2].Env["GOMAXPROCS"] != "2" || first[2].Env["DSP_LAB_RUN_ID"] != "1" {
+			t.Error(first[2].Env)
 		}
 		// Back to normal, and nothing else was ever named.
 		back := s.restarts[1]
-		if len(back) != 2 || back[0].Image != "dsp-bidder:v1" || back[0].Env != nil || back[1].Env != nil {
+		if len(back) != 3 || back[0].Image != "dsp-bidder:v1" || back[1].Name != "control" || back[0].Env != nil ||
+			back[1].Env != nil || back[2].Env != nil {
 			t.Errorf("%+v", back)
 		}
 	})

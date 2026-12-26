@@ -68,7 +68,7 @@ func TestForeignStop(t *testing.T) {
 func TestHangingCallsReturn(t *testing.T) {
 	t.Parallel()
 	for call, want := range map[string]string{
-		"containers": "docker compose", "run": "write the snapshot", "restart": "restart the services", "logs": "логи bidder не прочитаны",
+		"containers": "docker compose", "import": "import the campaigns", "restart": "restart the services", "logs": "логи bidder не прочитаны",
 	} {
 		t.Run(call, func(t *testing.T) {
 			t.Parallel()
@@ -390,8 +390,8 @@ func TestRestartsTheImageThatRuns(t *testing.T) {
 		if got := s.restarts[1][0].Image; got != "sha256:bidder" {
 			t.Error("the way back restarts", got)
 		}
-		if !slices.Contains(s.calls, "run lab-seed sha256:lab") {
-			t.Error(s.calls)
+		if got := s.restarts[0][2]; got.Name != "lab" || got.Image != "sha256:lab" {
+			t.Error("the run restarts", got)
 		}
 	})
 }

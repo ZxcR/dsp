@@ -193,6 +193,31 @@ func Markdown(res *Result) string {
 		}
 		line("")
 	}
+	if c := r.Control; c != nil {
+		line("## Правки и пауза")
+		line("")
+		line("| Показатель | Значение |")
+		line("| --- | --- |")
+		if e := c.Edits; e != nil {
+			line("| Правок в секунду по сценарию | %d |", e.PerSecond)
+			line("| Правок по расписанию / принято / ошибок | %d / %d / %d |", e.Scheduled, e.Done, e.Failed)
+			line("| Отправлены позже расписания на 5 мс и больше, худшее отставание | %d, %s |", e.Lagged, milliseconds(e.MaxLagUs))
+			line("| Конфликтов версии (412) | %d |", e.Conflicts)
+			line("| p99 ответа `control` на правку | %s |", milliseconds(e.P99Us))
+			if e.Error != "" {
+				line("| Первая ошибка правки | %s |", strings.ReplaceAll(e.Error, "|", "\\|"))
+			}
+		}
+		if v := c.CPUSeconds; v != nil && c.WindowS > 0 {
+			line("| Процессор всего `lab run` за %.0f с правок | %.2f с (%.2f ядра) |", c.WindowS, *v, *v/c.WindowS)
+		} else {
+			line("| Процессор `lab run` | не измерен |")
+		}
+		if p := c.Pause; p != nil {
+			line("| Остановлено кампаний, из | %d из %d |", len(p.Campaigns), p.Asked)
+		}
+		line("")
+	}
 	line("## Машина")
 	line("")
 	line("| | |")

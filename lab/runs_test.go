@@ -2,56 +2,57 @@ package main
 
 import (
 	"io"
+	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"dsp-lab/lab/internal/controltest"
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/record"
-	"dsp-lab/lab/internal/snapfile"
 )
 
-// lab seed makes the campaigns of the scenario of a run.
-func TestSeedOfARun(t *testing.T) {
-	write := func(args ...string) (active, asap int, domains string) {
-		t.Helper()
-		dir := t.TempDir()
-		environ := []string{"DSP_CONFIG_DIR=../configs", "DSP_PROFILE=laptop", "DSP_LAB_FILES_DIR=" + dir}
-		var logs strings.Builder
-		args = append([]string{"seed", "--campaigns", "100"}, args...)
-		if code := run(t.Context(), args, environ, &logs, io.Discard); code != exitOK {
+// lab seed goes to control over gRPC and HTTP and says what it wrote and how
+// long it took.
+func TestSeedCommand(t *testing.T) {
+	fake := controltest.New(time.Now)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fake.Serve(l)()
+	web := httptest.NewServer(fake)
+	defer web.Close()
+	environ := []string{
+		"DSP_CONFIG_DIR=../configs", "DSP_LAB_RUNS_DIR=" + t.TempDir(),
+		"DSP_LAB_CONTROL_GRPC=" + l.Addr().String(), "DSP_LAB_CONTROL_URL=" + web.URL,
+		"DSP_LAB_CONTROL_ADMIN_URL=" + web.URL, "DSP_LAB_CONTROL_KEY=" + controltest.Key,
+	}
+	for _, want := range []string{"кампаний: 100, записано новых и изменённых: 100,", "записано новых и изменённых: 0,"} {
+		var out, logs strings.Builder
+		if code := run(t.Context(), []string{"seed", "--campaigns", "100", "--profiles", "0"}, environ, &out, &logs); code != exitOK {
 			t.Fatalf("code %d: %s", code, logs.String())
 		}
-		_, snap, err := snapfile.Read(dir)
-		if err != nil {
-			t.Fatal(err)
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("no %q in %s", want, out.String())
 		}
-		var all strings.Builder
-		for _, c := range snap.Campaigns {
-			if c.Active {
-				active++
-			}
-			if c.PacingAsap {
-				asap++
-			}
-			all.WriteString(c.Targeting.String())
+		if strings.Contains(out.String()+logs.String(), controltest.Key) {
+			t.Error("the key is printed")
 		}
-		return active, asap, all.String()
 	}
-	active, asap, base := write("--scenario", "steady")
-	if active != 100 || asap != 100 {
-		t.Error(active, asap)
+	for _, args := range []string{"seed --campaigns 0", "seed --profiles -2", "seed --campaign 1", "seed extra"} {
+		var errs strings.Builder
+		if code := run(t.Context(), strings.Fields(args), environ, io.Discard, &errs); code != exitUsage || errs.Len() == 0 {
+			t.Errorf("%s: code %d, %q", args, code, errs.String())
+		}
 	}
-	active, asap, _ = write("--scenario", "steady", "--set", "active_campaigns=10", "--set", "budgets.pacing=even")
-	if active != 10 || asap != 0 {
-		t.Error(active, asap)
-	}
-	if _, _, same := write("--scenario", "steady", "--seed", "1"); same != base {
-		t.Error("the seed of the file gives other campaigns")
-	}
-	if _, _, other := write("--scenario", "steady", "--seed", "2"); other == base {
-		t.Error("another seed gives the same campaigns")
+	var errs strings.Builder
+	if code := run(t.Context(), []string{"seed"}, []string{"DSP_CONFIG_DIR=../configs", environ[1]}, io.Discard, &errs); code != exitError ||
+		!strings.Contains(errs.String(), "DSP_LAB_CONTROL_KEY") {
+		t.Errorf("code %d: %s", code, errs.String())
 	}
 }
 
@@ -83,7 +84,7 @@ func TestCommandsOnRecords(t *testing.T) {
 	}{
 		"verify 1":                             {exitOK, "valid"},
 		"verify 1 --check valid":               {exitOK, "valid"},
-		"verify 1 --check pause":               {exitError, "skipped"},
+		"verify 1 --check pause":               {exitError, "записан до этапа 2"},
 		"verify 7":                             {exitError, "swap"},
 		"verify 7 --check latency":             {exitError, "swap"},
 		"verify 7 --check valid":               {exitError, "swap"},
@@ -119,6 +120,7 @@ func TestRunWithoutTheStand(t *testing.T) {
 	runs := t.TempDir()
 	environ := []string{
 		"DSP_CONFIG_DIR=../configs", "DSP_LAB_RUNS_DIR=" + runs, "DSP_LAB_EXCHANGE_URL=http://127.0.0.1:1",
+		"DSP_LAB_CONTROL_KEY=" + controltest.Key,
 	}
 	for _, args := range []string{"run steady", "ab steady --pairs 1"} {
 		var errs strings.Builder

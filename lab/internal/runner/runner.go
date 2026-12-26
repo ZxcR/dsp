@@ -22,17 +22,15 @@ import (
 	"syscall"
 	"time"
 
+	"dsp-lab/lab/internal/controlapi"
 	"dsp-lab/lab/internal/exchange"
 	"dsp-lab/lab/internal/host"
 	"dsp-lab/lab/internal/market"
 	"dsp-lab/lab/internal/orch"
 	"dsp-lab/lab/internal/record"
+	"dsp-lab/lab/internal/seed"
 	"dsp-lab/lab/internal/settings"
 )
-
-// SeedService is the one-off service of lab seed, the only writer of snapshots
-// at stage 1 (decision 011, interpretation 3).
-const SeedService = "lab-seed"
 
 const (
 	// startLead is how far in the future the business clock of the services
@@ -91,6 +89,13 @@ type Runner struct {
 	Exchange  string // the admin address of lab exchange
 	Bidder    string // the admin address of the bidder
 	Log       *slog.Logger
+
+	// API is control: the import of the campaigns, the edits and the pause.
+	API *controlapi.Client
+	// Confine keeps lab run off the cores of bidder and lab during the load;
+	// CPUTime is its processor time. nil: not done.
+	Confine func(avoid []int) (restore func(), err error)
+	CPUTime func() (time.Duration, error)
 }
 
 // Options of one run.
@@ -143,6 +148,17 @@ func (r *Runner) prepare(o Options) (plan, error) {
 		return p, errors.New("the number of campaigns comes from a profile: set DSP_PROFILE")
 	}
 	p.seed = p.settings.Traffic.Seed
+	if r.API == nil {
+		return p, errors.New("control is not set up")
+	}
+	if err := r.API.Ready(); err != nil {
+		return p, err
+	}
+	if s := p.settings.Scenario; s.Control != nil {
+		if at := time.Duration(s.Control.Pause.At); at >= time.Duration(s.Duration) {
+			return p, fmt.Errorf("control.pause.at %v is not before the end of the measurement %v", at, time.Duration(s.Duration))
+		}
+	}
 	for _, set := range p.sets {
 		key, _, _ := strings.Cut(set, "=")
 		if _, ok := p.settings.Services[key]; ok && !files.Knows(key) && !slices.Contains(envOnly, key) {
@@ -155,15 +171,18 @@ func (r *Runner) prepare(o Options) (plan, error) {
 // envOnly are the keys of a service that are in no file of configs/.
 var envOnly = []string{"bidder.debug_delay_ms", "bidder.debug_delay_share"}
 
-// ownerOf is the service that reads a section at stage 1. The shared sections
-// are read by the bidder; their other readers come with later stages.
-func ownerOf(key string) string {
+// ownersOf are the services that read a section at stage 2. snapshot is shared
+// by control and bidder; the other shared sections are read by the bidder, their
+// other readers come with later stages.
+func ownersOf(key string) []string {
 	section, _, _ := strings.Cut(key, ".")
 	switch section {
+	case "snapshot":
+		return []string{"bidder", "control"}
 	case "tracker", "analytics", "billing":
-		return section
+		return []string{section}
 	}
-	return "bidder"
+	return []string{"bidder"}
 }
 
 // Lock takes the folder of runs for one lab run or lab ab.
@@ -394,6 +413,7 @@ func limitsOf(name string, s *settings.Scenario) record.Limits {
 		TimeoutShareMax: s.Limits.TimeoutShareMax, P99MsMax: s.Limits.P99MsMax,
 		LateAnswerShareMax: s.Limits.LateAnswerShareMax, RecoverSMax: s.Limits.RecoverSMax,
 	}
+	l.PauseSMax = s.Limits.PauseSMax
 	// A bidder that refuses the requests answers fast and in time. The limit is
 	// in no file of configs/: in spike the refusals are expected.
 	if name == "steady" {
@@ -403,15 +423,12 @@ func limitsOf(name string, s *settings.Scenario) record.Limits {
 	return l
 }
 
-// skipped is what the scenario asks and stage 1 does not do, beside the checks
+// skipped is what the scenario asks and stage 2 does not do, beside the checks
 // and the faults.
 func skipped(s *settings.Scenario) []string {
 	var out []string
 	if s.Budgets.DemandFactor > 0 {
-		out = append(out, fmt.Sprintf("budgets.demand_factor %d: бюджеты не ограничивают (этап 2)", s.Budgets.DemandFactor))
-	}
-	if s.Control != nil {
-		out = append(out, "control: правки и пауза через API (этап 2)")
+		out = append(out, fmt.Sprintf("budgets.demand_factor %d: бюджеты не ограничивают (этап 4)", s.Budgets.DemandFactor))
 	}
 	return out
 }
@@ -436,15 +453,19 @@ func (r *Runner) hash(p plan) string {
 // back. replaced is empty if a run changes nothing but the variables of the lab.
 func (p *plan) services(running []orch.Container, lab map[string]string) (restart []orch.Service, replaced replacements, err error) {
 	replaced.Run = lab["DSP_LAB_RUN_ID"]
-	env := map[string]map[string]string{"bidder": maps.Clone(lab)}
+	env := map[string]map[string]string{}
+	for _, name := range []string{"bidder", "control", "lab"} {
+		env[name] = maps.Clone(lab)
+	}
 	changed := map[string]bool{}
 	for key, value := range p.settings.Services {
-		service := ownerOf(key)
-		if env[service] == nil {
-			env[service] = map[string]string{}
+		for _, service := range ownersOf(key) {
+			if env[service] == nil {
+				env[service] = map[string]string{}
+			}
+			env[service][settings.EnvName(key)] = value
+			changed[service] = true
 		}
-		env[service][settings.EnvName(key)] = value
-		changed[service] = true
 	}
 	for service, vars := range p.Variant.Env {
 		if env[service] == nil {
@@ -522,16 +543,13 @@ func (r *Runner) images(ctx context.Context, v Variant) error {
 	return nil
 }
 
-// seedArgs are the arguments of lab seed for the run.
-func (p *plan) seedArgs() []string {
-	args := []string{
-		"seed", "--scenario", p.Scenario, "--campaigns", strconv.Itoa(p.settings.Keys.Seed.Campaigns),
-		"--seed", strconv.FormatUint(p.seed, 10),
-	}
-	for _, set := range p.sets {
-		args = append(args, "--set", set)
-	}
-	return args
+// seed imports the campaigns of the run and waits until they are in Kafka.
+func (s *session) seed(ctx context.Context) (seed.Result, error) {
+	p := &s.plan
+	return seed.Run(ctx, seed.Options{
+		ConfigDir: s.ConfigDir, Profile: s.Profile, Environ: s.Environ, Profiles: -1,
+		Campaigns: p.settings.Keys.Seed.Campaigns, Scenario: p.Scenario, Sets: p.sets, Seed: p.seed,
+	}, s.API, s.Now, s.Log)
 }
 
 func (p *plan) market() (*market.Model, error) {

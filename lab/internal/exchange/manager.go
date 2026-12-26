@@ -46,6 +46,9 @@ func (m *Manager) Start(req Request) error {
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	r, done := &run{cfg: &m.cfg, plan: p, state: StatePreparing}, make(chan struct{})
+	if c := p.settings.Scenario.Control; c != nil && c.Pause.Campaigns > 0 {
+		r.bids = &bidLog{byCampaign: map[uint32][]BidAt{}}
+	}
 	m.run, m.cancel, m.done = r, cancel, done
 	go func() {
 		defer close(done)
