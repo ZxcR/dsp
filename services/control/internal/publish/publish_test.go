@@ -477,16 +477,32 @@ func TestLateCheckOfTheLockDoesNotWrite(t *testing.T) {
 	s := newStand(t)
 	log := follow(t, s.from)
 	way := newProxy(t)
+	var arm atomic.Bool
 	first := s.publisher(s.lockThrough(way), func(o *publish.Options) {
 		o.Heartbeat = time.Hour
 		o.Timing.Retry = time.Minute
+		// No check while a write runs: a late write that is slow would be
+		// cancelled by it, and the old order would pass.
+		o.Timing.Check = time.Minute
+		o.BeforeCheck = func() {
+			if arm.CompareAndSwap(true, false) {
+				way.delay.Store(int64(3 * time.Second)) // above Send and Fence, below Query
+			}
+		}
 	})
 	c := s.live(s.campaign(s.advertiser()))
+	// The first heartbeat follows the publication at once and has a check of
+	// its own: only after it is the next check that of the pause.
 	wait(t, "watermark", func() bool { return first.watermark() == s.lastID() })
+	wait(t, "the heartbeat", func() bool { return len(log.heartbeats()) == partitions })
 
-	way.delay.Store(int64(3 * time.Second)) // above Send and Fence, below Query
+	arm.Store(true)
 	changed := s.post(c, "pause")
-	<-way.held
+	select {
+	case <-way.held:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no check of the lock before the write")
+	}
 	s.killLock()
 	second := s.publisher()
 	latest := s.post(changed, "resume")
