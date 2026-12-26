@@ -446,6 +446,7 @@ func (p *Publisher) send(ctx context.Context, s *session, write func(context.Con
 	if err := p.ping(ctx, s.conn); err != nil {
 		return lost("check the lock", err)
 	}
+	leading := ctx
 	ctx, cancel := context.WithTimeout(ctx, p.Timing.Send)
 	defer cancel()
 	if p.BeforeSend != nil {
@@ -484,7 +485,7 @@ func (p *Publisher) send(ctx context.Context, s *session, write func(context.Con
 			return err
 		case <-tick.C:
 			if gone == nil {
-				if gone = p.ping(context.WithoutCancel(ctx), s.conn); gone != nil {
+				if gone = p.ping(leading, s.conn); gone != nil {
 					cancel()
 				}
 			}

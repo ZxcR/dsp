@@ -30,7 +30,7 @@ import (
 func importing(t *testing.T, pool *pgxpool.Pool, batch int) dspv1.ControlAdminClient {
 	t.Helper()
 	server, err := importer.New(importer.Options{
-		Pool: pool, ExchangeIDs: []uint32{1}, Currency: "RUB", Batch: batch,
+		Pool: pool, ExchangeIDs: []uint32{1}, Currency: "RUB", Batch: batch, MaxTargetingBytes: 65536,
 		Errors: obs.NewThrottle(slog.New(slog.DiscardHandler)),
 	})
 	if err != nil {
@@ -250,8 +250,13 @@ func TestImportRefuses(t *testing.T) {
 		"other zone":    {invalid, "timezone", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Timezone = "UTC" })}},
 		"two zones of a new one": {invalid, "timezone", []*dspv1.Campaign{imported(3, 5),
 			with(func(c *dspv1.Campaign) { c.Id, c.AdvertiserId, c.Timezone, c.Creatives = 4, 5, "UTC", nil })}},
-		"exchange":      {invalid, "exchange", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Targeting.ExchangeIds = []uint32{9} })}},
-		"segment":       {invalid, "segment", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Targeting.SegmentsAny = []uint32{9} })}},
+		"exchange": {invalid, "exchange", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Targeting.ExchangeIds = []uint32{9} })}},
+		"segment":  {invalid, "segment", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Targeting.SegmentsAny = []uint32{9} })}},
+		"huge targeting": {invalid, "targeting", []*dspv1.Campaign{with(func(c *dspv1.Campaign) {
+			for i := range 4000 {
+				c.Targeting.DomainsDeny = append(c.Targeting.DomainsDeny, fmt.Sprintf("site%06d.example", i))
+			}
+		})}},
 		"creative":      {invalid, "image_url", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Creatives[0].ImageUrl = "http://x" })}},
 		"creative id":   {invalid, "creative id", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Creatives[0].Id = 0 })}},
 		"101 creatives": {invalid, "creatives", []*dspv1.Campaign{with(func(c *dspv1.Campaign) { c.Creatives = many(101) })}},

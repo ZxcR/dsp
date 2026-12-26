@@ -3,6 +3,9 @@ package publish_test
 import (
 	"context"
 	"encoding/json/v2"
+	"io"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -95,5 +98,111 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 	}
 	if strings.Contains(out.String(), dbPassword) {
 		t.Error("a secret in the log")
+	}
+}
+
+// SIGTERM with an import and a slow upload in work: both are cut after one
+// drain_s, not one after the other, and the committed batch of the import
+// stays. It takes the 11 s of the drain.
+func TestProgramStopsImportsAndRequestsAtOnce(t *testing.T) {
+	const drain = 11 * time.Second // the least the program takes
+	s := newStand(t)
+	f := newFiles(t)
+	out := &logs{}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- obs.RunWith(ctx, "control", []string{
+			"DSP_CONFIG_DIR=../../../../configs", "DSP_PROFILE=laptop",
+			"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_GRPC_ADDR=127.0.0.1:0",
+			"DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0", "DSP_CONTROL_DRAIN_S=11", "DSP_CONTROL_IMPORT_BATCH=2",
+			"DSP_CONTROL_ADMIN_KEY=" + adminKey, "DSP_FILES_DIR=" + f.dir, "DSP_KAFKA_BROKERS=" + brokers,
+			"DSP_POSTGRES_ADDR=" + s.cfg.Addr, "DSP_POSTGRES_USER=" + s.cfg.User,
+			"DSP_POSTGRES_DATABASE=" + s.cfg.Database, "DSP_POSTGRES_PASSWORD=" + dbPassword,
+		}, out, service.Work(time.Now))
+	}()
+	defer stop()
+	logged := func(message, field string) (value string) {
+		wait(t, message, func() bool {
+			for line := range strings.Lines(out.String()) {
+				var v map[string]any
+				if json.Unmarshal([]byte(line), &v) == nil && v["msg"] == message {
+					value, _ = v[field].(string)
+					return true
+				}
+			}
+			return false
+		})
+		return value
+	}
+	conn, err := grpc.NewClient(logged("listening for imports", "grpc_addr"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	stream, err := dspv1.NewControlAdminClient(conn).ImportCampaigns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range uint32(3) { // one batch of two, one campaign waiting for the next
+		if err := stream.Send(imported(id+1, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait(t, "the first batch", func() bool { return s.count("SELECT count(*) FROM campaign") == 2 })
+
+	// An upload that keeps coming, so that only the end of the drain stops it.
+	logged("the key of the administrator is in force", "msg")
+	body, writer := io.Pipe()
+	req, err := http.NewRequestWithContext(t.Context(), "POST",
+		"http://"+logged("listening", "http_addr")+"/v1/segments/upload", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+adminKey)
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		res, err := (&http.Client{Transport: transport}).Do(req)
+		if err == nil {
+			_ = res.Body.Close()
+		}
+		_ = body.Close()
+	})
+	wg.Go(func() {
+		for {
+			if _, err := io.WriteString(writer, strings.Repeat("a", 32)+",1\n"); err != nil {
+				return
+			}
+			sleep(500 * time.Millisecond)
+		}
+	})
+	defer wg.Wait()
+	defer func() { _ = body.Close() }()
+	wait(t, "the upload in work", func() bool {
+		entries, _ := os.ReadDir(f.dir + "/uploads/segments")
+		return len(entries) == 1
+	})
+
+	begin := time.Now()
+	stop()
+	select {
+	case err := <-done:
+		if took := time.Since(begin); took < drain || took > drain+5*time.Second {
+			t.Errorf("the stop took %v of %v", took, drain)
+		}
+		if err == nil || !strings.Contains(err.Error(), "grpc") || !strings.Contains(err.Error(), "http") {
+			t.Errorf("got %v", err)
+		}
+	case <-time.After(3 * drain):
+		t.Fatal("the program did not stop")
+	}
+	if _, err := stream.CloseAndRecv(); err == nil {
+		t.Error("the import was answered")
+	}
+	if n := s.count("SELECT count(*) FROM campaign"); n != 2 {
+		t.Errorf("%d campaigns, want the two of the committed batch", n)
 	}
 }

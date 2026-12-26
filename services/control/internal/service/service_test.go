@@ -11,6 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/config"
 )
 
@@ -60,7 +64,7 @@ func TestServeCutsWhatIsTooSlow(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, slog.New(slog.DiscardHandler), server, listener, 50*time.Millisecond)
+		done <- serve(ctx, slog.New(slog.DiscardHandler), server, listener, idleImports(t), 50*time.Millisecond)
 	}()
 	transport := &http.Transport{}
 	defer transport.CloseIdleConnections()
@@ -80,5 +84,119 @@ func TestServeCutsWhatIsTooSlow(t *testing.T) {
 	}
 	if err := <-answered; err == nil {
 		t.Error("the request was answered")
+	}
+}
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func idleImports(t *testing.T) *imports {
+	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t))
+}
+
+// endless is an import that takes messages until it is cut.
+type endless struct {
+	dspv1.UnimplementedControlAdminServer
+	took chan struct{}
+}
+
+func (e endless) ImportCampaigns(s grpc.ClientStreamingServer[dspv1.Campaign, dspv1.ImportSummary]) error {
+	if _, err := s.Recv(); err != nil {
+		return err
+	}
+	close(e.took)
+	_, err := s.Recv()
+	return err
+}
+
+// An import in work and a slow request share the time of the stop: it does not
+// take one after the other.
+func TestStopOfBothServersAtOnce(t *testing.T) {
+	const grace = 2 * time.Second
+	listener, importListener := listen(t), listen(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	server := newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	}), nil)
+	admin := endless{took: make(chan struct{})}
+	imported := startImports(admin, importListener)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, slog.New(slog.DiscardHandler), server, listener, imported, grace)
+	}()
+
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	answered := make(chan error, 1)
+	go func() {
+		res, err := (&http.Client{Transport: transport}).Get("http://" + listener.Addr().String())
+		if err == nil {
+			_ = res.Body.Close()
+		}
+		answered <- err
+	}()
+	conn, err := grpc.NewClient(importListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	stream, err := dspv1.NewControlAdminClient(conn).ImportCampaigns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&dspv1.Campaign{Id: 1}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	<-admin.took
+
+	begin := time.Now()
+	cancel()
+	err = <-done
+	if took := time.Since(begin); took < grace || took > grace*3/2 {
+		t.Errorf("the stop took %v of %v", took, grace)
+	}
+	if !errors.Is(err, errCut) || !strings.Contains(err.Error(), "http") || !strings.Contains(err.Error(), "grpc") {
+		t.Errorf("got %v", err)
+	}
+	if _, err := stream.CloseAndRecv(); err == nil {
+		t.Error("the import was answered")
+	}
+	if err := <-answered; err == nil {
+		t.Error("the request was answered")
+	}
+}
+
+// A server of imports that fails ends the program, as the one of the API does.
+func TestServeEndsWhenTheGRPCServerFails(t *testing.T) {
+	listener, importListener := listen(t), listen(t)
+	server := newServer(http.NotFoundHandler(), nil)
+	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener)
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(t.Context(), slog.New(slog.DiscardHandler), server, listener, imported, time.Second)
+	}()
+	if err := importListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.HasPrefix(err.Error(), "grpc server: ") {
+			t.Errorf("got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the program goes on")
+	}
+	if _, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String()); err == nil {
+		t.Error("the API still listens")
 	}
 }

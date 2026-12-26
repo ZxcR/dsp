@@ -448,3 +448,22 @@ FROM generate_series(1, $1::int) AS i`, records)
 		}
 	}
 }
+
+// A stop does not wait for a write that a silent Kafka holds.
+func TestStopWithAWriteInWork(t *testing.T) {
+	s := newStand(t)
+	log := follow(t, s.from)
+	p := s.publisher(func(o *publish.Options) {
+		o.Timing.Send, o.Timing.Fence = 10*time.Second, 11*time.Second
+		o.Heartbeat = time.Hour // one heartbeat: the write in work is the change
+	})
+	wait(t, "the heartbeat", func() bool { return len(log.heartbeats()) == partitions })
+	pauseKafka(t)
+	s.campaign(s.advertiser())
+	wait(t, "the write in work", func() bool { return p.gauge("control_outbox_oldest_unpublished_seconds") > 0.5 })
+	start := time.Now()
+	p.stop()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("stopped after %v", took)
+	}
+}

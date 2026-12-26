@@ -40,7 +40,11 @@ type Options struct {
 	ExchangeIDs []uint32 // of configs/exchanges.yaml
 	Currency    string   // of an advertiser the import creates
 	Batch       int      // control.import_batch
-	Errors      *obs.Throttle
+	// MaxTargetingBytes bounds the targeting of a campaign as JSON, as the limit
+	// of a body does in the API (control.max_body_bytes): it keeps the message
+	// of a campaign below what Kafka takes.
+	MaxTargetingBytes int64
+	Errors            *obs.Throttle
 }
 
 // Server is the service ControlAdmin.
@@ -51,7 +55,7 @@ type Server struct {
 
 // New checks the options.
 func New(o Options) (*Server, error) {
-	if o.Pool == nil || o.Errors == nil || o.Batch < 1 || o.Currency == "" {
+	if o.Pool == nil || o.Errors == nil || o.Batch < 1 || o.Currency == "" || o.MaxTargetingBytes < 1 {
 		return nil, errors.New("importer: an option is not set")
 	}
 	return &Server{Options: o}, nil
@@ -210,6 +214,14 @@ func (s *Server) parse(m *dspv1.Campaign, known seen) (e entry, err error) {
 	f.Normalize()
 	if err := f.Validate(s.ExchangeIDs); err != nil {
 		return e, err
+	}
+
+	targeting, err := json.Marshal(&f.Targeting)
+	if err != nil {
+		return e, errors.New("targeting: cannot be written as JSON")
+	}
+	if int64(len(targeting)) > s.MaxTargetingBytes {
+		return e, fmt.Errorf("targeting: want at most %d bytes as JSON", s.MaxTargetingBytes)
 	}
 
 	if len(m.GetCreatives()) > catalog.MaxCreatives {

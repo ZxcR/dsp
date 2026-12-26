@@ -20,7 +20,6 @@ import (
 	"google.golang.org/grpc"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
-
 	"dsp-lab/platform/bizclock"
 	"dsp-lab/platform/blob"
 	"dsp-lab/platform/config"
@@ -44,6 +43,8 @@ const (
 	minAdminKey = 32
 	// snapshotRetry is the pause after a snapshot that failed.
 	snapshotRetry = 5 * time.Second
+	// poolCloseTimeout bounds the end of a stop.
+	poolCloseTimeout = 2 * time.Second
 )
 
 var errCut = errors.New("requests in work were cut: they did not finish in time")
@@ -89,7 +90,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool(pool, app.Log)
 
 	var files blob.Store
 	var snapshots snapshot.Store // nil without files
@@ -128,11 +129,10 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	}
 	app.Log.Info("listening", "http_addr", listener.Addr().String())
 
-	stopImport, err := serveImport(ctx, app, pool, exchanges)
+	imported, err := serveImport(ctx, app, pool, exchanges)
 	if err != nil {
 		return errors.Join(err, listener.Close())
 	}
-	defer stopImport()
 
 	// The database may be down: the program stays up and answers 503.
 	keyCtx, stopKey := context.WithCancel(ctx)
@@ -157,13 +157,19 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	}
 
 	app.SetReady(true)
-	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, time.Duration(cfg.Control.DrainS)*time.Second)
+	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, imported,
+		time.Duration(cfg.Control.DrainS)*time.Second)
+}
+
+// imports is the running server of ControlAdmin.
+type imports struct {
+	grpc   *grpc.Server
+	served chan error // what Serve returned
 }
 
 // serveImport serves ControlAdmin on an address of its own: it has no keys and
-// is not for the public. The returned function stops it: the imports in work
-// have the time of the drain.
-func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchanges []config.Exchange) (func(), error) {
+// is not for the public.
+func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchanges []config.Exchange) (*imports, error) {
 	cfg := app.Config.Control
 	// All enabled exchanges trade in the currency of an advertiser (decision
 	// 018, 5): any of them names it.
@@ -178,7 +184,8 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 		ids[i] = uint32(e.ID)
 	}
 	server, err := importer.New(importer.Options{
-		Pool: pool, ExchangeIDs: ids, Currency: currency, Batch: cfg.ImportBatch, Errors: app.Errors,
+		Pool: pool, ExchangeIDs: ids, Currency: currency, Batch: cfg.ImportBatch,
+		MaxTargetingBytes: cfg.MaxBodyBytes, Errors: app.Errors,
 	})
 	if err != nil {
 		return nil, err
@@ -188,18 +195,41 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 		return nil, fmt.Errorf("cannot listen on control.grpc_addr: %w", listenReason(err))
 	}
 	app.Log.Info("listening for imports", "grpc_addr", listener.Addr().String())
-	g := grpc.NewServer()
-	dspv1.RegisterControlAdminServer(g, server)
-	served := make(chan error, 1)
-	go func() { served <- g.Serve(listener) }()
-	return func() {
-		cut := time.AfterFunc(time.Duration(cfg.DrainS)*time.Second, g.Stop)
-		g.GracefulStop()
-		cut.Stop()
-		if err := <-served; err != nil {
-			app.Log.Error("grpc server", "error", err.Error())
-		}
-	}, nil
+	return startImports(server, listener), nil
+}
+
+func startImports(server dspv1.ControlAdminServer, listener net.Listener) *imports {
+	// Stop returns only after the handlers: none of them outlives the pool.
+	i := &imports{grpc: grpc.NewServer(grpc.WaitForHandlers(true)), served: make(chan error, 1)}
+	dspv1.RegisterControlAdminServer(i.grpc, server)
+	go func() { i.served <- i.grpc.Serve(listener) }()
+	return i
+}
+
+// stop lets the imports in work finish until ctx is done, then cuts them: the
+// batches they have committed stay, the one in work is rolled back.
+func (i *imports) stop(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		i.grpc.GracefulStop()
+	}()
+	var failed error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		i.grpc.Stop()
+		<-done
+		failed = errCut
+	}
+	// Stopped before Serve began is not a failure.
+	if err := <-i.served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		failed = errors.Join(failed, err)
+	}
+	if failed != nil {
+		return fmt.Errorf("stop the grpc server: %w", failed)
+	}
+	return nil
 }
 
 // newPublisher is nil without Kafka: the API works, the changes wait in outbox
@@ -286,22 +316,34 @@ func (e serverErrors) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// serve answers on listener until ctx is canceled, then lets the requests in
-// work finish and after grace cuts them, which is an error.
-func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listener net.Listener,
+// serve answers on listener until ctx is canceled, then lets the requests and
+// the imports in work finish and after grace cuts them, which is an error. The
+// two servers stop at once and share the grace. A server that fails before
+// that ends the other one, and the program with it.
+func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listener net.Listener, imported *imports,
 	grace time.Duration,
 ) error {
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	select {
 	case err := <-served:
-		return errors.Join(fmt.Errorf("http server: %w", err), server.Close())
+		imported.grpc.Stop()
+		return errors.Join(fmt.Errorf("http server: %w", err), <-imported.served, server.Close())
+	case err := <-imported.served:
+		imported.grpc.Stop() // the connections it has taken
+		closed := server.Close()
+		if httpErr := <-served; !errors.Is(httpErr, http.ErrServerClosed) {
+			closed = errors.Join(closed, fmt.Errorf("http server: %w", httpErr))
+		}
+		return errors.Join(fmt.Errorf("grpc server: %w", err), closed)
 	case <-ctx.Done():
 	}
 	logger.Info("draining")
 	// ctx is canceled: the shutdown needs a context of its own.
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
 	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- imported.stop(shutdownCtx) }()
 	var failed error
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -312,7 +354,23 @@ func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listen
 	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		failed = errors.Join(failed, fmt.Errorf("http server: %w", err))
 	}
-	return failed
+	return errors.Join(failed, <-stopped)
+}
+
+// closePool waits for the pool no longer than poolCloseTimeout: with a database
+// that hangs, pgx gives each connection 15 s to say goodbye, and the program is
+// about to exit anyway.
+func closePool(pool *pgxpool.Pool, logger *slog.Logger) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(poolCloseTimeout):
+		logger.Warn("the connections to the database did not close in time")
+	}
 }
 
 // listenError drops the address, which the error of the net package quotes: a
