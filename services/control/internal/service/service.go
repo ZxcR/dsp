@@ -139,7 +139,10 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 		return errors.Join(err, listener.Close())
 	}
 
-	// The database may be down: the program stays up and answers 503.
+	// The database may be down: the program stays up and answers 503. It is
+	// ready once the key is set, and stays so: a database that stops later is
+	// the failure of a neighbour, which must not get the program restarted or
+	// taken away (docs/decisions/022).
 	keyCtx, stopKey := context.WithCancel(ctx)
 	set := make(chan struct{})
 	go func() {
@@ -161,7 +164,6 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 		}()
 	}
 
-	app.SetReady(true)
 	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, imported,
 		time.Duration(cfg.Control.DrainS)*time.Second)
 }
@@ -300,6 +302,7 @@ func setAdmin(ctx context.Context, pool *pgxpool.Pool, key string, app *obs.App,
 		cancel()
 		if err == nil {
 			ready.Store(true)
+			app.SetReady(true)
 			app.Log.Info("the key of the administrator is in force")
 			return
 		}

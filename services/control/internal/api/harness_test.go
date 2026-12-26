@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -67,8 +68,8 @@ type stand struct {
 	metrics  *prometheus.Registry
 }
 
-// database creates an empty migrated database.
-func database(t *testing.T) config.Postgres {
+// needDatabase skips the test with -short and fails it without Docker.
+func needDatabase(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("needs Docker; skipped by -short")
@@ -76,6 +77,22 @@ func database(t *testing.T) config.Postgres {
 	if containerErr != nil {
 		t.Fatalf("this test needs a working Docker to start PostgreSQL (use -short to skip): %v", containerErr)
 	}
+}
+
+// database creates an empty migrated database.
+func database(t *testing.T) config.Postgres {
+	t.Helper()
+	needDatabase(t)
+	cfg := emptyDatabase(t)
+	if err := pgmigrate.Run(t.Context(), cfg, dbPassword, migrations.Files, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// emptyDatabase is a database without the migrations.
+func emptyDatabase(t *testing.T) config.Postgres {
+	t.Helper()
 	cfg := config.Postgres{Addr: serverAddr, User: "postgres", Database: "postgres"}
 	pool, err := db.Open(t.Context(), cfg, dbPassword)
 	if err != nil {
@@ -86,10 +103,34 @@ func database(t *testing.T) config.Postgres {
 	if _, err := pool.Exec(t.Context(), "CREATE DATABASE "+cfg.Database); err != nil {
 		t.Fatal(err)
 	}
-	if err := pgmigrate.Run(t.Context(), cfg, dbPassword, migrations.Files, slog.New(slog.DiscardHandler)); err != nil {
+	return cfg
+}
+
+// allowing returns a switch of the database of cfg: off, it refuses new
+// connections and the ones it has are ended.
+func allowing(t *testing.T, cfg config.Postgres) func(bool) {
+	t.Helper()
+	server := cfg
+	server.Database = "postgres"
+	root, err := db.Open(t.Context(), server, dbPassword)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return cfg
+	t.Cleanup(root.Close)
+	return func(on bool) {
+		t.Helper()
+		if _, err := root.Exec(t.Context(),
+			"ALTER DATABASE "+cfg.Database+" ALLOW_CONNECTIONS "+strconv.FormatBool(on)); err != nil {
+			t.Fatal(err)
+		}
+		if on {
+			return
+		}
+		if _, err := root.Exec(t.Context(),
+			"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1", cfg.Database); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 type option func(*api.Options)

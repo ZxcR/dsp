@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,9 +17,11 @@ import (
 	"time"
 
 	"dsp-lab/platform/config"
+	"dsp-lab/platform/migrate/pgmigrate"
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/control/internal/keys"
 	"dsp-lab/services/control/internal/service"
+	"dsp-lab/services/control/migrations"
 )
 
 // upload is a request whose body the test writes.
@@ -147,7 +150,8 @@ func client(t *testing.T) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-// Without its database the program lives, is healthy and answers 503.
+// Without its database the program lives, is healthy, is not ready and answers
+// 503.
 func TestDatabaseDown(t *testing.T) {
 	down := config.Postgres{Addr: "127.0.0.1:1", User: "u", Database: "d"}
 	p := startProgram(t, environment(down, t.TempDir(), adminKey))
@@ -156,12 +160,57 @@ func TestDatabaseDown(t *testing.T) {
 	if got := status(t, c, p.admin+"/healthz", ""); got != 200 {
 		t.Errorf("/healthz %d", got)
 	}
+	if got := status(t, c, p.admin+"/readyz", ""); got != 503 {
+		t.Errorf("/readyz %d", got)
+	}
 	if got := status(t, c, p.api+"/v1/campaigns", adminKey); got != 503 {
 		t.Errorf("API %d", got)
 	}
 	if strings.Contains(p.logs.String(), adminKey) || strings.Contains(p.logs.String(), dbPassword) {
 		t.Error("a secret in the log")
 	}
+}
+
+// The program is ready once the key of the administrator is in its database: a
+// database without migrations does not take it.
+func TestReadyAfterTheMigrations(t *testing.T) {
+	needDatabase(t)
+	cfg := emptyDatabase(t)
+	p := startProgram(t, environment(cfg, t.TempDir(), adminKey))
+	c := client(t)
+	wait(t, "attempt to set the key", func() bool {
+		return strings.Contains(p.logs.String(), "cannot set the key of the administrator")
+	})
+	if got := status(t, c, p.admin+"/readyz", ""); got != 503 {
+		t.Errorf("/readyz before the migrations: %d", got)
+	}
+	if err := pgmigrate.Run(t.Context(), cfg, dbPassword, migrations.Files, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "readiness", func() bool { return status(t, c, p.admin+"/readyz", "") == 200 })
+	if got := status(t, c, p.api+"/v1/campaigns", adminKey); got != 200 {
+		t.Errorf("API %d", got)
+	}
+}
+
+// A database that stops after the start is a failure of a neighbour (TZ 3.2,
+// 7): the program stays ready, so that nothing restarts it or takes it away, and
+// answers 503 request by request until the database is back.
+func TestStaysReadyWithoutItsDatabase(t *testing.T) {
+	s := newStand(t)
+	p := startProgram(t, environment(s.cfg, t.TempDir(), adminKey))
+	c := client(t)
+	wait(t, "readiness", func() bool { return status(t, c, p.admin+"/readyz", "") == 200 })
+	allow := allowing(t, s.cfg)
+	allow(false)
+	wait(t, "503 of the API", func() bool { return status(t, c, p.api+"/v1/campaigns", adminKey) == 503 })
+	for _, path := range []string{"/readyz", "/healthz"} {
+		if got := status(t, c, p.admin+path, ""); got != 200 {
+			t.Errorf("%s without the database: %d", path, got)
+		}
+	}
+	allow(true)
+	wait(t, "the database again", func() bool { return status(t, c, p.api+"/v1/campaigns", adminKey) == 200 })
 }
 
 // A new key of the administrator revokes the earlier one, an absent one leaves
