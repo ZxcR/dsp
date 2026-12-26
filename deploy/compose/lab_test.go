@@ -13,7 +13,9 @@ import (
 type stand struct {
 	images   map[string]string // by the service; no container without one
 	snapshot string            // bidder_snapshot_version
-	loaded   bool              // the second answer of the bidder has one
+	known    string            // bidder_campaigns, "50000" by default
+	loaded   bool              // the second answer of the bidder has both
+	secrets  string            // the file of secrets; none if "-"
 	code     int               // of lab
 	env      []string
 	version  string // of the tree, "v1" by default
@@ -21,9 +23,14 @@ type stand struct {
 	running  string // what docker inspect tells of the running containers
 }
 
+// A made-up key of the administrator: it must reach lab by its environment and
+// appear nowhere else.
+const madeUpKey = "made-up-key-of-the-administrator-0123456789"
+
 // lab runs lab.sh in a copy of its folder with a docker, curl, go and lab that
 // only answer and remember. It returns the output, the arguments and variables
-// lab got ("" if it did not run) and the exit code.
+// lab got ("" if it did not run) and the exit code. The key must be in no
+// argument of a program and not in the output.
 func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	t.Helper()
 	root := t.TempDir()
@@ -38,21 +45,30 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	curl := "#!/bin/sh\necho 'bidder_snapshot_version " + s.snapshot + "'"
+	answer := func(version, campaigns string) string {
+		return "printf '%s\\n' 'bidder_snapshot_version " + version + "' 'bidder_campaigns " + campaigns + "'"
+	}
+	curl := "#!/bin/sh\n" + answer(s.snapshot, cmp.Or(s.known, "50000"))
 	if s.loaded {
-		curl = "#!/bin/sh\nif [ -e " + root + "/asked ]; then echo 'bidder_snapshot_version 5'; " +
-			"else : >" + root + "/asked; echo 'bidder_snapshot_version 0'; fi"
+		curl = "#!/bin/sh\nif [ -e " + root + "/asked ]; then " + answer("5", "7") + "; " +
+			"else : >" + root + "/asked; " + answer("5", "0") + "; fi"
 	}
 	// Only a call that goes past a proxy of the shell is answered.
 	curl = strings.Replace(curl, "\n", "\ncase \"$*\" in *\"--noproxy * \"*) ;; *) exit 7 ;; esac\n", 1)
-	dc := "case \"$*\" in\nconfig) cat " + root + "/config ;;\n\"ps -q\") echo all ;;\n"
-	docker := "case \"$3\" in *HostConfig*) cat " + root + "/running; exit ;; esac\ncase \"$4\" in\n"
+	calls := root + "/calls"
+	record := "echo \"$0 $*\" >>" + calls + "\n"
+	curl = strings.Replace(curl, "\n", "\n"+record, 1)
+	dc := record + "case \"$*\" in\nconfig) cat " + root + "/config ;;\n\"ps -q\") echo all ;;\n"
+	docker := record + "case \"$3\" in *HostConfig*) cat " + root + "/running; exit ;; esac\ncase \"$4\" in\n"
 	for name, image := range s.images {
 		dc += "*\"ps -q " + name + "\") echo " + name + "-id ;;\n"
 		docker += name + "-id) echo " + image + " ;;\n"
 	}
 	program := "#!/bin/sh\n{ echo \"args: $*\"; echo \"exchange: ${DSP_LAB_EXCHANGE_URL-}\"; " +
-		"echo \"bidder: ${DSP_LAB_BIDDER_ADMIN_URL-}\"; } >" + root + "/ran\nexit " + string(rune('0'+s.code))
+		"echo \"bidder: ${DSP_LAB_BIDDER_ADMIN_URL-}\"; " +
+		"echo \"grpc: ${DSP_LAB_CONTROL_GRPC-}\"; echo \"api: ${DSP_LAB_CONTROL_URL-}\"; " +
+		"echo \"admin: ${DSP_LAB_CONTROL_ADMIN_URL-}\"; echo \"key: ${DSP_LAB_CONTROL_KEY-}\"; } >" +
+		root + "/ran\nexit " + string(rune('0'+s.code))
 	for path, text := range map[string]string{
 		filepath.Join(here, "lab.sh"):     string(script),
 		filepath.Join(here, "version.sh"): "#!/bin/sh\necho " + cmp.Or(s.version, "v1"),
@@ -63,15 +79,23 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 		filepath.Join(bin, "curl"):        curl,
 		filepath.Join(bin, "sleep"):       "#!/bin/sh",
 		// "go build -o bin/lab ./lab"
-		filepath.Join(bin, "go"):      "#!/bin/sh\ncp " + filepath.Join(bin, "program") + " \"$3\"",
+		filepath.Join(bin, "go"): "#!/bin/sh\n" + record + "[ -z \"${DSP_LAB_CONTROL_KEY-}\" ] || " +
+			"echo 'the builder has the key' >>" + calls + "\ncp " + filepath.Join(bin, "program") + " \"$3\"",
 		filepath.Join(bin, "program"): program,
 	} {
 		if err := os.WriteFile(path, []byte(text+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	secrets := filepath.Join(root, "secrets")
+	if s.secrets != "-" {
+		text := cmp.Or(s.secrets, "OTHER=1\nCONTROL_ADMIN_KEY="+madeUpKey+"\n")
+		if err := os.WriteFile(secrets, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cmd := exec.Command("sh", filepath.Join(here, "lab.sh"), command)
-	cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+	cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "ENV_FILE=" + secrets}
 	cmd.Env = append(cmd.Env, s.env...)
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
@@ -83,6 +107,18 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	got, err := os.ReadFile(filepath.Join(root, "ran"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+	made, err := os.ReadFile(filepath.Join(root, "calls"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	args, _, _ := strings.Cut(string(got), "\n")
+	for where, text := range map[string]string{
+		"the output": string(output), "the arguments of a program": string(made), "the arguments of lab": args,
+	} {
+		if strings.Contains(text, madeUpKey) || strings.Contains(text, "has the key") {
+			t.Errorf("the key is in %s:\n%s", where, text)
+		}
 	}
 	return string(output), string(got), code
 }
@@ -112,7 +148,10 @@ PATH=/bin
 
 func upStand(env ...string) stand {
 	return stand{
-		images: map[string]string{"bidder": "dsp-bidder:v1", "lab": "dsp-lab:v1"}, snapshot: "17", env: env,
+		images: map[string]string{
+			"bidder": "dsp-bidder:v1", "control": "dsp-control:v1", "lab": "dsp-lab:v1",
+		},
+		snapshot: "1.798e+12", env: env,
 		config: config, running: running,
 	}
 }
@@ -155,7 +194,9 @@ func TestLabSettings(t *testing.T) {
 func TestLabDirtyTree(t *testing.T) {
 	s := upStand("S=smoke")
 	s.version = "v1-dirty"
-	s.images = map[string]string{"bidder": "dsp-bidder:v1-dirty", "lab": "dsp-lab:v1-dirty"}
+	s.images = map[string]string{
+		"bidder": "dsp-bidder:v1-dirty", "control": "dsp-control:v1-dirty", "lab": "dsp-lab:v1-dirty",
+	}
 	out, ran, code := lab(t, "run", s)
 	if code != 0 || ran == "" || !strings.Contains(out, "WARNING: the tree has uncommitted changes") {
 		t.Errorf("a changed tree: code %d: %s", code, out)
@@ -207,10 +248,20 @@ func TestLabStand(t *testing.T) {
 			func(s *stand) { s.images["bidder"] = "dsp-bidder:v0" },
 			"bidder runs dsp-bidder:v0, and the tree is v1: first make up, or make deploy SVC=bidder",
 		},
-		"old lab": {func(s *stand) { s.images["lab"] = "dsp-lab:v1-dirty" }, "make deploy SVC=lab"},
+		"old lab":    {func(s *stand) { s.images["lab"] = "dsp-lab:v1-dirty" }, "make deploy SVC=lab"},
+		"no control": {func(s *stand) { delete(s.images, "control") }, "control does not run"},
+		"old control": {
+			func(s *stand) { s.images["control"] = "dsp-control:v0" },
+			"control runs dsp-control:v0, and the tree is v1: first make up, or make deploy SVC=control",
+		},
 		"no snapshot": {
 			func(s *stand) { s.snapshot, s.env = "0", append(s.env, "SNAPSHOT_WAIT=3") },
-			"no snapshot of campaigns: first make seed",
+			"the bidder has no snapshot: first make seed",
+		},
+		// A new stand: control writes an empty snapshot before the seed.
+		"an empty snapshot": {
+			func(s *stand) { s.known, s.env = "0", append(s.env, "SNAPSHOT_WAIT=3") },
+			"the bidder has no campaigns: first make seed",
 		},
 	} {
 		s := upStand("S=smoke")
@@ -220,7 +271,7 @@ func TestLabStand(t *testing.T) {
 			t.Errorf("%s: code %d, ran %q: %s", name, code, ran, out)
 		}
 	}
-	// The bidder loads a new snapshot a few seconds after "make seed".
+	// The bidder knows the campaigns a few seconds after "make seed".
 	just := upStand("S=smoke")
 	just.loaded = true
 	if out, ran, code := lab(t, "run", just); code != 0 || ran == "" {
@@ -230,6 +281,75 @@ func TestLabStand(t *testing.T) {
 	s.code = 3
 	if out, ran, code := lab(t, "run", s); code != 3 || ran == "" {
 		t.Errorf("exit code of lab: %d: %s", code, out)
+	}
+}
+
+// lab on the computer is told where control is and gets its key, from the file
+// of secrets or from the shell; "make seed" needs no scenario, no image of the
+// tree and no snapshot in the bidder.
+func TestLabControl(t *testing.T) {
+	const defaults = "grpc: 127.0.0.1:18081\napi: http://127.0.0.1:18080\nadmin: http://127.0.0.1:19092\n" +
+		"key: " + madeUpKey + "\n"
+	seed := upStand()
+	seed.images, seed.snapshot = map[string]string{"control": "dsp-control:old"}, "0"
+	out, ran, code := lab(t, "seed", seed)
+	if code != 0 || !strings.HasPrefix(ran, "args: seed\n") || !strings.HasSuffix(ran, defaults) {
+		t.Errorf("seed: code %d, ran %q: %s", code, ran, out)
+	}
+	for _, command := range []string{"run", "ab"} {
+		if out, ran, code := lab(t, command, upStand("S=smoke")); code != 0 || !strings.HasSuffix(ran, defaults) {
+			t.Errorf("%s: code %d, ran %q: %s", command, code, ran, out)
+		}
+	}
+	seed.code = 4
+	if _, ran, code := lab(t, "seed", seed); code != 4 || ran == "" {
+		t.Errorf("exit code of lab seed: %d", code)
+	}
+
+	ports := upStand("CONTROL_API_PORT=1", "CONTROL_GRPC_PORT=2", "CONTROL_ADMIN_PORT=3")
+	if _, ran, _ := lab(t, "seed", ports); !strings.Contains(ran,
+		"grpc: 127.0.0.1:2\napi: http://127.0.0.1:1\nadmin: http://127.0.0.1:3\n") {
+		t.Errorf("ports: %q", ran)
+	}
+	// Addresses and a key of the shell are taken as they are, without the file.
+	own := upStand("DSP_LAB_CONTROL_GRPC=a:1", "DSP_LAB_CONTROL_URL=http://b:2",
+		"DSP_LAB_CONTROL_ADMIN_URL=http://c:3", "DSP_LAB_CONTROL_KEY="+madeUpKey)
+	own.secrets = "-"
+	if out, ran, code := lab(t, "seed", own); code != 0 ||
+		!strings.Contains(ran, "grpc: a:1\napi: http://b:2\nadmin: http://c:3\nkey: "+madeUpKey+"\n") {
+		t.Errorf("of the shell: code %d, ran %q: %s", code, ran, out)
+	}
+
+	// The forms of a line that Compose takes; the last one wins.
+	for name, text := range map[string]string{
+		"quoted": "CONTROL_ADMIN_KEY=\"" + madeUpKey + "\"\n", "single": "CONTROL_ADMIN_KEY='" + madeUpKey + "'\n",
+		"export": "  export CONTROL_ADMIN_KEY = " + madeUpKey + "  \r\n",
+		"twice":  "CONTROL_ADMIN_KEY=older-value\n# CONTROL_ADMIN_KEY=commented\nCONTROL_ADMIN_KEY=" + madeUpKey + "\n",
+	} {
+		s := upStand()
+		s.secrets = text
+		if out, ran, code := lab(t, "seed", s); code != 0 || !strings.HasSuffix(ran, "key: "+madeUpKey+"\n") {
+			t.Errorf("%s: code %d, ran %q: %s", name, code, ran, out)
+		}
+	}
+
+	for name, c := range map[string]struct {
+		change func(*stand)
+		want   string
+	}{
+		"no file":    {func(s *stand) { s.secrets = "-" }, "no file of secrets"},
+		"no key":     {func(s *stand) { s.secrets = "OTHER=1\n" }, "no CONTROL_ADMIN_KEY in"},
+		"empty key":  {func(s *stand) { s.secrets = "CONTROL_ADMIN_KEY=\n" }, "no CONTROL_ADMIN_KEY in"},
+		"no control": {func(s *stand) { delete(s.images, "control") }, "control does not run"},
+	} {
+		s := upStand()
+		c.change(&s)
+		if out, ran, code := lab(t, "seed", s); code != 1 || ran != "" || !strings.Contains(out, c.want) {
+			t.Errorf("%s: code %d, ran %q: %s", name, code, ran, out)
+		}
+	}
+	if out, ran, code := lab(t, "verify", upStand("S=smoke")); code != 1 || ran != "" || !strings.Contains(out, "usage") {
+		t.Errorf("another command: code %d: %s", code, out)
 	}
 }
 

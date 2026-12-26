@@ -127,22 +127,36 @@ func TestProfilesByObs(t *testing.T) {
 	}
 }
 
-// The seed has the image of the tree as it is now, and its exit code is that of
-// make.
-func TestSeedTarget(t *testing.T) {
+// "make seed" is lab seed on the computer, and its exit code is that of make.
+// "make up" applies the migrations of control before it waits for it: control is
+// ready only with its database migrated.
+func TestSeedAndUpTargets(t *testing.T) {
 	if _, err := os.ReadFile("../../Makefile"); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("make", "-n", "--no-print-directory", "-C", "../..", "seed")
-	cmd.Env = append(os.Environ(), "MAKEFLAGS=", "MFLAGS=", "MAKELEVEL=")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v: %s", err, out)
+	dryRun := func(target string) string {
+		cmd := exec.Command("make", "-n", "--no-print-directory", "-C", "../..", target)
+		cmd.Env = append(os.Environ(), "MAKEFLAGS=", "MFLAGS=", "MAKELEVEL=", "OBS=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return string(out)
 	}
-	build, run, ok := strings.Cut(string(out), "\n")
-	if !ok || !strings.Contains(build, "for s in lab; do") || !strings.Contains(build, "build $s || exit 1") ||
-		!strings.Contains(run, "--profile tools run --rm -T --no-deps lab-seed\n") {
-		t.Errorf("make seed: %s", out)
+	if out := dryRun("seed"); out != "exec sh deploy/compose/lab.sh seed\n" {
+		t.Errorf("make seed: %q", out)
+	}
+	up := dryRun("up")
+	at := 0
+	for _, step := range []string{
+		"build $s || exit 1", " up -d --no-build --wait --wait-timeout 180 kafka postgres\n", "kafkactl topics\n",
+		" run --rm -T --no-deps control migrate\n", "--profile obs up -d --no-build --wait --wait-timeout 180\n",
+	} {
+		i := strings.Index(up[at:], step)
+		if i < 0 {
+			t.Fatalf("make up: no %q in order:\n%s", step, up)
+		}
+		at += i + len(step)
 	}
 }
 

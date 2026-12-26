@@ -8,10 +8,27 @@ import (
 	"testing"
 )
 
+type containers struct {
+	ports   map[string]string // the lines of "docker port" by the service
+	writers string            // the RW mounts, lines "service volume"
+}
+
+func rightContainers() containers {
+	return containers{
+		ports: map[string]string{
+			"bidder":  "9090/tcp -> 127.0.0.1:19091",
+			"lab":     "9090/tcp -> 127.0.0.1:19090",
+			"control": "9090/tcp -> 127.0.0.1:19092\n8080/tcp -> 127.0.0.1:18080\n8081/tcp -> 127.0.0.1:18081",
+			"grafana": "3000/tcp -> 127.0.0.1:13000",
+		},
+		writers: "control dsp-lab_snapshots\ncontrol dsp-lab_uploads-segments\n",
+	}
+}
+
 // checkAccess runs check-access.sh with a dc.sh and a docker that only answer
-// what its creation of "lab-seed" needs, on a stand where lab runs image and the
-// tree has changed since: any other tag names no image.
-func checkAccess(t *testing.T, image string) string {
+// what the checks of the ports and of the writers ask. The other checks fail on
+// these answers, and that is not looked at. Every call of dc.sh is returned too.
+func checkAccess(t *testing.T, c containers) (out, calls string) {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range []string{"check-access.sh", "check-lib.sh"} {
@@ -23,16 +40,28 @@ func checkAccess(t *testing.T, image string) string {
 			t.Fatal(err)
 		}
 	}
+	ports := ""
+	for service, lines := range c.ports {
+		if err := os.WriteFile(filepath.Join(dir, "port-"+service), []byte(lines+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ports = "cat \"" + dir + "/port-$2\" 2>/dev/null || :"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "writers"), []byte(c.writers), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for name, script := range map[string]string{
 		"check-storage.sh": "exit 0",
-		"dc.sh": `case "$*" in
-*"create lab-seed")
-	[ "${IMAGE_VERSION-}" = aaa111 ] || { echo "no such image dsp-lab:${IMAGE_VERSION-bbb222-dirty}"; exit 1; }
-	echo "IMAGE_VERSION=$IMAGE_VERSION" >"` + dir + `/created" ;;
-*"ps -aq "*) echo container ;;
+		// The "id" of a container is the name of its service.
+		"dc.sh": `echo "$*" >>"` + dir + `/calls"
+case "$*" in
+*"ps --services") printf '%s\n' bidder tracker lab control grafana postgres ;;
+*"ps -aq "*) for last; do :; done; echo "$last" ;;
 esac`,
 		"docker": `case "$*" in
-*"{{.Config.Image}}"*) echo "` + image + `" ;;
+port*) ` + ports + ` ;;
+"ps -aq --filter"*) echo any ;;
+*".Mounts"*) cat "` + dir + `/writers" ;;
 esac`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
@@ -40,30 +69,59 @@ esac`,
 		}
 	}
 	cmd := exec.Command("sh", filepath.Join(dir, "check-access.sh"))
-	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "IMAGE_VERSION=")
-	// The other checks fail on these answers, and that is not looked at.
-	out, _ := cmd.CombinedOutput()
-	created, err := os.ReadFile(filepath.Join(dir, "created"))
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	output, _ := cmd.CombinedOutput()
+	made, err := os.ReadFile(filepath.Join(dir, "calls"))
 	if err != nil {
-		return string(out)
+		t.Fatal(err)
 	}
-	return string(out) + string(created)
+	return string(output), string(made)
 }
 
-// "make access" works on the stand as it was started, also after a change of the
-// tree, and says why if it cannot make its container.
-func TestAccessUsesTheImageOfLab(t *testing.T) {
-	out := checkAccess(t, "dsp-lab:aaa111")
-	if !strings.Contains(out, "IMAGE_VERSION=aaa111\n") || strings.Contains(out, "FAIL create") {
-		t.Errorf("the running image was not taken:\n%s", out)
-	}
-	for image, want := range map[string]string{
-		"dsp-lab:ccc333": "FAIL create lab-seed: no such image",
-		"other:aaa111":   "FAIL create lab-seed: the image of lab is 'other:aaa111'",
-		"":               "FAIL create lab-seed: the image of lab is ''",
+// A port that another container publishes, one that is open beyond 127.0.0.1
+// and a second writer of a folder fail "make access".
+func TestAccessPortsAndWriters(t *testing.T) {
+	out, calls := checkAccess(t, rightContainers())
+	for _, want := range []string{
+		"ok   ports: bidder", "ok   ports: lab", "ok   ports: control", "ok   ports: grafana",
+		"ok   ports: tracker publishes none", "ok   ports: postgres publishes none",
+		"ok   files: only control has /var/lib/dsp/snapshots for writing",
 	} {
-		if out := checkAccess(t, image); !strings.Contains(out, want) {
-			t.Errorf("image %q: want %q:\n%s", image, want, out)
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	// Nothing is created: the stand is checked as it was started.
+	if strings.Contains(calls, "create") || strings.Contains(out, "lab-seed") {
+		t.Errorf("a container is made:\n%s", calls)
+	}
+
+	for name, c := range map[string]struct {
+		change func(*containers)
+		want   string
+	}{
+		"the gRPC of control is open": {func(c *containers) {
+			c.ports["control"] = strings.Replace(c.ports["control"], "127.0.0.1:18081", "0.0.0.0:18081", 1)
+		}, "FAIL ports: control:"},
+		"the API of control on IPv6 too": {func(c *containers) {
+			c.ports["control"] += "\n8080/tcp -> [::]:18080"
+		}, "FAIL ports: control:"},
+		"control publishes nothing": {func(c *containers) { delete(c.ports, "control") }, "FAIL ports: control:"},
+		"another one publishes": {func(c *containers) {
+			c.ports["tracker"] = "8080/tcp -> 127.0.0.1:8080"
+		}, "FAIL ports: tracker publishes none:"},
+		"grafana is open": {func(c *containers) {
+			c.ports["grafana"] = "3000/tcp -> 0.0.0.0:13000"
+		}, "FAIL ports: grafana:"},
+		"a second writer": {func(c *containers) {
+			c.writers += "bidder dsp-lab_snapshots\n"
+		}, "FAIL files: only control has /var/lib/dsp/snapshots for writing: bidder control"},
+		"nobody writes": {func(c *containers) { c.writers = "" }, "FAIL files: only control has /var/lib/dsp/snapshots"},
+	} {
+		s := rightContainers()
+		c.change(&s)
+		if out, _ := checkAccess(t, s); !strings.Contains(out, c.want) {
+			t.Errorf("%s: want %q:\n%s", name, c.want, out)
 		}
 	}
 }

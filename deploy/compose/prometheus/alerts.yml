@@ -1,0 +1,30 @@
+# Alarms of TZ 8 for control and bidder. Without an Alertmanager: they are seen
+# in Grafana (Alerting, rules of the Prometheus data source). Each names its
+# instruction in docs/runbooks. Checked by deploy/compose/alerts_test.yml.
+groups:
+  - name: campaigns
+    rules:
+      - alert: BidderSnapshotOld
+        # The age of the oldest heartbeat of control the bidder has, or the time
+        # since its start without one (docs/decisions/020).
+        expr: bidder_snapshot_age_seconds > 120
+        labels: {severity: warning}
+        annotations:
+          summary: "Бидер больше 120 с не получает отметок control: при 300 с перестанет ставить"
+          runbook: docs/runbooks/bidder-snapshot-old.md
+      - alert: BidderUpdatesUnknown
+        # The second half: a bidder that has just started and has already met
+        # such a message has no earlier value to grow from.
+        expr: >-
+          increase(bidder_updates_unknown_total[5m]) > 0
+          or (bidder_updates_unknown_total > 0 unless bidder_updates_unknown_total offset 5m)
+        labels: {severity: warning}
+        annotations:
+          summary: "Бидер не понимает сообщения campaign.updates"
+          runbook: docs/runbooks/bidder-updates-unknown.md
+      - alert: ControlOutboxStuck
+        expr: control_outbox_oldest_unpublished_seconds > 30
+        labels: {severity: warning}
+        annotations:
+          summary: "Изменения кампаний старше 30 с не отправлены в Kafka"
+          runbook: docs/runbooks/control-outbox-stuck.md

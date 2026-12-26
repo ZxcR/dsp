@@ -585,6 +585,204 @@
           "range": true
         }
       ]
+    },
+    {
+      "id": 15,
+      "title": "Отметки control: возраст",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "bidder_snapshot_age_seconds",
+          "legendFormat": "возраст самой старой отметки",
+          "range": true
+        }
+      ],
+      "description": "Тревога при 120 с (docs/runbooks/bidder-snapshot-old.md), ставки прекращаются при snapshot.max_age_s."
+    },
+    {
+      "id": 16,
+      "title": "Пересборка индекса",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(rate(bidder_rebuild_seconds_sum[1m])) / (sum(rate(bidder_rebuild_seconds_count[1m])) > 0)",
+          "legendFormat": "среднее время",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Применение правок, p99",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(bidder_update_apply_seconds_bucket[1m])))",
+          "legendFormat": "{{kind}}",
+          "range": true
+        }
+      ],
+      "description": "От получения изменения до действия: pause это остановка, rebuild это пересборка."
+    },
+    {
+      "id": 18,
+      "title": "Выключатель и кампании",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "bidder_kill_switch",
+          "legendFormat": "выключатель",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "bidder_campaigns",
+          "legendFormat": "кампаний",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "bidder_campaigns_stopped",
+          "legendFormat": "остановлено",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Сообщения campaign.updates",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 72
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(rate(bidder_updates_unknown_total[1m]))",
+          "legendFormat": "непонятные",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum by (why) (rate(bidder_updates_skipped_total[1m]))",
+          "legendFormat": "пропущены: {{why}}",
+          "range": true
+        }
+      ],
+      "description": "Непонятные сообщения это тревога (docs/runbooks/bidder-updates-unknown.md)."
     }
   ]
 }

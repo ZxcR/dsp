@@ -1,34 +1,71 @@
 #!/bin/sh
-# "make run" and "make ab" (TZ 9.3): "lab run" and "lab ab" on the computer,
-# against the stand that runs. No image is built: the stand must already run the
-# tree as it is.
-#   lab.sh run|ab
+# "make seed", "make run" and "make ab" (TZ 9.3): "lab seed", "lab run" and
+# "lab ab" on the computer, against the stand that runs. No image is built: for a
+# run the stand must already run the tree as it is.
+#   lab.sh seed|run|ab
 #   S                the scenario
 #   RPS DURATION SEED, SET="key=value ..."
 #   PAIRS, VARIANT="key=value ..."   of ab
 #   ALLOW_UNPINNED=1 where bidder and lab have no cores of their own, check the
 #                    answers and only print the latency
-#   LAB_PORT, BIDDER_ADMIN_PORT      the ports, if "make up" was given others
+#   LAB_PORT, BIDDER_ADMIN_PORT, CONTROL_API_PORT, CONTROL_GRPC_PORT,
+#   CONTROL_ADMIN_PORT               the ports, if "make up" was given others
+#   ENV_FILE         the secrets of "make up", default .env: the key of the
+#                    administrator of control is read from it
 #   SNAPSHOT_WAIT    seconds the bidder may take to load the snapshot, 20
 set -eu
 here=$(dirname "$0")
 root=$(cd "$here/../.." && pwd)
 cd "$root"
 here=deploy/compose
-command=${1:?usage: lab.sh run or ab}
+command=${1:?usage: lab.sh seed, run or ab}
 stop() {
 	echo "$*" >&2
 	exit 1
 }
-[ -n "${S:-}" ] || stop "make $command S=<scenario of configs/scenarios.yaml>"
+case $command in
+seed) ;;
+run | ab) [ -n "${S:-}" ] || stop "make $command S=<scenario of configs/scenarios.yaml>" ;;
+*) stop "usage: lab.sh seed, run or ab" ;;
+esac
 
-# The addresses lab run calls: those of the published ports.
+# The addresses lab calls: those of the published ports.
 [ -z "${LAB_PORT:-}" ] || export DSP_LAB_EXCHANGE_URL="${DSP_LAB_EXCHANGE_URL:-http://127.0.0.1:$LAB_PORT}"
 [ -z "${BIDDER_ADMIN_PORT:-}" ] ||
 	export DSP_LAB_BIDDER_ADMIN_URL="${DSP_LAB_BIDDER_ADMIN_URL:-http://127.0.0.1:$BIDDER_ADMIN_PORT}"
+export DSP_LAB_CONTROL_GRPC="${DSP_LAB_CONTROL_GRPC:-127.0.0.1:${CONTROL_GRPC_PORT:-18081}}"
+export DSP_LAB_CONTROL_URL="${DSP_LAB_CONTROL_URL:-http://127.0.0.1:${CONTROL_API_PORT:-18080}}"
+export DSP_LAB_CONTROL_ADMIN_URL="${DSP_LAB_CONTROL_ADMIN_URL:-http://127.0.0.1:${CONTROL_ADMIN_PORT:-19092}}"
+
+# The key reaches lab through its environment only: it is never printed and never
+# an argument of a program. Set here, exported just before lab starts.
+key=${DSP_LAB_CONTROL_KEY:-}
+unset DSP_LAB_CONTROL_KEY
+if [ -z "$key" ]; then
+	file=${ENV_FILE:-.env}
+	[ -f "$file" ] || stop "no file of secrets $file: run make env"
+	# The last line of the name wins, as in Compose.
+	key=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}CONTROL_ADMIN_KEY[[:space:]]*=[[:space:]]*//p' "$file" |
+		tail -n 1 | tr -d '\r' | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
+	[ -n "$key" ] || stop "no CONTROL_ADMIN_KEY in $file: run make env"
+fi
+
+# Runs the program of the computer, not an image. "exec": Ctrl-C reaches it, and
+# it stops the load and brings the services back; its exit code is that of make.
+lab() {
+	go build -o bin/lab ./lab
+	export DSP_LAB_CONTROL_KEY="$key"
+	exec bin/lab "$@"
+}
+
+if [ "$command" = seed ]; then
+	id=$("$here"/dc.sh ps -q control) || stop "cannot ask Compose about control"
+	[ -n "$id" ] || stop "the stand is not up (control does not run): make up"
+	lab seed
+fi
 
 version=${IMAGE_VERSION:-$("$here"/version.sh)}
-for name in bidder lab; do
+for name in bidder control lab; do
 	id=$("$here"/dc.sh ps -q "$name") || stop "cannot ask Compose about $name"
 	[ -n "$id" ] || stop "the stand is not up ($name does not run): make up, then make seed"
 	image=$(docker inspect -f '{{.Config.Image}}' "$id")
@@ -90,13 +127,21 @@ END {
 the stand was started with other settings: give make $command the LIMITS and OBS of make up, or make up anew with these"
 
 url=${DSP_LAB_BIDDER_ADMIN_URL:-http://127.0.0.1:19091}
-# The bidder looks for a new snapshot every few seconds: just after "make seed"
-# it may not have it yet.
+# The bidder bids once it has a snapshot, which may hold no campaigns at all: on
+# a new stand control writes one before the seed. The campaigns then come by the
+# topic and are in the index after the next build (docs/decisions/020), so just
+# after "make seed" the bidder may not know them yet.
 waited=0
 while :; do
 	metrics=$(curl -fsS --noproxy '*' --max-time 5 "$url/metrics") || stop "the bidder does not answer at $url/metrics: make up"
-	printf '%s\n' "$metrics" | grep -qx 'bidder_snapshot_version 0' || break
-	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has no snapshot of campaigns: first make seed"
+	missing=""
+	if printf '%s\n' "$metrics" | grep -qx 'bidder_snapshot_version 0'; then
+		missing="no snapshot"
+	elif printf '%s\n' "$metrics" | grep -qx 'bidder_campaigns 0'; then
+		missing="no campaigns"
+	fi
+	[ -n "$missing" ] || break
+	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has $missing: first make seed (make logs SVC=control)"
 	waited=$((waited + 1))
 	sleep 1
 done
@@ -115,7 +160,4 @@ fi
 set +f
 [ "${ALLOW_UNPINNED:-}" != 1 ] || set -- "$@" --allow-unpinned
 
-# The program of the computer, not an image. "exec": Ctrl-C reaches it, and it
-# stops the load and brings the services back; its exit code is that of make.
-go build -o bin/lab ./lab
-exec bin/lab "$@"
+lab "$@"

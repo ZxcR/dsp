@@ -51,12 +51,16 @@ STEP = $(MAKE) --no-print-directory
 env:
 	deploy/compose/env.sh "$(ENV_FILE)"
 
-# Ready within 3 minutes, the build of the images aside. The topics are created
-# here too, so that "make health" can send its message.
+# Ready within 3 minutes, the build of the images aside. control is ready only
+# once the key of the administrator is in its database: the storages it needs
+# start first, then the topics ("make health" sends through them) and its
+# migrations, then everything.
 up:
 	$(call BUILD,$(IMAGES))
-	$(DC) $(OBS_PROFILE) up -d --no-build --wait --wait-timeout 180
+	$(DC) up -d --no-build --wait --wait-timeout 180 kafka postgres
 	$(DC) --profile tools run --rm -T --no-deps kafkactl topics
+	$(DC) run --rm -T --no-deps control migrate
+	$(DC) $(OBS_PROFILE) up -d --no-build --wait --wait-timeout 180
 
 # Volumes stay unless VOLUMES=1. Without the compose file, so that it works
 # without the file of secrets: everything is found by the name of the project.
@@ -199,11 +203,10 @@ boundaries-buf-breaking:
 boundaries-db:
 	deploy/compose/boundaries-db.sh $(STORES)
 
-# The campaigns of the profile, as a snapshot that the running bidder takes up.
-# "lab-seed" has no build of its own: it runs the image of "lab".
+# The campaigns of the profile, sent to the running control: "lab seed" on the
+# computer.
 seed:
-	$(call BUILD,lab)
-	$(DC) --profile tools run --rm -T --no-deps lab-seed
+	@exec sh deploy/compose/lab.sh seed
 
 # Benchmarks against bench/baseline.txt through benchstat; SAVE=1 writes that
 # file instead.

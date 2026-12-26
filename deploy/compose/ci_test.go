@@ -62,14 +62,16 @@ func TestDiagHidesSecrets(t *testing.T) {
 		password = "0123456789abcdef0123456789abcdef0123456789abcdef"
 		first    = "1111111111111111111111111111111111111111111111111111111111111111"
 		second   = "2222222222222222222222222222222222222222222222222222222222222222"
+		admin    = "333333333333333333333333333333333333333333333333"
 	)
 	file := filepath.Join(t.TempDir(), "secrets")
-	secrets := "# comment\nPOSTGRES_LAB_PASSWORD=" + password + "\nDSP_TOKEN_KEYS=1:" + first + ",2:" + second + "\n"
+	secrets := "# comment\nPOSTGRES_LAB_PASSWORD=" + password + "\nDSP_TOKEN_KEYS=1:" + first + ",2:" + second + "\nCONTROL_ADMIN_KEY=" + admin + "\n"
 	if err := os.WriteFile(file, []byte(secrets), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Every call of docker leaks everything, on both streams.
 	path := fakes(t, map[string]string{"docker": "echo \"log of $*: " + password + " " + password + "\"\n" +
+		"echo \"Authorization: Bearer " + admin + "\"\n" +
 		"echo \"key " + second + " keys 1:" + first + ",2:" + second + "\" >&2\n"})
 	run := func(file string) (string, error) {
 		cmd := exec.Command("sh", "diag.sh")
@@ -81,7 +83,7 @@ func TestDiagHidesSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	for _, secret := range []string{password, first, second} {
+	for _, secret := range []string{password, first, second, admin} {
 		if strings.Contains(out, secret) {
 			t.Errorf("a secret is printed:\n%s", out)
 		}

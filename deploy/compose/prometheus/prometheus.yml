@@ -1,6 +1,11 @@
 # Every program serves /metrics on its admin address, inside the network only.
 global:
   scrape_interval: 5s
+  evaluation_interval: 5s
+
+# The alarms of TZ 8, each with its instruction in docs/runbooks.
+rule_files:
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
   - job_name: dsp

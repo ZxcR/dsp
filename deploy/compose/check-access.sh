@@ -36,10 +36,26 @@ check "network: profiler reaches aerospike" '^reached$' reach profiler aerospike
 check "network: tracker does not reach aerospike" '^refused$' reach tracker aerospike 3000
 check "network: trainer does not reach kafka" '^refused$' reach trainer kafka 9092
 
-# --- Ports on the computer: only the admin addresses of bidder and lab, and
-# only on 127.0.0.1. The port of the exchanges, 8080, is not among them.
-check "ports: bidder" '^9090/tcp -> 127\.0\.0\.1:[0-9]* $' echo "$(docker port "$(id_of bidder)" | tr '\n' ' ')"
-check "ports: lab" '^9090/tcp -> 127\.0\.0\.1:[0-9]* $' echo "$(docker port "$(id_of lab)" | tr '\n' ' ')"
+# --- Ports on the computer: only the addresses that lab on the computer calls,
+# only on 127.0.0.1. No other container publishes a port, except Grafana, on
+# 127.0.0.1 too. The port of the exchanges of bidder, 8080, is not among them,
+# and the gRPC of control has no keys.
+published() {
+	got=$(docker port "$(id_of "$1")") || return 1
+	[ -n "$got" ] || { echo none; return; }
+	printf '%s\n' "$got" | LC_ALL=C sort | sed 's/:[0-9]*$//' | tr '\n' ' '
+}
+local_port() { printf '%s/tcp -> 127\\.0\\.0\\.1 ' "$1"; }
+check "ports: bidder" "^$(local_port 9090)\$" published bidder
+check "ports: lab" "^$(local_port 9090)\$" published lab
+check "ports: control" "^$(local_port 8080)$(local_port 8081)$(local_port 9090)\$" published control
+for service in $(dc --profile obs --profile tools ps --services); do
+	case $service in
+	bidder | lab | control) ;;
+	grafana) check "ports: grafana" "^$(local_port 3000)\$" published grafana ;;
+	*) check "ports: $service publishes none" '^none$' published "$service" ;;
+	esac
+done
 
 # --- Time zones of the clients (TZ 5) come with the image.
 check "time zones: bidder" '^found$' sh -c \
@@ -51,30 +67,23 @@ as() { # service shell-command
 	docker run --rm --volumes-from "$(id_of "$1")" --user 65532:65532 --network none --memory 32m \
 		--entrypoint sh "$tool" -c "$2"
 }
-# Its image is that of the running lab: the tag of a tree that has changed since
-# "make up" names no image.
-lab_image=$(docker inspect -f '{{.Config.Image}}' "$(id_of lab)") || lab_image=""
-case $lab_image in
-dsp-lab:?*)
-	if ! out=$(IMAGE_VERSION=${lab_image#dsp-lab:} "$here"/dc.sh --profile tools create lab-seed 2>&1); then
-		echo "FAIL create lab-seed: $out"
-		failed=1
-	fi
-	;;
-*)
-	echo "FAIL create lab-seed: the image of lab is '$lab_image', want dsp-lab:<version>"
-	failed=1
-	;;
-esac
-trap 'dc --profile tools rm -f lab-seed >/dev/null 2>&1 || true' EXIT
-for folder in "snapshots lab-seed bidder tracker control lab" "uploads/segments control profiler" \
+# Every folder has one writer (TZ 3.3): no other container of the project has it
+# open for writing, and the readers of the folder cannot write.
+writers() { # volume
+	for id in $(docker ps -aq --filter label=com.docker.compose.project=dsp-lab); do
+		docker inspect -f '{{$s := index .Config.Labels "com.docker.compose.service"}}{{range .Mounts}}{{if .RW}}{{$s}} {{.Name}}{{println}}{{end}}{{end}}' "$id"
+	done | sed -n "s/^\([^ ]*\) dsp-lab_$1\$/\1/p" | LC_ALL=C sort -u | tr '\n' ' '
+}
+for folder in "snapshots control bidder tracker lab" "uploads/segments control profiler" \
 	"raw/events analytics billing" "training analytics trainer" "models trainer bidder"; do
 	# shellcheck disable=SC2086
 	set -- $folder
+	volume=$(echo "$1" | tr / -)
 	file=/var/lib/dsp/$1/access-check
 	writer=$2
 	shift 2
-	check "files: $writer writes ${file%/*}" '^written$' as "$writer" "echo written >$file && cat $file"
+	check "files: only $writer has ${file%/*} for writing" "^$writer \$" writers "$volume"
+	check "files: $writer writes it" '^written$' as "$writer" "echo written >$file && cat $file"
 	for reader in "$@"; do
 		check "files: $reader reads it" '^written$' as "$reader" "cat $file"
 		check "files: $reader cannot write it" 'Read-only file system' as "$reader" "echo x >>$file"

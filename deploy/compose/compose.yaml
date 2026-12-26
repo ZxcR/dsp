@@ -155,13 +155,21 @@ services:
       DSP_POSTGRES_USER: control
       DSP_POSTGRES_DATABASE: control
       DSP_POSTGRES_PASSWORD: ${POSTGRES_CONTROL_PASSWORD:?run make env}
+      DSP_CONTROL_ADMIN_KEY: ${CONTROL_ADMIN_KEY:?run make env}
+      DSP_FILES_DIR: /var/lib/dsp
+    # For lab seed and lab run on the computer: the public API, the import of
+    # campaigns (gRPC, without keys: never beyond 127.0.0.1) and the admin
+    # address. DSP_LAB_CONTROL_URL, _GRPC and _ADMIN_URL.
+    ports:
+      - "127.0.0.1:${CONTROL_API_PORT:-18080}:8080"
+      - "127.0.0.1:${CONTROL_GRPC_PORT:-18081}:8081"
+      - "127.0.0.1:${CONTROL_ADMIN_PORT:-19092}:9090"
     networks:
       app: {priority: 20}
       kafka: {priority: 10}
       postgres: {priority: 30}
     volumes:
-      # The writer from stage 2 on; until then "lab-seed" is.
-      - snapshots:/var/lib/dsp/snapshots:ro
+      - snapshots:/var/lib/dsp/snapshots
       - uploads-segments:/var/lib/dsp/uploads/segments
 
   billing:
@@ -234,23 +242,6 @@ services:
       - "127.0.0.1:${LAB_PORT:-19090}:9090"
     volumes:
       - snapshots:/var/lib/dsp/snapshots:ro
-
-  # "make seed": writes the campaign snapshot and ends (TZ 7.3, stage 1). The
-  # image is the one of "lab".
-  lab-seed:
-    profiles: [tools]
-    image: dsp-lab:${IMAGE_VERSION:?set by make}
-    pull_policy: never
-    cpuset: "${CPUSET_SERVICES?}"
-    mem_limit: ${LIMIT_LAB:?}
-    command: ["seed"]
-    environment:
-      DSP_PROFILE: laptop
-      GOMEMLIMIT: ${GOMEMLIMIT_LAB:?}
-      DSP_LAB_FILES_DIR: /var/lib/dsp
-    network_mode: none
-    volumes:
-      - snapshots:/var/lib/dsp/snapshots
 
   # Storage.
   kafka:
@@ -399,6 +390,7 @@ services:
     volumes:
       - prometheus-data:/prometheus
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
       interval: 5s

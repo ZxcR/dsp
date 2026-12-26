@@ -1,5 +1,6 @@
 // Package compose_test checks the Compose files against TZ 3.2, 3.3 and 9.1 and
-// against the memory table of docs/tasks/stage-0.md. It needs no Docker.
+// against the memory table of docs/tasks/stage-0.md. It needs no Docker, apart
+// from TestAlertThresholds, which -short leaves out.
 package compose_test
 
 import (
@@ -228,11 +229,10 @@ func TestAccess(t *testing.T) {
 		"budgeter":    {"app kafka redis", ""},
 		"profiler":    {"app kafka aerospike", ""},
 		"analytics":   {"app kafka clickhouse", "CLICKHOUSE_ANALYTICS_PASSWORD"},
-		"control":     {"app kafka postgres", "POSTGRES_CONTROL_PASSWORD"},
+		"control":     {"app kafka postgres", "CONTROL_ADMIN_KEY POSTGRES_CONTROL_PASSWORD"},
 		"billing":     {"app kafka postgres", "POSTGRES_BILLING_PASSWORD"},
 		"trainer":     {"app", ""},
 		"lab":         {"app postgres clickhouse redis aerospike pyroscope", "CLICKHOUSE_LAB_PASSWORD"},
-		"lab-seed":    {"", ""},
 		"kafkactl":    {"kafka", ""},
 		"kafka":       {"kafka", ""},
 		"postgres":    {"postgres", "POSTGRES_ADMIN_PASSWORD POSTGRES_BILLING_PASSWORD POSTGRES_CONTROL_PASSWORD POSTGRES_LAB_PASSWORD"},
@@ -248,7 +248,7 @@ func TestAccess(t *testing.T) {
 	if len(all) != len(want) {
 		t.Errorf("%d services, want %d", len(all), len(want))
 	}
-	secret := regexp.MustCompile(`PASSWORD|TOKEN_KEYS`)
+	secret := regexp.MustCompile(`PASSWORD|TOKEN_KEYS|ADMIN_KEY`)
 	for name, s := range all {
 		var secrets []string
 		for _, value := range s.Environment {
@@ -269,12 +269,17 @@ func TestAccess(t *testing.T) {
 		if databases[name] != "" && first != databases[name] {
 			t.Errorf("%s: the network of the highest priority is %q, want %q", name, first, databases[name])
 		}
-		// From the computer: Grafana, and the admin addresses that "lab run"
-		// uses. All on 127.0.0.1, and not the port of the exchanges.
+		// From the computer: Grafana, and the addresses that lab on the computer
+		// uses. All on 127.0.0.1 (the gRPC of control has no keys), and not the
+		// port of the exchanges.
 		ports := map[string][]string{
 			"grafana": {"127.0.0.1:${GRAFANA_PORT:-13000}:3000"},
 			"bidder":  {"127.0.0.1:${BIDDER_ADMIN_PORT:-19091}:9090"},
 			"lab":     {"127.0.0.1:${LAB_PORT:-19090}:9090"},
+			"control": {
+				"127.0.0.1:${CONTROL_API_PORT:-18080}:8080", "127.0.0.1:${CONTROL_GRPC_PORT:-18081}:8081",
+				"127.0.0.1:${CONTROL_ADMIN_PORT:-19092}:9090",
+			},
 		}
 		if !slices.Equal(s.Ports, ports[name]) {
 			t.Errorf("%s publishes %v, want %v", name, s.Ports, ports[name])
@@ -282,8 +287,8 @@ func TestAccess(t *testing.T) {
 	}
 }
 
-// The programs of stage 1 get what they need to work.
-func TestStandOfStage1(t *testing.T) {
+// The programs get what they need to work.
+func TestStandOfPrograms(t *testing.T) {
 	all := services(t)
 	for name, want := range map[string]map[string]string{
 		"bidder": {
@@ -295,7 +300,10 @@ func TestStandOfStage1(t *testing.T) {
 			"DSP_PROFILE": "laptop", "DSP_LAB_BIDDER_URL": "http://bidder:8080",
 			"DSP_OBS_PYROSCOPE_URL": "${PYROSCOPE_URL-}",
 		},
-		"lab-seed": {"DSP_PROFILE": "laptop", "DSP_LAB_FILES_DIR": "/var/lib/dsp"},
+		"control": {
+			"DSP_PROFILE": "laptop", "DSP_FILES_DIR": "/var/lib/dsp",
+			"DSP_CONTROL_ADMIN_KEY": "${CONTROL_ADMIN_KEY:?run make env}",
+		},
 	} {
 		for variable, value := range want {
 			if got := all[name].Environment[variable]; got != value {
@@ -315,21 +323,25 @@ func TestStandOfStage1(t *testing.T) {
 	if sysctls["net.ipv4.tcp_tw_reuse"] != "1" || err1 != nil || err2 != nil || first <= 9090 || last != 65535 {
 		t.Errorf("lab: sysctls %v", sysctls)
 	}
-	// The one-off seed reaches nothing, and takes the image built for "lab":
-	// it is never looked for in a registry.
-	seed := all["lab-seed"]
-	if !slices.Equal(seed.Command, []string{"seed"}) || !slices.Equal(seed.Profiles, []string{"tools"}) ||
-		seed.NetworkMode != "none" || seed.PullPolicy != "never" || seed.Build != nil ||
-		seed.Restart != "" || seed.Image != all["lab"].Image {
-		t.Errorf("lab-seed: %+v", seed)
+	// The campaigns come through control: no container writes a snapshot for lab,
+	// and none but control holds the key of its administrator.
+	for name, s := range all {
+		if name == "lab-seed" {
+			t.Error("the container lab-seed is back")
+		}
+		for variable := range s.Environment {
+			if variable == "DSP_LAB_FILES_DIR" || variable == "DSP_LAB_CONTROL_KEY" ||
+				variable == "DSP_CONTROL_ADMIN_KEY" && name != "control" {
+				t.Errorf("%s: %s", name, variable)
+			}
+		}
 	}
 }
 
 // TZ 3.3: every folder has one writer, and the others read it only.
 func TestFileFolders(t *testing.T) {
 	want := map[string]string{
-		// One writer at stage 1: the one-off "lab seed" (decision 011).
-		"snapshots":        "lab-seed:rw control:ro bidder:ro tracker:ro lab:ro",
+		"snapshots":        "control:rw bidder:ro tracker:ro lab:ro",
 		"uploads-segments": "control:rw profiler:ro",
 		"raw-events":       "analytics:rw billing:ro",
 		"training":         "analytics:rw trainer:ro",
@@ -374,7 +386,6 @@ func TestFileFolders(t *testing.T) {
 func TestContainers(t *testing.T) {
 	cpus := map[string]string{
 		"bidder": "0-1", "lab": "2-3",
-		// lab-seed is a one-off container, with the other ones on 4-5.
 		"kafka": "6-7", "clickhouse": "6-7", "prometheus": "6-7", "grafana": "6-7", "pyroscope": "6-7",
 	}
 	pinned, free := envFile(t, "cpus-pinned.env"), envFile(t, "cpus-free.env")
@@ -413,12 +424,8 @@ func TestContainers(t *testing.T) {
 		if s.Cpus != "" {
 			t.Errorf("%s: cpus %q is not handled for a small machine", name, s.Cpus)
 		}
-		image := name
-		if name == "lab-seed" {
-			image = "lab"
-		}
-		if slices.Contains(programs, image) || name == "kafkactl" {
-			if !strings.HasPrefix(s.Image, "dsp-"+image+":${IMAGE_VERSION") {
+		if slices.Contains(programs, name) || name == "kafkactl" {
+			if !strings.HasPrefix(s.Image, "dsp-"+name+":${IMAGE_VERSION") {
 				t.Errorf("%s: image %s", name, s.Image)
 			}
 		} else if !regexp.MustCompile(`:[^:@]+@sha256:[0-9a-f]{64}$`).MatchString(s.Image) || strings.Contains(s.Image, ":latest") {
@@ -499,8 +506,9 @@ func TestEnvFile(t *testing.T) {
 		t.Errorf("DSP_TOKEN_KEYS has a wrong format: %v", err)
 	}
 
-	// An existing file, even a broken link, stays as it is.
-	if err := os.WriteFile(path, []byte("mine\n"), 0o644); err != nil {
+	// A complete file and a broken link stay as they are.
+	before, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "link.env")
@@ -513,14 +521,107 @@ func TestEnvFile(t *testing.T) {
 			t.Errorf("%v: %s", err, out)
 		}
 	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != "mine\n" {
-		t.Errorf("the file was changed: %q, %v", got, err)
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(before) {
+		t.Errorf("the file was changed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "nowhere")); err == nil {
 		t.Error("written through the link")
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 3 {
 		t.Errorf("temporary files are left: %v, %v", entries, err)
+	}
+}
+
+// A file of an earlier stage gets the names it does not have; its lines, in
+// whatever form, stay byte for byte, and no value is printed. All values here
+// are made up.
+func TestEnvFileIsCompleted(t *testing.T) {
+	const (
+		admin  = "made-up-postgres-admin-value"
+		quoted = "made-up-lab-value"
+		tokens = "1:made-up-token-value"
+	)
+	for name, c := range map[string]struct {
+		before string
+		added  []string // among others
+		kept   []string // names that must not be added again
+	}{
+		"of stage 1": {
+			before: "# mine\nPOSTGRES_ADMIN_PASSWORD=" + admin + "\n  export REDIS_LAB_PASSWORD = \"" + quoted +
+				"\"\nDSP_TOKEN_KEYS=" + tokens + "\nOTHER=1\n",
+			added: []string{"CONTROL_ADMIN_KEY", "POSTGRES_CONTROL_PASSWORD"},
+			kept:  []string{"POSTGRES_ADMIN_PASSWORD", "REDIS_LAB_PASSWORD", "DSP_TOKEN_KEYS"},
+		},
+		// The last line has no end: the first new name does not join it.
+		"no newline at the end": {
+			before: "POSTGRES_ADMIN_PASSWORD=" + admin,
+			added:  []string{"CONTROL_ADMIN_KEY", "DSP_TOKEN_KEYS"},
+			kept:   []string{"POSTGRES_ADMIN_PASSWORD"},
+		},
+		"empty": {before: "", added: []string{"CONTROL_ADMIN_KEY", "POSTGRES_ADMIN_PASSWORD"}},
+		// A name in a comment or a longer name is not that name.
+		"look-alikes": {
+			before: "# CONTROL_ADMIN_KEY=old\nOLD_CONTROL_ADMIN_KEY=x\nCONTROL_ADMIN_KEY_2=y\n",
+			added:  []string{"CONTROL_ADMIN_KEY"},
+		},
+	} {
+		path := filepath.Join(t.TempDir(), "secrets")
+		if err := os.WriteFile(path, []byte(c.before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func() string {
+			out, err := exec.Command("sh", "env.sh", path).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s: %v: %s", name, err, out)
+			}
+			return string(out)
+		}
+		out := run()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := string(data)
+		tail, ok := strings.CutPrefix(after, c.before)
+		if !ok || !strings.HasSuffix(after, "\n") {
+			t.Fatalf("%s: the earlier lines were changed:\n%q", name, after)
+		}
+		added := map[string]string{}
+		for line := range strings.Lines(strings.TrimPrefix(tail, "\n")) {
+			key, value, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+			if _, twice := added[key]; !ok || twice || len(value) < 48 {
+				t.Fatalf("%s: added line %q", name, line)
+			}
+			added[key] = value
+			if strings.Contains(out, value) {
+				t.Errorf("%s: a new value of %s is printed", name, key)
+			}
+		}
+		for _, key := range c.added {
+			if added[key] == "" || !strings.Contains(out, key) {
+				t.Errorf("%s: %s is not added or not told: %s", name, key, out)
+			}
+		}
+		for _, key := range c.kept {
+			if _, again := added[key]; again {
+				t.Errorf("%s: %s is added again", name, key)
+			}
+		}
+		for _, value := range []string{admin, quoted, "made-up-token"} {
+			if strings.Contains(out, value) {
+				t.Errorf("%s: an earlier value is printed: %s", name, out)
+			}
+		}
+		if second := run(); !strings.Contains(second, "left unchanged") {
+			t.Errorf("%s: the second run: %s", name, second)
+		}
+		if again, err := os.ReadFile(path); err != nil || string(again) != after {
+			t.Errorf("%s: the second run changed the file: %v", name, err)
+		}
+	}
+	// Not a file: an error.
+	if out, err := exec.Command("sh", "env.sh", t.TempDir()).CombinedOutput(); err == nil {
+		t.Errorf("a folder was taken: %s", out)
 	}
 }
 

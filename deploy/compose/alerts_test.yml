@@ -1,0 +1,69 @@
+# "promtool test rules" of prometheus/alerts.yml, run by alerts_test.go.
+rule_files:
+  - prometheus/alerts.yml
+
+evaluation_interval: 5s
+
+tests:
+  # Above the thresholds of TZ 8 the alarms fire, at them they do not.
+  - interval: 5s
+    input_series:
+      - series: 'bidder_snapshot_age_seconds{instance="bidder:9090"}'
+        values: '110 115 120 125 130'
+      - series: 'control_outbox_oldest_unpublished_seconds{instance="control:9090"}'
+        values: '20 25 30 35 0'
+    alert_rule_test:
+      - eval_time: 10s
+        alertname: BidderSnapshotOld
+      - eval_time: 15s
+        alertname: BidderSnapshotOld
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "bidder:9090"}
+            exp_annotations:
+              summary: "Бидер больше 120 с не получает отметок control: при 300 с перестанет ставить"
+              runbook: docs/runbooks/bidder-snapshot-old.md
+      - eval_time: 10s
+        alertname: ControlOutboxStuck
+      - eval_time: 15s
+        alertname: ControlOutboxStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "control:9090"}
+            exp_annotations:
+              summary: "Изменения кампаний старше 30 с не отправлены в Kafka"
+              runbook: docs/runbooks/control-outbox-stuck.md
+      - eval_time: 20s
+        alertname: ControlOutboxStuck
+
+  # A counter that grows, after a long quiet; it clears 5 minutes later.
+  - interval: 1m
+    input_series:
+      - series: 'bidder_updates_unknown_total{instance="bidder:9090"}'
+        values: '0x9 1x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: BidderUpdatesUnknown
+      - eval_time: 11m
+        alertname: BidderUpdatesUnknown
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "bidder:9090"}
+            exp_annotations:
+              summary: "Бидер не понимает сообщения campaign.updates"
+              runbook: docs/runbooks/bidder-updates-unknown.md
+      - eval_time: 18m
+        alertname: BidderUpdatesUnknown
+
+  # A bidder whose first scrape already counts one.
+  - interval: 1m
+    input_series:
+      - series: 'bidder_updates_unknown_total{instance="bidder:9090"}'
+        values: '_x10 3x10'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: BidderUpdatesUnknown
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "bidder:9090"}
+            exp_annotations:
+              summary: "Бидер не понимает сообщения campaign.updates"
+              runbook: docs/runbooks/bidder-updates-unknown.md
+      - eval_time: 18m
+        alertname: BidderUpdatesUnknown
