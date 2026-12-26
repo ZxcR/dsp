@@ -1,7 +1,7 @@
 // Package controlapi is how lab calls control: the import of campaigns, the
 // public API and the metric that tells that changes reached Kafka. It knows
-// only api/ and gen/. The key of the administrator is sent in the header and
-// appears in no error.
+// only api/ and gen/. The key of the administrator is sent in the header of HTTP
+// and in the metadata of gRPC and appears in no error.
 package controlapi
 
 import (
@@ -19,7 +19,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 )
@@ -52,6 +55,8 @@ const (
 	// the instance that publishes sets it.
 	publishedMetric = "control_outbox_published_id"
 	maxBody         = 16 << 20
+	// keyHint is what to look at when control refuses the key.
+	keyHint = "check CONTROL_ADMIN_KEY in the file of secrets and that control was restarted with it"
 )
 
 // Importer sends the campaigns to ControlAdmin.ImportCampaigns.
@@ -80,7 +85,7 @@ func New(environ []string, transport http.RoundTripper) *Client {
 	return &Client{
 		URL:    strings.TrimSuffix(cmp.Or(get(URLSetting), defaultURL), "/"),
 		Admin:  strings.TrimSuffix(cmp.Or(get(AdminSetting), defaultAdmin), "/"),
-		Import: GRPC(cmp.Or(get(GRPCSetting), defaultGRPC)),
+		Import: GRPC(cmp.Or(get(GRPCSetting), defaultGRPC), get(KeySetting)),
 		key:    get(KeySetting),
 		// A redirect would take the key to another address.
 		HTTP: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -107,9 +112,10 @@ func (c *Client) Ready() error {
 	return nil
 }
 
-// GRPC is the Importer of the address of ControlAdmin, without TLS: the port is
-// published on 127.0.0.1 only.
-func GRPC(address string) Importer {
+// GRPC is the Importer of the address of ControlAdmin with the key of the
+// administrator, without TLS: the port is published on 127.0.0.1 only. A refused
+// import is not sent again.
+func GRPC(address, key string) Importer {
 	return func(ctx context.Context, list []*dspv1.Campaign) (*dspv1.ImportSummary, error) {
 		conn, err := grpc.NewClient("passthrough:///"+address,
 			grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
@@ -117,13 +123,16 @@ func GRPC(address string) Importer {
 			return nil, fmt.Errorf("import to control at %s: %w", address, err)
 		}
 		defer func() { _ = conn.Close() }()
+		// The new metadata replaces any of ctx: control takes exactly one value.
+		ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+key))
 		stream, err := dspv1.NewControlAdminClient(conn).ImportCampaigns(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("import to control at %s: %w", address, err)
+			return nil, importError(address, key, "failed", err)
 		}
 		sent := 0
 		for _, campaign := range list {
-			// A failed send tells nothing: the reason is in CloseAndRecv.
+			// A failed send tells nothing, a refusal of the key among the
+			// reasons: the reason is in CloseAndRecv.
 			if stream.Send(campaign) != nil {
 				break
 			}
@@ -131,14 +140,30 @@ func GRPC(address string) Importer {
 		}
 		summary, err := stream.CloseAndRecv()
 		if err != nil {
-			return nil, fmt.Errorf("import to control at %s broke off after %d of %d campaigns were sent; "+
-				"the batches written before stay: %w", address, sent, len(list), err)
+			return nil, importError(address, key, fmt.Sprintf("broke off after %d of %d campaigns were sent; "+
+				"the batches written before stay", sent, len(list)), err)
 		}
 		if sent != len(list) {
 			return nil, fmt.Errorf("import to control at %s: it ended after %d of %d campaigns", address, sent, len(list))
 		}
 		return summary, nil
 	}
+}
+
+// importError explains the status of a failed import. control may quote what it
+// was sent: the key is taken out.
+func importError(address, key, what string, err error) error {
+	switch code := status.Code(err); code {
+	case codes.Unauthenticated, codes.PermissionDenied:
+		// Refused before the first campaign: nothing was written.
+		return fmt.Errorf("import to control at %s: the key of %s is refused (%s): %s", address, KeySetting, code, keyHint)
+	case codes.Unavailable:
+		what += " (control is not up, still starting or without its database; the key was not refused)"
+	}
+	if key != "" && strings.Contains(err.Error(), key) {
+		err = errors.New(strings.ReplaceAll(err.Error(), key, "***"))
+	}
+	return fmt.Errorf("import to control at %s %s: %w", address, what, err)
 }
 
 // WaitPublished returns when all records of the outbox up to id are in Kafka.
@@ -222,8 +247,8 @@ type StatusError struct {
 
 func (e *StatusError) Error() string {
 	text := fmt.Sprintf("control: %s %s: status %d %s", e.Method, e.Path, e.Status, e.Detail)
-	if e.Status == http.StatusUnauthorized {
-		text += ": the key of " + KeySetting + " is refused"
+	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+		text += ": the key of " + KeySetting + " is refused: " + keyHint
 	}
 	return text
 }

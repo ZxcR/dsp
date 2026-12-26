@@ -6,11 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/lab/internal/controlapi"
@@ -54,7 +59,7 @@ func TestImport(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer fake.Serve(l)()
-			got, err := controlapi.GRPC(l.Addr().String())(t.Context(), campaigns(100))
+			got, err := controlapi.GRPC(l.Addr().String(), controltest.Key)(t.Context(), campaigns(100))
 			stored, _ := fake.Count()
 			if breakAfter == 0 {
 				if err != nil || got.GetImported() != 100 || got.GetLastUpdateId() != 100 || stored != 100 {
@@ -77,8 +82,88 @@ func TestImportWithoutControl(t *testing.T) {
 	}
 	address := l.Addr().String()
 	_ = l.Close()
-	if _, err := controlapi.GRPC(address)(t.Context(), campaigns(1)); err == nil {
-		t.Fatal("no error")
+	_, err = controlapi.GRPC(address, controltest.Key)(t.Context(), campaigns(1))
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "the key was not refused") {
+		t.Fatal(err)
+	}
+}
+
+// A refusal of the key is told at once, without the key, and nothing is written.
+func TestImportRefused(t *testing.T) {
+	const wrong = "a-wrong-key-that-must-not-be-printed-012345"
+	fake := controltest.New(time.Now)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fake.Serve(l)()
+	// Far more than the window of a stream: Send fails while the list is sent.
+	list := campaigns(100_000)
+	for key, code := range map[string]codes.Code{
+		wrong: codes.Unauthenticated, "": codes.Unauthenticated, controltest.ClientKey: codes.PermissionDenied,
+	} {
+		_, err := controlapi.GRPC(l.Addr().String(), key)(t.Context(), list)
+		if err == nil || !strings.Contains(err.Error(), "is refused ("+code.String()+")") ||
+			!strings.Contains(err.Error(), "CONTROL_ADMIN_KEY") || !strings.Contains(err.Error(), "restarted") ||
+			strings.Contains(err.Error(), "batches") {
+			t.Error(code, err)
+		}
+		if key != "" && err != nil && strings.Contains(err.Error(), key) {
+			t.Error("the key is told:", code)
+		}
+	}
+	if stored, imports := fake.Count(); stored != 0 || imports != 0 {
+		t.Error(stored, imports)
+	}
+}
+
+// echo answers an import with a status that quotes what it was sent.
+type echo struct {
+	dspv1.UnimplementedControlAdminServer
+	code  codes.Code
+	calls atomic.Int32
+}
+
+func (e *echo) ImportCampaigns(stream grpc.ClientStreamingServer[dspv1.Campaign, dspv1.ImportSummary]) error {
+	e.calls.Add(1)
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	return status.Errorf(e.code, "got %d values: %q", len(md.Get("authorization")), md.Get("authorization"))
+}
+
+// The metadata holds one value of the key, one call is made, and no error tells
+// the key even if control quotes it.
+func TestImportDoesNotQuoteTheKey(t *testing.T) {
+	const key = "a-key-that-control-quotes-back-0123456789"
+	for _, code := range []codes.Code{
+		codes.Unauthenticated, codes.PermissionDenied, codes.Unavailable, codes.Internal,
+	} {
+		server, fake := grpc.NewServer(), &echo{code: code}
+		dspv1.RegisterControlAdminServer(server, fake)
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = server.Serve(l)
+		}()
+		// A value of the caller does not join the key.
+		ctx := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer other")
+		_, err = controlapi.GRPC(l.Addr().String(), key)(ctx, campaigns(3))
+		server.Stop()
+		<-done
+		if err == nil || strings.Contains(err.Error(), key) || fake.calls.Load() != 1 {
+			t.Error(code, err, fake.calls.Load())
+			continue
+		}
+		refused := code == codes.Unauthenticated || code == codes.PermissionDenied
+		if refused != strings.Contains(err.Error(), "is refused") {
+			t.Error(code, err)
+		}
+		if !refused && !strings.Contains(err.Error(), `got 1 values: ["Bearer ***"]`) {
+			t.Error(code, err)
+		}
 	}
 }
 

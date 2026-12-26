@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -490,4 +491,45 @@ func TestInterruptsOfControl(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A key that the import refuses: the run does not take place, and its record and
+// report say why without the key. The refusal is that of the real importer.
+func TestImportRefusedInTheRecord(t *testing.T) {
+	t.Parallel()
+	fake := controltest.New(time.Now)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := fake.Serve(l)
+	_, refusal := controlapi.GRPC(l.Addr().String(), controltest.ClientKey)(t.Context(), nil)
+	stop()
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t)
+		s.failSeed = refusal
+		dir := t.TempDir()
+		rec, err := s.runner(dir).Run(t.Context(), updates())
+		if err == nil || !strings.Contains(err.Error(), "is refused (PermissionDenied)") {
+			t.Fatal(err)
+		}
+		refused(t, rec, "is refused (PermissionDenied)")
+		files := 0
+		err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			files++
+			data, err := os.ReadFile(path)
+			for _, key := range []string{controltest.Key, controltest.ClientKey} {
+				if strings.Contains(string(data), key) {
+					t.Error("the key is in", path)
+				}
+			}
+			return err
+		})
+		if err != nil || files == 0 {
+			t.Error(err, files)
+		}
+	})
 }

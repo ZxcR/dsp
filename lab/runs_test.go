@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,23 @@ func TestSeedCommand(t *testing.T) {
 	if code := run(t.Context(), []string{"seed"}, []string{"DSP_CONFIG_DIR=../configs", environ[1]}, io.Discard, &errs); code != exitError ||
 		!strings.Contains(errs.String(), "DSP_LAB_CONTROL_KEY") {
 		t.Errorf("code %d: %s", code, errs.String())
+	}
+	// A wrong key is refused by the API already; a key of a client passes its
+	// reads and is refused by the import.
+	_, imports := fake.Count()
+	for key, want := range map[string]string{
+		"a-wrong-key-that-must-not-be-printed-012345": "is refused",
+		controltest.ClientKey:                         "is refused (PermissionDenied)",
+	} {
+		var out, logs strings.Builder
+		bad := append(slices.Clone(environ), "DSP_LAB_CONTROL_KEY="+key)
+		code := run(t.Context(), []string{"seed", "--campaigns", "100", "--profiles", "0"}, bad, &out, &logs)
+		if code != exitError || !strings.Contains(logs.String(), want) || strings.Contains(out.String()+logs.String(), key) {
+			t.Errorf("code %d, want %q: %s %s", code, want, out.String(), logs.String())
+		}
+	}
+	if _, got := fake.Count(); got != imports {
+		t.Error("a refused key has imported", got-imports)
 	}
 }
 

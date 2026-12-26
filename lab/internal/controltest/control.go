@@ -22,14 +22,19 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 )
 
-// Key of the administrator of the fake.
-const Key = "test-key-of-the-administrator-0123456789"
+// Key of the administrator of the fake, and the key of a client of it, which
+// sees no campaign of others and may not import.
+const (
+	Key       = "test-key-of-the-administrator-0123456789"
+	ClientKey = "test-key-of-a-client-of-the-stand-012345"
+)
 
 // Campaign as the fake keeps it.
 type Campaign struct {
@@ -157,7 +162,12 @@ func (c *Control) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 	}
-	if req.Header.Get("Authorization") != "Bearer "+Key {
+	switch req.Header.Get("Authorization") {
+	case "Bearer " + Key:
+	case "Bearer " + ClientKey:
+		problem(w, http.StatusNotFound, "no such campaign")
+		return
+	default:
 		problem(w, http.StatusUnauthorized, "no valid key")
 		return
 	}
@@ -285,6 +295,18 @@ func reply(w http.ResponseWriter, code int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+// authorize checks the metadata of a gRPC call as docs/decisions/019, 14 says.
+func authorize(ctx context.Context) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	switch values := md.Get("authorization"); {
+	case len(values) == 1 && values[0] == "Bearer "+Key:
+		return nil
+	case len(values) == 1 && values[0] == "Bearer "+ClientKey:
+		return status.Error(codes.PermissionDenied, "the key of a client")
+	}
+	return status.Error(codes.Unauthenticated, "no valid key")
+}
+
 // Serve is ControlAdmin on the listener; stop ends it.
 func (c *Control) Serve(l net.Listener) (stop func()) {
 	server := grpc.NewServer()
@@ -306,6 +328,9 @@ type admin struct {
 }
 
 func (a admin) ImportCampaigns(stream grpc.ClientStreamingServer[dspv1.Campaign, dspv1.ImportSummary]) error {
+	if err := authorize(stream.Context()); err != nil {
+		return err
+	}
 	var list []*dspv1.Campaign
 	for {
 		m, err := stream.Recv()
