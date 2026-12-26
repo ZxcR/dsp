@@ -24,6 +24,7 @@ func TestCheck(t *testing.T) {
 	}
 	for name, change := range map[string]func(*config.Config){
 		"address": func(c *config.Config) { c.Control.HTTPAddr = "" },
+		"grpc":    func(c *config.Config) { c.Control.GRPCAddr = "" },
 		"body":    func(c *config.Config) { c.Control.MaxBodyBytes = 0 },
 		"upload":  func(c *config.Config) { c.Control.MaxUploadBytes = 0 },
 		"page":    func(c *config.Config) { c.Control.PageSize = 0 },

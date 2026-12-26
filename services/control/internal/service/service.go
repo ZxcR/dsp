@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+
+	dspv1 "dsp-lab/gen/dsp/v1"
 
 	"dsp-lab/platform/bizclock"
 	"dsp-lab/platform/blob"
@@ -24,6 +27,7 @@ import (
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/control/internal/api"
 	"dsp-lab/services/control/internal/db"
+	"dsp-lab/services/control/internal/importer"
 	"dsp-lab/services/control/internal/keys"
 	"dsp-lab/services/control/internal/publish"
 	"dsp-lab/services/control/internal/snapshot"
@@ -54,6 +58,8 @@ func check(cfg *config.Config) error {
 	switch {
 	case c.HTTPAddr == "":
 		return errors.New("control.http_addr is not set")
+	case c.GRPCAddr == "":
+		return errors.New("control.grpc_addr is not set")
 	case c.MaxBodyBytes < 1 || c.MaxUploadBytes < 1:
 		return errors.New("control.max_body_bytes and max_upload_bytes: want 1 or more")
 	case c.PageSize < 1 || c.ImportBatch < 1:
@@ -122,6 +128,12 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	}
 	app.Log.Info("listening", "http_addr", listener.Addr().String())
 
+	stopImport, err := serveImport(ctx, app, pool, exchanges)
+	if err != nil {
+		return errors.Join(err, listener.Close())
+	}
+	defer stopImport()
+
 	// The database may be down: the program stays up and answers 503.
 	keyCtx, stopKey := context.WithCancel(ctx)
 	set := make(chan struct{})
@@ -146,6 +158,48 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 
 	app.SetReady(true)
 	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, time.Duration(cfg.Control.DrainS)*time.Second)
+}
+
+// serveImport serves ControlAdmin on an address of its own: it has no keys and
+// is not for the public. The returned function stops it: the imports in work
+// have the time of the drain.
+func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchanges []config.Exchange) (func(), error) {
+	cfg := app.Config.Control
+	// All enabled exchanges trade in the currency of an advertiser (decision
+	// 018, 5): any of them names it.
+	var currency string
+	for _, e := range exchanges {
+		if e.Enabled {
+			currency = e.Currency
+		}
+	}
+	ids := make([]uint32, len(exchanges))
+	for i, e := range exchanges {
+		ids[i] = uint32(e.ID)
+	}
+	server, err := importer.New(importer.Options{
+		Pool: pool, ExchangeIDs: ids, Currency: currency, Batch: cfg.ImportBatch, Errors: app.Errors,
+	})
+	if err != nil {
+		return nil, err
+	}
+	listener, err := (&net.ListenConfig{}).Listen(context.WithoutCancel(ctx), "tcp", cfg.GRPCAddr)
+	if err != nil {
+		return nil, fmt.Errorf("cannot listen on control.grpc_addr: %w", listenReason(err))
+	}
+	app.Log.Info("listening for imports", "grpc_addr", listener.Addr().String())
+	g := grpc.NewServer()
+	dspv1.RegisterControlAdminServer(g, server)
+	served := make(chan error, 1)
+	go func() { served <- g.Serve(listener) }()
+	return func() {
+		cut := time.AfterFunc(time.Duration(cfg.DrainS)*time.Second, g.Stop)
+		g.GracefulStop()
+		cut.Stop()
+		if err := <-served; err != nil {
+			app.Log.Error("grpc server", "error", err.Error())
+		}
+	}, nil
 }
 
 // newPublisher is nil without Kafka: the API works, the changes wait in outbox
@@ -264,11 +318,15 @@ func serve(ctx context.Context, logger *slog.Logger, server *http.Server, listen
 // listenError drops the address, which the error of the net package quotes: a
 // secret may have been put there by mistake.
 func listenError(err error) error {
+	return fmt.Errorf("cannot listen on control.http_addr: %w", listenReason(err))
+}
+
+func listenReason(err error) error {
 	reason := errors.New("invalid address")
 	for _, known := range []error{syscall.EADDRINUSE, syscall.EACCES, syscall.EADDRNOTAVAIL} {
 		if errors.Is(err, known) {
 			reason = known
 		}
 	}
-	return fmt.Errorf("cannot listen on control.http_addr: %w", reason)
+	return reason
 }

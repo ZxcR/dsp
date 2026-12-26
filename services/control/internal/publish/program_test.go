@@ -2,11 +2,16 @@ package publish_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/control/internal/service"
 )
@@ -41,7 +46,8 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 	go func() {
 		done <- obs.RunWith(ctx, "control", []string{
 			"DSP_CONFIG_DIR=../../../../configs", "DSP_PROFILE=laptop",
-			"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0",
+			"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_GRPC_ADDR=127.0.0.1:0",
+			"DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0",
 			"DSP_FILES_DIR=" + f.dir, "DSP_KAFKA_BROKERS=" + brokers, "DSP_SNAPSHOT_HEARTBEAT_MS=200",
 			"DSP_POSTGRES_ADDR=" + s.cfg.Addr, "DSP_POSTGRES_USER=" + s.cfg.User,
 			"DSP_POSTGRES_DATABASE=" + s.cfg.Database, "DSP_POSTGRES_PASSWORD=" + dbPassword,
@@ -54,6 +60,30 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 	if got := load(t, f.dir); byID(got)[uint32(c.ID)] == nil {
 		t.Errorf("snapshot %v", got)
 	}
+	// ControlAdmin of the program takes an import.
+	var address string
+	wait(t, "the address of imports", func() bool {
+		for line := range strings.Lines(out.String()) {
+			var v map[string]any
+			if json.Unmarshal([]byte(line), &v) == nil && v["msg"] == "listening for imports" {
+				address, _ = v["grpc_addr"].(string)
+			}
+		}
+		return address != ""
+	})
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := send(t, dspv1.NewControlAdminClient(conn), imported(900, 90))
+	if err != nil || got.Imported != 1 {
+		t.Fatal(got, err)
+	}
+	wait(t, "the imported campaign", func() bool { return log.has(900, 1) })
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	stop()
 	select {
 	case err := <-done:

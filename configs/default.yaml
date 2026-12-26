@@ -27,6 +27,7 @@ bidder:
 
 control:
   http_addr: ":8080"              # публичный API
+  grpc_addr: ":8081"              # ControlAdmin для lab, без ключей: наружу не публиковать
   max_body_bytes: 65536           # тело запроса JSON
   max_upload_bytes: 1073741824    # файл со списком пользователей
   page_size: 100                  # кампаний в одном ответе списка

@@ -68,7 +68,8 @@ type program struct {
 func environment(cfg config.Postgres, dir, key string) []string {
 	return []string{
 		"DSP_CONFIG_DIR=../../../../configs",
-		"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0",
+		"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_GRPC_ADDR=127.0.0.1:0",
+		"DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0",
 		"DSP_FILES_DIR=" + dir, "DSP_CONTROL_ADMIN_KEY=" + key,
 		"DSP_POSTGRES_ADDR=" + cfg.Addr, "DSP_POSTGRES_USER=" + cfg.User,
 		"DSP_POSTGRES_DATABASE=" + cfg.Database, "DSP_POSTGRES_PASSWORD=" + dbPassword,

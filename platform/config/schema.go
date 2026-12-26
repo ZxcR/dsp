@@ -115,6 +115,7 @@ type Analytics struct {
 type Control struct {
 	Program        `yaml:",inline"`
 	HTTPAddr       string `yaml:"http_addr"`
+	GRPCAddr       string `yaml:"grpc_addr"`        // ControlAdmin, for lab; not for the public
 	MaxBodyBytes   int64  `yaml:"max_body_bytes"`   // of a JSON request
 	MaxUploadBytes int64  `yaml:"max_upload_bytes"` // of a list of users
 	PageSize       int    `yaml:"page_size"`        // campaigns in one answer of the list
