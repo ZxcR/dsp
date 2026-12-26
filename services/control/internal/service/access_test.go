@@ -370,6 +370,15 @@ func TestImportWhenTheKeyCannotBeChecked(t *testing.T) {
 			t.Errorf("%v after %v", err, took)
 		}
 	})
+	// Last: the database of g has no keys after it.
+	t.Run("another failure", func(t *testing.T) {
+		if _, err := g.pool.Exec(t.Context(), "ALTER TABLE api_key RENAME TO api_key_gone"); err != nil {
+			t.Fatal(err)
+		}
+		sub := *g
+		sub.t = t
+		sub.refused(g.client, codes.Internal, bearer(adminKey))
+	})
 	if s := g.logs.String(); !strings.Contains(s, "cannot check the key") || strings.Contains(s, adminKey) {
 		t.Errorf("log: %s", s)
 	}

@@ -16,6 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	grpcstatus "google.golang.org/grpc/status"
+
+	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/migrate/pgmigrate"
 	"dsp-lab/platform/obs"
@@ -243,6 +250,52 @@ func TestAdminKeyOfTheProgram(t *testing.T) {
 	if n := s.count("SELECT count(*) FROM api_key WHERE key_sha256 = $1", keys.Hash(second)); n != 1 {
 		t.Errorf("%d rows with the hash", n)
 	}
+}
+
+// Until the program has set its key, the one of an earlier start is still in
+// force in the database: neither the API nor the import takes it.
+func TestEarlierKeyWhileTheProgramStarts(t *testing.T) {
+	s := newStand(t) // adminKey is in force
+	const second = "another-key-of-the-administrator-000000"
+	// The program waits for the lock of keys.SetAdmin.
+	const adminLock int64 = 0x6473706b6579
+	conn, err := s.pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(t.Context(), "SELECT pg_advisory_lock($1)", adminLock); err != nil {
+		t.Fatal(err)
+	}
+	p := startProgram(t, environment(s.cfg, t.TempDir(), second))
+	c := client(t)
+	dialed, err := grpc.NewClient(p.logged("listening for imports", "grpc_addr"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dialed.Close() }()
+	answers := func(key string, http int, code codes.Code) {
+		t.Helper()
+		if got := status(t, c, p.api+"/v1/campaigns", key); got != http {
+			t.Errorf("API, key %.5q: %d, want %d", key, got, http)
+		}
+		stream, err := dspv1.NewControlAdminClient(dialed).ImportCampaigns(
+			metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer "+key))
+		if err == nil {
+			_, err = stream.CloseAndRecv()
+		}
+		if grpcstatus.Code(err) != code {
+			t.Errorf("import, key %.5q: %v, want %v", key, err, code)
+		}
+	}
+	answers(adminKey, 503, codes.Unavailable)
+	if _, err := conn.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", adminLock); err != nil {
+		t.Fatal(err)
+	}
+	p.logged("the key of the administrator is in force", "msg")
+	answers(adminKey, 401, codes.Unauthenticated)
+	answers(second, 200, codes.OK)
 }
 
 // SIGTERM, which cancels the context of obs, lets a request in work finish.
