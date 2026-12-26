@@ -1064,6 +1064,9 @@ func TestStopDuringResync(t *testing.T) {
 		if b.indexed(1) || !b.indexed(2) {
 			t.Fatal(b.indexed(1), b.indexed(2))
 		}
+		// A heartbeat of the new topic is not enough before its end.
+		b.heartbeat(0, 0)
+		b.want(2, "")
 		b.kill(true, 1)
 		b.want(2, "")
 		if b.refusals(admission.KillSwitch) != 2 {
