@@ -28,6 +28,7 @@ import (
 	"dsp-lab/platform/blob"
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/control/internal/catalog"
+	"dsp-lab/services/control/internal/db"
 	"dsp-lab/services/control/internal/publish"
 	"dsp-lab/services/control/internal/snapshot"
 )
@@ -614,4 +615,67 @@ func TestChangeBetweenTheOffsetsAndTheReading(t *testing.T) {
 	}
 	log := follow(t, from)
 	wait(t, "the pause behind the offsets", func() bool { return log.has(c.ID, uint64(c.Version)) })
+}
+
+// A snapshot of more campaigns than are read at once shows one moment of the
+// database. Neighbours in two parts of the reading are changed in pairs, in one
+// transaction, while the writer is between the parts: the snapshot has every
+// pair as it was before, or the parts were read at different moments.
+func TestSnapshotOfManyCampaignsIsOfOneMoment(t *testing.T) {
+	// More than two parts of 500 (decision 019, 19): the neighbours 500 and
+	// 501, 1000 and 1001 fall into different ones.
+	const campaigns, old, changed = 1100, 1_000_000, 2_000_000
+	pairs := []uint32{500, 501, 1000, 1001}
+	s := newStand(t)
+	adv := s.advertiser()
+	s.exec(`INSERT INTO campaign (advertiser_id, name, status, goal, goal_price_micros, max_bid_micros,
+    daily_budget_micros, starts_at)
+SELECT $1, 'c', 'active', 'cpm', 100000000, $2, 5000000, '2020-01-01' FROM generate_series(1, $3)`,
+		adv, old, campaigns)
+	s.exec(`INSERT INTO creative (campaign_id, width, height, image_url, landing_url, adomain, moderation)
+SELECT id, 300, 250, 'https://cdn.example/a.jpg', 'https://adv.example/', 'adv.example', 'approved' FROM campaign`)
+
+	// The writer reaches the database by a way that stops at the first reading
+	// of creatives: the first part of the campaigns is read by then.
+	way := newProxy(t)
+	cfg := s.cfg
+	cfg.Addr = way.listener.Addr().String()
+	pool, err := db.Open(t.Context(), cfg, dbPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	var done atomic.Bool
+	way.trap.Store(&trap{text: []byte("FROM creative WHERE campaign_id = ANY"), do: func() {
+		tag, err := s.pool.Exec(context.Background(),
+			"UPDATE campaign SET max_bid_micros = $1, version = version + 1 WHERE id = ANY($2)",
+			changed, []int32{500, 501, 1000, 1001})
+		if err != nil || tag.RowsAffected() != int64(len(pairs)) {
+			t.Errorf("the change: %v, %v", tag, err)
+		}
+		done.Store(true)
+	}})
+	f := newFiles(t)
+	w, _ := s.writer(f, bizclock.Settings{}, func(o *snapshot.Options) { o.Pool = pool })
+
+	check := func(want int64, version uint64) {
+		t.Helper()
+		write(t, w)
+		got := byID(load(t, f.dir))
+		if len(got) != campaigns {
+			t.Fatalf("%d campaigns in the snapshot, want %d", len(got), campaigns)
+		}
+		for _, id := range pairs {
+			if c := got[id]; c.GetMaxBidMicros() != want || c.GetVersion() != version {
+				t.Errorf("campaign %d: bid %d of version %d, want %d of %d", id, c.GetMaxBidMicros(), c.GetVersion(),
+					want, version)
+			}
+		}
+	}
+	check(old, 1)
+	if !done.Load() {
+		t.Fatal("nothing was changed during the reading: the test does not test")
+	}
+	// The change is there for the next one.
+	check(changed, 2)
 }

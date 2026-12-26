@@ -406,6 +406,14 @@ type proxy struct {
 	// that much later. held is told when it starts to wait.
 	delay atomic.Int64
 	held  chan struct{}
+	// Set: what runs before the next piece of a client that holds text is
+	// passed to the server.
+	trap atomic.Pointer[trap]
+}
+
+type trap struct {
+	text []byte
+	do   func()
 }
 
 func newProxy(t *testing.T) *proxy {
@@ -444,6 +452,9 @@ func newProxy(t *testing.T) *proxy {
 			})
 			p.wg.Go(func() { // client to server
 				pipe(out, in, func(b []byte) {
+					if t := p.trap.Load(); t != nil && bytes.Contains(b, t.text) && p.trap.CompareAndSwap(t, nil) {
+						t.do()
+					}
 					if bytes.Contains(b, []byte("SELECT 1\x00")) {
 						if d := p.delay.Swap(0); d != 0 {
 							slow.Store(d)
