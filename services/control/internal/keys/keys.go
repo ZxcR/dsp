@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,6 +43,16 @@ type Principal struct {
 // Owns reports whether the principal may see what belongs to the advertiser.
 func (p Principal) Owns(advertiserID int32) bool {
 	return p.Role == Admin || p.AdvertiserID == advertiserID
+}
+
+// Bearer takes the key out of the value of an authorization header, "Bearer
+// <key>".
+func Bearer(header string) (key string, ok bool) {
+	scheme, key, _ := strings.Cut(header, " ")
+	if !strings.EqualFold(scheme, "Bearer") || key == "" {
+		return "", false
+	}
+	return key, true
 }
 
 // Hash is what the database keeps of a key.

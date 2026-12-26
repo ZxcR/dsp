@@ -23,7 +23,7 @@ import (
 func serving(t *testing.T, server dspv1.ControlAdminServer, errs *obs.Throttle) dspv1.ControlAdminClient {
 	t.Helper()
 	listener := listen(t)
-	imported := startImports(server, listener, errs)
+	imported := startImports(server, listener, open, errs)
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)

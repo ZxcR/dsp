@@ -134,7 +134,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	}
 	app.Log.Info("listening", "http_addr", listener.Addr().String())
 
-	imported, err := serveImport(ctx, app, pool, exchanges)
+	imported, err := serveImport(ctx, app, pool, exchanges, ready.Load)
 	if err != nil {
 		return errors.Join(err, listener.Close())
 	}
@@ -174,9 +174,11 @@ type imports struct {
 	served chan error // what Serve returned
 }
 
-// serveImport serves ControlAdmin on an address of its own: it has no keys and
-// is not for the public.
-func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchanges []config.Exchange) (*imports, error) {
+// serveImport serves ControlAdmin on an address of its own, which is not for
+// the public: a call needs the key of the administrator all the same.
+func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchanges []config.Exchange,
+	ready func() bool,
+) (*imports, error) {
 	cfg := app.Config.Control
 	// All enabled exchanges trade in the currency of an advertiser (decision
 	// 018, 5): any of them names it.
@@ -202,32 +204,23 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 		return nil, fmt.Errorf("cannot listen on control.grpc_addr: %w", listenReason(err))
 	}
 	app.Log.Info("listening for imports", "grpc_addr", listener.Addr().String())
-	return startImports(server, listener, app.Errors), nil
+	return startImports(server, listener, adminOnly(pool, ready, app.Errors), app.Errors), nil
 }
 
-func startImports(server dspv1.ControlAdminServer, listener net.Listener, errs *obs.Throttle) *imports {
-	// Stop returns only after the handlers: none of them outlives the pool.
-	i := &imports{
-		grpc:   grpc.NewServer(grpc.WaitForHandlers(true), grpc.StreamInterceptor(recovering(errs))),
-		served: make(chan error, 1),
-	}
+func startImports(server dspv1.ControlAdminServer, listener net.Listener, may access, errs *obs.Throttle) *imports {
+	i := &imports{grpc: newGRPC(may, errs), served: make(chan error, 1)}
 	dspv1.RegisterControlAdminServer(i.grpc, server)
 	go func() { i.served <- i.grpc.Serve(listener) }()
 	return i
 }
 
-// recovering answers a call whose handler panicked with Internal: without it
+// recovered, deferred, answers a call that panicked with Internal: without it
 // the panic would end the program, and gRPC does not recover one itself.
-func recovering(errs *obs.Throttle) grpc.StreamServerInterceptor {
-	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
-		defer func() {
-			if recover() != nil {
-				// Not the value of the panic: it may quote what the client sent.
-				errs.Error("panic in the import", "stack", string(debug.Stack()))
-				err = status.Error(codes.Internal, "cannot import")
-			}
-		}()
-		return handler(srv, stream)
+func recovered(errs *obs.Throttle, err *error) {
+	if recover() != nil {
+		// Not the value of the panic: it may quote what the client sent.
+		errs.Error("panic in the import", "stack", string(debug.Stack()))
+		*err = status.Error(codes.Internal, "cannot import")
 	}
 }
 

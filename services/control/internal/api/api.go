@@ -224,8 +224,8 @@ func (a *api) serve(c *call) error {
 	if !a.Ready() {
 		return &Problem{Status: http.StatusServiceUnavailable, Detail: "the service is starting"}
 	}
-	scheme, key, _ := strings.Cut(c.r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "Bearer") || key == "" {
+	key, ok := keys.Bearer(c.r.Header.Get("Authorization"))
+	if !ok {
 		return unauthorized
 	}
 	who, err := keys.Find(c.ctx, a.Pool, key)

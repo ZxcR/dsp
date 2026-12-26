@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/obs"
@@ -50,7 +53,7 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 		done <- obs.RunWith(ctx, "control", []string{
 			"DSP_CONFIG_DIR=../../../../configs", "DSP_PROFILE=laptop",
 			"DSP_CONTROL_HTTP_ADDR=127.0.0.1:0", "DSP_CONTROL_GRPC_ADDR=127.0.0.1:0",
-			"DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0",
+			"DSP_CONTROL_ADMIN_ADDR=127.0.0.1:0", "DSP_CONTROL_ADMIN_KEY=" + adminKey,
 			"DSP_FILES_DIR=" + f.dir, "DSP_KAFKA_BROKERS=" + brokers, "DSP_SNAPSHOT_HEARTBEAT_MS=200",
 			"DSP_POSTGRES_ADDR=" + s.cfg.Addr, "DSP_POSTGRES_USER=" + s.cfg.User,
 			"DSP_POSTGRES_DATABASE=" + s.cfg.Database, "DSP_POSTGRES_PASSWORD=" + dbPassword,
@@ -63,7 +66,8 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 	if got := load(t, f.dir); byID(got)[uint32(c.ID)] == nil {
 		t.Errorf("snapshot %v", got)
 	}
-	// ControlAdmin of the program takes an import.
+	// ControlAdmin of the program takes an import of the administrator.
+	wait(t, "the key", func() bool { return strings.Contains(out.String(), "the key of the administrator is in force") })
 	var address string
 	wait(t, "the address of imports", func() bool {
 		for line := range strings.Lines(out.String()) {
@@ -74,7 +78,12 @@ func TestProgramPublishesAndWritesSnapshots(t *testing.T) {
 		}
 		return address != ""
 	})
-	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+			streamer grpc.Streamer, opts ...grpc.CallOption,
+		) (grpc.ClientStream, error) {
+			return streamer(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+adminKey), desc, cc, method, opts...)
+		}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +150,18 @@ func TestProgramStopsImportsAndRequestsAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	stream, err := dspv1.NewControlAdminClient(conn).ImportCampaigns(t.Context())
+	// Until the key is in force every import is told to come later.
+	logged("the key of the administrator is in force", "msg")
+	client := dspv1.NewControlAdminClient(conn)
+	refused, err := client.ImportCampaigns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := refused.RecvMsg(&dspv1.ImportSummary{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("an import without a key: %v", err)
+	}
+	stream, err := client.ImportCampaigns(metadata.AppendToOutgoingContext(t.Context(),
+		"authorization", "Bearer "+adminKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +173,6 @@ func TestProgramStopsImportsAndRequestsAtOnce(t *testing.T) {
 	wait(t, "the first batch", func() bool { return s.count("SELECT count(*) FROM campaign") == 2 })
 
 	// An upload that keeps coming, so that only the end of the drain stops it.
-	logged("the key of the administrator is in force", "msg")
 	body, writer := io.Pipe()
 	req, err := http.NewRequestWithContext(t.Context(), "POST",
 		"http://"+logged("listening", "http_addr")+"/v1/segments/upload", body)

@@ -97,10 +97,13 @@ func listen(t *testing.T) net.Listener {
 	return l
 }
 
+// open lets every call in: for the tests that are not about the keys.
+func open(context.Context) error { return nil }
+
 func discarded() *obs.Throttle { return obs.NewThrottle(slog.New(slog.DiscardHandler)) }
 
 func idleImports(t *testing.T) *imports {
-	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t), discarded())
+	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t), open, discarded())
 }
 
 // endless is an import that takes messages until it is cut.
@@ -130,7 +133,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 		<-release
 	}), nil)
 	admin := endless{took: make(chan struct{})}
-	imported := startImports(admin, importListener, discarded())
+	imported := startImports(admin, importListener, open, discarded())
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -183,7 +186,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 func TestServeEndsWhenTheGRPCServerFails(t *testing.T) {
 	listener, importListener := listen(t), listen(t)
 	server := newServer(http.NotFoundHandler(), nil)
-	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener, discarded())
+	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener, open, discarded())
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(t.Context(), slog.New(slog.DiscardHandler), server, listener, imported, time.Second)
