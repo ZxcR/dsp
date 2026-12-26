@@ -534,11 +534,6 @@ func TestProduceToHungBroker(t *testing.T) {
 			p := producerOf(t, spec, kgo.MaxBufferedRecords(1))
 			produce(t, p, messages(0, 1)) // connected, topic known
 
-			handle, got := feed()
-			c, _ := consumerOf(t, spec, spec.Name, handle)
-			r := start(t, c)
-			take(t, got, 1)
-
 			pause(t)
 			if err := failsInTime(t, p, secretMessage()); !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("got %v", err)
@@ -551,20 +546,90 @@ func TestProduceToHungBroker(t *testing.T) {
 				t.Error("Ping succeeded")
 			}
 
-			// The consumer stops in bounded time while the broker hangs.
 			started := time.Now()
-			r.stop(t)
-			if took := time.Since(started); took > leaveTimeout+3*time.Second {
-				t.Errorf("Run took %v to stop", took)
-			}
-
-			started = time.Now()
 			err := p.Close(deadline(t, time.Second))
 			if took := time.Since(started); took > 5*time.Second {
 				t.Errorf("Close took %v", took)
 			}
 			if err == nil || !strings.Contains(err.Error(), "records not confirmed") {
 				t.Errorf("Close returned %v", err)
+			}
+		})
+	}
+}
+
+// The consumer stops in bounded time while the broker hangs, wherever the hang
+// catches it.
+func TestConsumerStopsWhileBrokerHangs(t *testing.T) {
+	// closing is what the client may take to close after it left the group.
+	const closing, margin = time.Second, 2 * time.Second
+	down := errors.New("storage is down")
+	for name, tt := range map[string]struct {
+		committed bool          // the broker hangs after the commit, not before
+		handled   error         // returned by the handler
+		limit     time.Duration // of the stop
+		wantErr   func(error) bool
+	}{
+		"between polls": {
+			committed: true,
+			limit:     leaveTimeout + closing + margin,
+			wantErr:   func(err error) bool { return errors.Is(err, context.Canceled) },
+		},
+		"during the commit": {
+			limit: commitTimeout + leaveTimeout + closing + margin,
+			wantErr: func(err error) bool {
+				return errors.Is(err, context.DeadlineExceeded) && strings.Contains(err.Error(), "commit")
+			},
+		},
+		"during the last refresh after an error": {
+			handled: down,
+			limit:   leaveTimeout + closing + margin,
+			wantErr: func(err error) bool { return errors.Is(err, down) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := testTopic(t, 1)
+			produce(t, producerOf(t, spec), messages(0, 1))
+			entered, release := make(chan struct{}), make(chan struct{})
+			c, _ := consumerOf(t, spec, spec.Name, func(context.Context, []Message) error {
+				close(entered)
+				<-release
+				return tt.handled
+			})
+			c.lagInterval = time.Hour
+			committed := make(chan struct{})
+			c.onCommitted = func() { close(committed) }
+			r := start(t, c)
+			await := func(ch chan struct{}, what string) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-time.After(60 * time.Second):
+					t.Fatal("no " + what)
+				}
+			}
+			await(entered, "batch")
+			if tt.committed {
+				close(release)
+				await(committed, "commit")
+				pause(t)
+			} else {
+				pause(t)
+				close(release)
+				// Into the request that hangs now.
+				<-time.After(500 * time.Millisecond)
+			}
+
+			started := time.Now()
+			r.cancel()
+			err := r.wait(t)
+			if took := time.Since(started); took > tt.limit {
+				t.Errorf("Run took %v to stop, limit %v", took, tt.limit)
+			} else {
+				t.Logf("stopped in %v", took)
+			}
+			if !tt.wantErr(err) {
+				t.Errorf("Run returned %v", err)
 			}
 		})
 	}

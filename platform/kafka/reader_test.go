@@ -831,7 +831,11 @@ func TestReaderSickPartitionDoesNotDelayTheOthers(t *testing.T) {
 					case <-stuck: // of a request that may be over by now
 					default:
 					}
-					<-stuck
+					select {
+					case <-stuck:
+					case <-time.After(60 * time.Second):
+						t.Fatal("no request of partition 1 is hanging")
+					}
 				}
 				before := len(got.values(t)[0])
 				written := time.Now()
@@ -866,18 +870,30 @@ func TestReaderSickPartitionDoesNotDelayTheOthers(t *testing.T) {
 	}
 }
 
-// Long polls of idle partitions must not queue one behind another.
+// Long polls of idle partitions must not queue one behind another. The polls
+// are made long here: a partition with a connection of its own is answered as
+// soon as it has data, one that queues waits for whole polls of others.
 func TestReaderIdlePartitionsDoNotDelayEachOther(t *testing.T) {
 	spec := testTopic(t, 6)
 	p := producerOf(t, spec)
 	var got sink
-	r := startReader(t, broker(t), spec.Name, nil, got.handle)
+	var long atomic.Bool
+	r := startReader(t, broker(t), spec.Name, nil, got.handle, func(r *Reader) {
+		r.send = func(ctx context.Context, cl *kgo.Client, partition, broker int32, req kmsg.Request) (kmsg.Response, error) {
+			if fetch, ok := req.(*kmsg.FetchRequest); ok && long.Load() {
+				fetch.MaxWaitMillis = 3000
+			}
+			return sendRequest(ctx, cl, partition, broker, req)
+		}
+	})
 	r.awaitCaughtUp(t)
+	long.Store(true)
+	<-time.After(2 * fetchWait) // every partition is in a long poll by now
 	for i := range 6 {
 		written := time.Now()
 		fill(t, p, int32(5-i), i, i+1)
 		await(t, "the message", func() bool { return len(got.all()) == i+1 })
-		if took := time.Since(written); took > time.Second {
+		if took := time.Since(written); took > 2*time.Second {
 			t.Errorf("message %d took %v", i, took)
 		}
 	}
@@ -923,6 +939,73 @@ func TestReaderHandlesNothingAfterAFailedBatch(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("%d calls of the handler", n)
+	}
+}
+
+// The answer that shows a reset of the log can come together with the deadline
+// of its request. It ends Run all the same. The answers here are those of the
+// broker, held until the deadline and changed where the broker cannot.
+func TestReaderResetAnsweredAtTheDeadline(t *testing.T) {
+	// late holds the answer until the deadline of its request.
+	late := func(ctx context.Context, resp kmsg.Response, err error) (kmsg.Response, error) {
+		<-ctx.Done()
+		return resp, err
+	}
+	endListing := func(req kmsg.Request) bool {
+		list, ok := req.(*kmsg.ListOffsetsRequest)
+		return ok && list.Topics[0].Partitions[0].Timestamp == logEnd
+	}
+	for name, tt := range map[string]struct {
+		offsets map[int32]int64
+		// spoil answers the requests of the partition after they reached the broker.
+		spoil func(ctx context.Context, req kmsg.Request, resp kmsg.Response, err error) (kmsg.Response, error)
+	}{
+		"the topic was recreated": {nil, func(ctx context.Context, _ kmsg.Request, resp kmsg.Response, err error) (kmsg.Response, error) {
+			if m, ok := resp.(*kmsg.MetadataResponse); ok && err == nil {
+				m.Topics[0].TopicID[0]++
+				return late(ctx, resp, err)
+			}
+			return resp, err
+		}},
+		"an offset past the end": {map[int32]int64{0: 5}, func(ctx context.Context, req kmsg.Request, resp kmsg.Response, err error) (kmsg.Response, error) {
+			if endListing(req) {
+				return late(ctx, resp, err)
+			}
+			return resp, err
+		}},
+		// The fetch is refused, and the log turns out to end before the position.
+		"the end was lost": {map[int32]int64{0: 3}, func() func(context.Context, kmsg.Request, kmsg.Response, error) (kmsg.Response, error) {
+			refused := false // one goroutine reads the only partition
+			return func(ctx context.Context, req kmsg.Request, resp kmsg.Response, err error) (kmsg.Response, error) {
+				if f, ok := resp.(*kmsg.FetchResponse); ok && err == nil {
+					f.Topics[0].Partitions[0].ErrorCode = kerr.OffsetOutOfRange.Code
+					refused = true
+				}
+				if refused && endListing(req) {
+					resp.(*kmsg.ListOffsetsResponse).Topics[0].Partitions[0].Offset = 1
+					return late(ctx, resp, err)
+				}
+				return resp, err
+			}
+		}()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := testTopic(t, 1)
+			fill(t, producerOf(t, spec), 0, 0, 3)
+			var got sink
+			r := startReader(t, broker(t), spec.Name, tt.offsets, got.handle, func(r *Reader) {
+				r.send = func(ctx context.Context, cl *kgo.Client, partition, broker int32, req kmsg.Request) (kmsg.Response, error) {
+					resp, err := sendRequest(ctx, cl, partition, broker, req)
+					if partition < 0 {
+						return resp, err
+					}
+					return tt.spoil(ctx, req, resp, err)
+				}
+			})
+			if err := r.wait(t); !errors.Is(err, ErrLogReset) || !errors.Is(r.Err(), ErrLogReset) {
+				t.Errorf("Run returned %v, Err %v", err, r.Err())
+			}
+		})
 	}
 }
 

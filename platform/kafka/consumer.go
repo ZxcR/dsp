@@ -60,6 +60,7 @@ type Consumer struct {
 	lagInterval time.Duration
 	onAssigned  func([]int32)
 	onRefresh   func()
+	onCommitted func()
 	opts        []kgo.Opt
 }
 
@@ -119,6 +120,10 @@ func newConsumer(cfg ConsumerConfig) (*Consumer, error) {
 //
 // A stop by ctx removes the lag series. After an error they stay, with their
 // state, so that a consumer that keeps failing still shows its growing lag.
+//
+// Once ctx is done and Handle has returned, Run returns within 11 seconds even
+// if Kafka hangs: a commit that was started gets the rest of its 5 seconds,
+// leaving the group 5 more and closing the client 1.
 func (c *Consumer) Run(ctx context.Context) (err error) {
 	s := newSession()
 	c.lag.newSession()
@@ -135,9 +140,10 @@ func (c *Consumer) Run(ctx context.Context) (err error) {
 		stopLag()
 		wg.Wait()
 		stopped := ctx.Err() != nil && errors.Is(err, ctx.Err())
-		if !stopped {
-			// The last word of this member: it may never live until a tick.
-			c.refreshLag(context.WithoutCancel(ctx), adm)
+		if ctx.Err() == nil {
+			// The last word of this member: it may never live until a tick. A
+			// stop does not wait for it, also one that comes meanwhile.
+			c.refreshLag(ctx, adm)
 		}
 		shutdown(cl)
 		if stopped {
@@ -218,6 +224,9 @@ func (c *Consumer) consume(ctx context.Context, cl *kgo.Client) error {
 			return fmt.Errorf("kafka: commit %s: %w", c.cfg.Topic, err)
 		}
 		c.lag.committed(batch)
+		if c.onCommitted != nil {
+			c.onCommitted()
+		}
 		cl.AllowRebalance()
 	}
 }

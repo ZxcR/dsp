@@ -370,9 +370,9 @@ func (r *Reader) metadata(ctx context.Context, cl *kgo.Client, partition int32) 
 // locate finds the leader of a partition and, the first time, where to start
 // and where the partition ends now.
 func (r *Reader) locate(ctx context.Context, c *cursor) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	topic, err := r.metadata(ctx, c.cl, c.partition)
+	topic, err := r.metadata(rctx, c.cl, c.partition)
 	if err != nil {
 		return err
 	}
@@ -394,11 +394,11 @@ func (r *Reader) locate(ctx context.Context, c *cursor) error {
 		return nil
 	}
 
-	start, err := r.listOffset(ctx, c, leader, logStart)
+	start, err := r.listOffset(rctx, c, leader, logStart)
 	if err != nil {
 		return err
 	}
-	end, err := r.listOffset(ctx, c, leader, logEnd)
+	end, err := r.listOffset(rctx, c, leader, logEnd)
 	if err != nil {
 		return err
 	}
@@ -514,13 +514,13 @@ func (r *Reader) handle(ctx context.Context, records []*kgo.Record) bool {
 
 // outOfRange decides what a position outside the log means.
 func (r *Reader) outOfRange(ctx context.Context, c *cursor) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	start, err := r.listOffset(ctx, c, c.leader, logStart)
+	start, err := r.listOffset(rctx, c, c.leader, logStart)
 	if err != nil {
 		return err
 	}
-	end, err := r.listOffset(ctx, c, c.leader, logEnd)
+	end, err := r.listOffset(rctx, c, c.leader, logEnd)
 	if err != nil {
 		return err
 	}
