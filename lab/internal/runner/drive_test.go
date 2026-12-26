@@ -202,11 +202,17 @@ func TestPauseCheckOnTheStand(t *testing.T) {
 		}, "пауза без ответа API у 5 кампаний"},
 		"fewer campaigns bid than asked": {updates(), func(s *stand) { s.cids = func(n int) int { return 1 + n%3 } },
 			"остановлено кампаний 3 из 5"},
-		"the load ends before the limit": {func() Options {
-			o := updates()
-			o.Duration = "19s"
-			return o
-		}(), nil, "кончились раньше предела"},
+		// Stopped 15 s into the measurement, 5 s after the pause.
+		"the load ends before the limit": {updates(), func(s *stand) {
+			s.answer = func(n int, _ *asked) reply {
+				if n == 2000 {
+					if err := s.manager.Stop(); err != nil {
+						s.t.Error(err)
+					}
+				}
+				return reply{}
+			}
+		}, "кончились раньше предела"},
 		"the bidder stops altogether": {updates(), func(s *stand) {
 			// Nothing 20 s after the first request.
 			var began time.Time
@@ -302,6 +308,68 @@ func slow(d time.Duration) func(s *stand) {
 				return d
 			}
 			return 0
+		}
+	}
+}
+
+// The lag of the edits is told: how much of it is the wait for the call about
+// the same campaign before.
+func TestLagOfEdits(t *testing.T) {
+	t.Parallel()
+	drive(t, updates("seed.campaigns=10", "seed.advertisers=10"), slow(2*time.Second),
+		func(t *testing.T, _ *stand, rec *record.Record) {
+			e := rec.Control.Edits
+			if e.Lagged == 0 || e.LaggedByWait != e.Lagged || e.LagP50Us > e.LagP99Us || e.LagP99Us > e.MaxLagUs ||
+				e.LagP99Us <= editLag.Microseconds() || e.MaxWaitUs != e.MaxLagUs {
+				t.Errorf("%+v", e)
+			}
+			report := record.Markdown(record.NewResult(rec))
+			for _, want := range []string{"p50 / p99 / наибольшее", "по той же кампании"} {
+				if !strings.Contains(report, want) {
+					t.Error("no", want)
+				}
+			}
+		})
+	sorted := make([]int64, 200)
+	for i := range sorted {
+		sorted[i] = int64(i + 1)
+	}
+	if percentile(sorted, 50) != 100 || percentile(sorted, 99) != 198 || percentile(sorted, 100) != 200 ||
+		percentile(sorted[:1], 50) != 1 || percentile(nil, 99) != 0 {
+		t.Error("percentile")
+	}
+}
+
+// Lost answers after the limit are told and fail nothing of the pause; those
+// before it are not told.
+func TestUnansweredAfterThePause(t *testing.T) {
+	t.Parallel()
+	drive(t, updates(), func(s *stand) {
+		s.answer = func(n int, _ *asked) reply { return reply{lost: n%50 == 0} }
+	}, func(t *testing.T, _ *stand, rec *record.Record) {
+		p, got := rec.Control.Pause, pauseCheck(t, rec)
+		lost := int(rec.Exchange.Total.Errors + rec.Exchange.Warmup.Errors)
+		// 100 a second, 40 s after the warm-up, the limit ends 20 s into them.
+		if p.UnansweredAfter < lost/4 || p.UnansweredAfter > lost*6/10 {
+			t.Error(p.UnansweredAfter, "of", lost)
+		}
+		if got.Status != record.OK || !strings.Contains(got.Detail,
+			"запросов без ответа: "+strconv.Itoa(p.UnansweredAfter)+",") {
+			t.Error(got)
+		}
+	})
+}
+
+// The pause and its limit must end before the load does.
+func TestPauseThatCannotBeChecked(t *testing.T) {
+	t.Parallel()
+	r := newStand(t).runner(t.TempDir())
+	for at, ok := range map[string]bool{"19999ms": true, "20s": false, "25s": false, "31s": false} {
+		o := updates("control.pause.at=" + at)
+		o.Duration = "30s"
+		_, err := r.prepare(o)
+		if ok != (err == nil) || (err != nil && !strings.Contains(err.Error(), "control.pause.at")) {
+			t.Error(at, err)
 		}
 	}
 }

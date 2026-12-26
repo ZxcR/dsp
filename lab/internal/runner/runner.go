@@ -154,10 +154,8 @@ func (r *Runner) prepare(o Options) (plan, error) {
 	if err := r.API.Ready(); err != nil {
 		return p, err
 	}
-	if s := p.settings.Scenario; s.Control != nil {
-		if at := time.Duration(s.Control.Pause.At); at >= time.Duration(s.Duration) {
-			return p, fmt.Errorf("control.pause.at %v is not before the end of the measurement %v", at, time.Duration(s.Duration))
-		}
+	if err := pauseFits(p.settings.Scenario); err != nil {
+		return p, err
 	}
 	for _, set := range p.sets {
 		key, _, _ := strings.Cut(set, "=")
@@ -170,6 +168,24 @@ func (r *Runner) prepare(o Options) (plan, error) {
 
 // envOnly are the keys of a service that are in no file of configs/.
 var envOnly = []string{"bidder.debug_delay_ms", "bidder.debug_delay_share"}
+
+// pauseFits: no request is sent later than the limit after the pause unless
+// control.pause.at plus limits.pause_s_max is below the duration; the check of
+// the pause would fail for certain.
+func pauseFits(s *settings.Scenario) error {
+	if s.Control == nil || s.Control.Pause.Campaigns <= 0 {
+		return nil
+	}
+	at, length, limit := time.Duration(s.Control.Pause.At), time.Duration(s.Duration), time.Duration(0)
+	if v := s.Limits.PauseSMax; v != nil {
+		limit = time.Duration(*v * float64(time.Second))
+	}
+	if at+limit >= length {
+		return fmt.Errorf("control.pause.at %v plus limits.pause_s_max %v is not before the end of the measurement %v",
+			at, limit, length)
+	}
+	return nil
+}
 
 // ownersOf are the services that read a section at stage 2. snapshot is shared
 // by control and bidder; the other shared sections are read by the bidder, their

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -109,6 +110,7 @@ type reply struct {
 	delay time.Duration
 	shed  bool // 204 and counted as shed
 	nobid bool // 204 instead of a bid at 100 per thousand
+	lost  bool // the connection fails
 	body  string
 }
 
@@ -292,6 +294,9 @@ func (s *stand) bid(req *http.Request) (*http.Response, error) {
 		if cid == 0 {
 			return response(http.StatusNoContent, nil), nil
 		}
+	}
+	if what.lost {
+		return nil, errors.New("connection reset by the test")
 	}
 	switch {
 	case what.body != "":

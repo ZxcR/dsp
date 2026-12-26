@@ -2,6 +2,7 @@ package exchange
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -98,6 +99,37 @@ func TestBidsByCampaign(t *testing.T) {
 		for _, path := range []string{"/run/bids/top", "/run/bids/top?n=0", "/run/bids", "/run/bids?campaigns=1,x"} {
 			if code, _ := get(path); code != http.StatusBadRequest {
 				t.Error(path, code)
+			}
+		}
+	})
+}
+
+// A request without an answer is kept with its moment: its bid is not seen.
+func TestUnansweredRequests(t *testing.T) {
+	bubble(t, func(t *testing.T, f *settings.Files) {
+		b := &bidder{start: time.Now(), do: func(q *asked, n int, _ time.Duration) behaviour {
+			if n%7 == 0 {
+				return behaviour{err: errors.New("connection reset by the test")}
+			}
+			return behaviour{body: bidFor(q, "1000")}
+		}}
+		m := NewManager(t.Context(), config(f, b, &table{}))
+		defer m.Close()
+		req := steady("control.pause.at=1s", "control.pause.campaigns=3", "limits.pause_s_max=2")
+		req.Scenario = "updates"
+		began := time.Now()
+		res := finish(t, m, req)
+		got, err := m.BidsOf([]uint32{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errored := res.Total.Errors + res.Warmup.Errors
+		if errored == 0 || uint64(len(got.UnansweredSentUs)) != errored {
+			t.Fatal(len(got.UnansweredSentUs), "kept of", errored)
+		}
+		for _, sent := range got.UnansweredSentUs {
+			if at := time.UnixMicro(sent); at.Before(began) || sent > got.LastSentUs {
+				t.Fatal(sent)
 			}
 		}
 	})

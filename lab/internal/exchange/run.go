@@ -601,7 +601,7 @@ func (r *run) one(j job) {
 		if bid != nil {
 			campaign, bidID = bid.CampaignID, bid.ID
 		}
-		r.bids.note(sentAt.UnixMicro(), campaign, bidID, reason != answer.OK)
+		r.bids.note(sentAt.UnixMicro(), campaign, bidID, reason != answer.OK, err != nil)
 	}
 	if !lagged {
 		r.segments[j.seg].onTime.add(latency.Microseconds())

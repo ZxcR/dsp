@@ -64,6 +64,7 @@ type driver struct {
 	queue   []uint32 // paused ones that still wait for an edit
 	edits   record.Edits
 	answers []int64 // microseconds
+	lags    []int64 // microseconds, of the edits that were sent
 	pause   record.Pause
 	out     record.Control
 }
@@ -202,8 +203,10 @@ func (d *driver) editFailed(id uint32, queued bool, why string) {
 
 func (d *driver) edit(ctx context.Context, id uint32, queued bool, value uint64, due time.Time) {
 	t := d.targets[id]
+	asked := d.clock()
 	t.busy <- struct{}{}
 	defer func() { <-t.busy }()
+	waited := d.clock().Sub(asked)
 	low, high := d.bounds(t)
 	if high <= low {
 		return // a paused campaign that cannot be edited: it was never drawn
@@ -230,9 +233,13 @@ func (d *driver) edit(ctx context.Context, id uint32, queued bool, value uint64,
 	}
 	lag := sent.Sub(due)
 	d.mu.Lock()
-	d.edits.MaxLagUs = max(d.edits.MaxLagUs, lag.Microseconds())
+	d.lags = append(d.lags, lag.Microseconds())
+	d.edits.MaxWaitUs = max(d.edits.MaxWaitUs, waited.Microseconds())
 	if lag > editLag {
 		d.edits.Lagged++
+		if lag-waited <= editLag {
+			d.edits.LaggedByWait++
+		}
 	}
 	if conflict {
 		d.edits.Conflicts++
@@ -358,10 +365,10 @@ func (d *driver) finish(ctx context.Context, limit *float64) *record.Control {
 	if d.perSecond > 0 {
 		e := d.edits
 		e.PerSecond = d.perSecond
-		if n := len(d.answers); n > 0 {
-			slices.Sort(d.answers)
-			e.P99Us = d.answers[(n*99+99)/100-1]
-		}
+		slices.Sort(d.answers)
+		slices.Sort(d.lags)
+		e.P99Us = percentile(d.answers, 99)
+		e.LagP50Us, e.LagP99Us, e.MaxLagUs = percentile(d.lags, 50), percentile(d.lags, 99), percentile(d.lags, 100)
 		out.Edits = &e
 	}
 	if d.pauses <= 0 {
@@ -391,10 +398,28 @@ func (d *driver) finish(ctx context.Context, limit *float64) *record.Control {
 	}
 	p.Read, p.LastSentUs, p.LastBidUs, p.InvalidSentUs = true, bids.LastSentUs, bids.LastBidUs, bids.InvalidSentUs
 	limitUs := int64(math.Round(*limit * 1e6))
+	first := int64(math.MaxInt64)
 	for i := range p.Campaigns {
 		countBids(&p.Campaigns[i], bids.Campaigns[i].Bids, limitUs)
+		if ack := p.Campaigns[i].AckUs; ack > 0 {
+			first = min(first, ack)
+		}
+	}
+	for _, sent := range bids.UnansweredSentUs {
+		if first < math.MaxInt64 && sent > first+limitUs {
+			p.UnansweredAfter++
+		}
 	}
 	return &out
+}
+
+// percentile is the value of rank ceil(n * p / 100) of the sorted values, 0
+// without values.
+func percentile(sorted []int64, p int) int64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	return sorted[max((len(sorted)*p+99)/100, 1)-1]
 }
 
 // countBids splits the bids of a campaign by the moment of its pause.

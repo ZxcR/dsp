@@ -359,6 +359,11 @@ func pause(r *Record) (string, string) {
 		detail += fmt.Sprintf("; задержка последней ставки после ответа API: худшая %s, средняя %s; "+
 			"до паузы у каждой не меньше %d ставок", seconds(worst), seconds(sum/int64(answered)), fewest)
 	}
+	// A remark, not a failure: see Pause.UnansweredAfter.
+	if p.UnansweredAfter > 0 {
+		detail += fmt.Sprintf("; замечание: после предела отправлено запросов без ответа: %d, "+
+			"ставку в потерянном ответе проверка не видит (показа и денег по ней нет)", p.UnansweredAfter)
+	}
 	if len(problems) > 0 {
 		return Failed, detail + "; " + strings.Join(problems, "; ")
 	}

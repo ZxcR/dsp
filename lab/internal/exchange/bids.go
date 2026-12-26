@@ -31,8 +31,10 @@ type Bids struct {
 	LastSentUs int64  `json:"last_sent_us"` // of any request
 	LastBidUs  int64  `json:"last_bid_us"`  // of any campaign
 	// InvalidSentUs is when the last request with an invalid answer was sent.
-	InvalidSentUs int64          `json:"invalid_sent_us"`
-	Campaigns     []CampaignBids `json:"campaigns"`
+	InvalidSentUs int64 `json:"invalid_sent_us"`
+	// UnansweredSentUs is when each request without an answer was sent.
+	UnansweredSentUs []int64        `json:"unanswered_sent_us,omitempty"`
+	Campaigns        []CampaignBids `json:"campaigns"`
 }
 
 // Count is a campaign and how many bids it has.
@@ -43,12 +45,17 @@ type Count struct {
 
 type bidLog struct {
 	lastSent, lastBid, invalid int64
+	unanswered                 []int64
 	byCampaign                 map[uint32][]BidAt
 }
 
-// note is told under r.mu about one answered request. campaign 0: no bid.
-func (l *bidLog) note(sentUs int64, campaign uint32, bidID string, invalid bool) {
+// note is told under r.mu about one request that is over. campaign 0: no bid;
+// unanswered: the connection failed or the wait ended.
+func (l *bidLog) note(sentUs int64, campaign uint32, bidID string, invalid, unanswered bool) {
 	l.lastSent = max(l.lastSent, sentUs)
+	if unanswered {
+		l.unanswered = append(l.unanswered, sentUs)
+	}
 	if invalid {
 		l.invalid = max(l.invalid, sentUs)
 	}
@@ -87,6 +94,7 @@ func (m *Manager) BidsOf(campaigns []uint32) (Bids, error) {
 	defer r.mu.Unlock()
 	out := Bids{
 		RunID: r.plan.RunID, LastSentUs: r.bids.lastSent, LastBidUs: r.bids.lastBid, InvalidSentUs: r.bids.invalid,
+		UnansweredSentUs: slices.Clone(r.bids.unanswered),
 	}
 	for _, c := range campaigns {
 		// A copy: the run may still append.

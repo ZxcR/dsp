@@ -245,9 +245,17 @@ type Edits struct {
 	Failed    uint64 `json:"failed"`
 	Lagged    uint64 `json:"lagged"`    // sent later than 5 ms after the moment
 	Conflicts uint64 `json:"conflicts"` // 412, then sent again
-	MaxLagUs  int64  `json:"max_lag_us"`
-	P99Us     int64  `json:"p99_us"` // of the answers of control
-	Error     string `json:"first_error,omitempty"`
+	// The lag of an edit is from its moment to its sending, the wait for the
+	// call about the same campaign before it included.
+	LagP50Us int64 `json:"lag_p50_us"`
+	LagP99Us int64 `json:"lag_p99_us"`
+	MaxLagUs int64 `json:"max_lag_us"`
+	// LaggedByWait are those of Lagged that would have kept the schedule without
+	// that wait; MaxWaitUs is the longest of the waits.
+	LaggedByWait uint64 `json:"lagged_by_wait"`
+	MaxWaitUs    int64  `json:"max_wait_us"`
+	P99Us        int64  `json:"p99_us"` // of the answers of control
+	Error        string `json:"first_error,omitempty"`
 }
 
 // Pause is what was paused and what the exchange saw of it. All moments are of
@@ -261,8 +269,12 @@ type Pause struct {
 	LastBidUs  int64            `json:"last_bid_us"`  // of any campaign
 	// InvalidSentUs is when the last request with an invalid answer was sent:
 	// such an answer may hide a bid.
-	InvalidSentUs int64  `json:"invalid_sent_us,omitempty"`
-	Error         string `json:"error,omitempty"`
+	InvalidSentUs int64 `json:"invalid_sent_us,omitempty"`
+	// UnansweredAfter are the requests without an answer that were sent later
+	// than the limit after the first pause. A bid in a lost answer is not seen;
+	// the exchange did not get it, so no impression and no money follow it.
+	UnansweredAfter int    `json:"unanswered_after,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // PausedCampaign is one of them.

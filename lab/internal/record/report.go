@@ -201,7 +201,15 @@ func Markdown(res *Result) string {
 		if e := c.Edits; e != nil {
 			line("| Правок в секунду по сценарию | %d |", e.PerSecond)
 			line("| Правок по расписанию / принято / ошибок | %d / %d / %d |", e.Scheduled, e.Done, e.Failed)
-			line("| Отправлены позже расписания на 5 мс и больше, худшее отставание | %d, %s |", e.Lagged, milliseconds(e.MaxLagUs))
+			share := 0.0
+			if e.Scheduled > 0 {
+				share = float64(e.Lagged) / float64(e.Scheduled)
+			}
+			line("| Отставание отправки правок: p50 / p99 / наибольшее | %s / %s / %s |",
+				milliseconds(e.LagP50Us), milliseconds(e.LagP99Us), milliseconds(e.MaxLagUs))
+			line("| Отправлены позже расписания больше чем на 5 мс | %d (%s) |", e.Lagged, percent(share))
+			line("| Из них только из-за ожидания прошлого запроса по той же кампании; наибольшее ожидание | %d; %s |",
+				e.LaggedByWait, milliseconds(e.MaxWaitUs))
 			line("| Конфликтов версии (412) | %d |", e.Conflicts)
 			line("| p99 ответа `control` на правку | %s |", milliseconds(e.P99Us))
 			if e.Error != "" {

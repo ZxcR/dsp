@@ -111,3 +111,16 @@ func TestPauseOfAnOldRecord(t *testing.T) {
 		t.Fatal(compared.Used, compared.Dropped, err)
 	}
 }
+
+// Requests without an answer are a remark of the check, not a failure of it.
+func TestUnansweredIsARemark(t *testing.T) {
+	t.Parallel()
+	r := paused()
+	if got := Verify(r, "pause")[0]; strings.Contains(got.Detail, "без ответа:") {
+		t.Error(got)
+	}
+	r.Control.Pause.UnansweredAfter = 17
+	if got := Verify(r, "pause")[0]; got.Status != OK || !strings.Contains(got.Detail, "запросов без ответа: 17,") {
+		t.Error(got)
+	}
+}
