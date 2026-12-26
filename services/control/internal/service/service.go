@@ -1,5 +1,6 @@
 // Package service is the work of the program control: it opens its storages,
-// sets the key of the administrator, serves the API and stops it.
+// sets the key of the administrator, serves the API, publishes the changes and
+// writes the snapshots, and stops all of it.
 package service
 
 import (
@@ -10,18 +11,22 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"dsp-lab/platform/bizclock"
 	"dsp-lab/platform/blob"
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/obs"
 	"dsp-lab/services/control/internal/api"
 	"dsp-lab/services/control/internal/db"
 	"dsp-lab/services/control/internal/keys"
+	"dsp-lab/services/control/internal/publish"
+	"dsp-lab/services/control/internal/snapshot"
 )
 
 const (
@@ -33,6 +38,8 @@ const (
 	retryEvery = time.Second
 	// minAdminKey keeps a guessable key out.
 	minAdminKey = 32
+	// snapshotRetry is the pause after a snapshot that failed.
+	snapshotRetry = 5 * time.Second
 )
 
 var errCut = errors.New("requests in work were cut: they did not finish in time")
@@ -51,6 +58,8 @@ func check(cfg *config.Config) error {
 		return errors.New("control.max_body_bytes and max_upload_bytes: want 1 or more")
 	case c.PageSize < 1 || c.ImportBatch < 1:
 		return errors.New("control.page_size and import_batch: want 1 or more")
+	case cfg.Snapshot.FullIntervalS < 1 || cfg.Snapshot.HeartbeatMS < 1:
+		return errors.New("snapshot.full_interval_s and heartbeat_ms: want 1 or more")
 	// A stop must outlast a client that has gone silent.
 	case time.Duration(c.DrainS)*time.Second <= api.IOTimeout:
 		return fmt.Errorf("control.drain_s: want more than %d", api.IOTimeout/time.Second)
@@ -77,6 +86,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	defer pool.Close()
 
 	var files blob.Store
+	var snapshots snapshot.Store // nil without files
 	if cfg.Files.Dir == "" {
 		app.Log.Warn("files.dir is not set (DSP_FILES_DIR): lists of users are refused")
 	} else {
@@ -89,7 +99,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 				app.Log.Warn("closing the file storage", "error", err.Error())
 			}
 		}()
-		files = dir
+		files, snapshots = dir, dir
 	}
 	admin := cfg.Secrets.ControlAdminKey.Reveal()
 	if admin == "" {
@@ -102,6 +112,10 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 		MaxBodyBytes: cfg.Control.MaxBodyBytes, MaxUploadBytes: cfg.Control.MaxUploadBytes,
 		PageSize: cfg.Control.PageSize, Now: now, Ready: ready.Load, Errors: app.Errors, Metrics: app.Metrics,
 	})
+	publisher, err := newPublisher(app, pool, snapshots, now)
+	if err != nil {
+		return err
+	}
 	listener, err := (&net.ListenConfig{}).Listen(context.WithoutCancel(ctx), "tcp", cfg.Control.HTTPAddr)
 	if err != nil {
 		return listenError(err)
@@ -120,8 +134,55 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 		<-set
 	}()
 
+	if publisher != nil {
+		publishCtx, stopPublishing := context.WithCancel(ctx)
+		var publishing sync.WaitGroup
+		publishing.Go(func() { publisher.Run(publishCtx) })
+		defer func() {
+			stopPublishing()
+			publishing.Wait()
+		}()
+	}
+
 	app.SetReady(true)
 	return serve(ctx, app.Log, newServer(handler, app.Errors), listener, time.Duration(cfg.Control.DrainS)*time.Second)
+}
+
+// newPublisher is nil without Kafka: the API works, the changes wait in outbox
+// and, with no heartbeats, the bidders stop in time.
+func newPublisher(app *obs.App, pool *pgxpool.Pool, files snapshot.Store, now func() time.Time) (
+	*publish.Publisher, error,
+) {
+	cfg := app.Config
+	if cfg.Kafka.Brokers == "" {
+		app.Log.Warn("kafka.brokers is not set (DSP_KAFKA_BROKERS): changes are not published")
+		return nil, nil
+	}
+	options := publish.Options{
+		Connect: pool.Config().ConnConfig, Query: pool, Brokers: cfg.Kafka.Brokers,
+		Heartbeat: time.Duration(cfg.Snapshot.HeartbeatMS) * time.Millisecond, Timing: publish.DefaultTiming(),
+		Now: now, Log: app.Log, Errors: app.Errors, Metrics: app.Metrics,
+	}
+	if files == nil {
+		app.Log.Warn("files.dir is not set (DSP_FILES_DIR): no snapshots are written")
+	} else {
+		business, err := bizclock.New(now, bizclock.Settings{
+			EpochMS: cfg.Lab.EpochMS, StartedMS: cfg.Lab.StartedMS, TimeScale: cfg.Lab.TimeScale,
+		})
+		if err != nil {
+			return nil, err
+		}
+		writer, err := snapshot.New(snapshot.Options{
+			Pool: pool, Files: files, Brokers: cfg.Kafka.Brokers,
+			Interval: time.Duration(cfg.Snapshot.FullIntervalS) * time.Second, Retry: snapshotRetry,
+			Now: now, Business: business, Log: app.Log, Errors: app.Errors, Metrics: app.Metrics,
+		})
+		if err != nil {
+			return nil, err
+		}
+		options.Lead = func(ctx context.Context, held publish.Held) { writer.Run(ctx, held) }
+	}
+	return publish.New(options)
 }
 
 // setAdmin tries until the database takes the key.

@@ -31,6 +31,8 @@ func TestCheck(t *testing.T) {
 		"drain":   func(c *config.Config) { c.Control.DrainS = 0 },
 		// As long as a silent client may hold a request: the stop would fail.
 		"short drain": func(c *config.Config) { c.Control.DrainS = 10 },
+		"full":        func(c *config.Config) { c.Snapshot.FullIntervalS = 0 },
+		"heartbeat":   func(c *config.Config) { c.Snapshot.HeartbeatMS = 0 },
 		"short key":   func(c *config.Config) { c.Secrets.ControlAdminKey = "short-secret" },
 	} {
 		c := *cfg
