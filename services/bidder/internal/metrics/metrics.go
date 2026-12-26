@@ -38,6 +38,10 @@ var (
 	}
 )
 
+// updateBuckets cover a pause, in microseconds, and an edit that waits for a
+// build of the index.
+var updateBuckets = []float64{0.00001, 0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10, 20, 60}
+
 // The places of the steps of bidder_candidates.
 const (
 	stepIndex = iota
@@ -70,6 +74,12 @@ func (e *Exchange) NoBid(reason openrtb.Reason) {
 type Metrics struct {
 	Panics, EngineErrors, QueueUnknown, LeaseRejects prometheus.Counter
 
+	// Of the updates of the campaigns: messages passed by, by why, and those
+	// that cannot be understood; the time of a build of the index; the time
+	// from the receipt of a change to its effect, of a stop and of an edit.
+	SkippedVersion, SkippedSnapshot, UpdatesUnknown prometheus.Counter
+	Rebuild, ApplyPause, ApplyRebuild               prometheus.Observer
+
 	// Histograms of bidder_engine_seconds: from the arrival of the data to the
 	// handler, the reading and parsing of the body, the steps of the engine and
 	// the whole time inside the bidder up to the answer.
@@ -86,6 +96,8 @@ type Gauges struct {
 	Inflight                       func() float64
 	SnapshotAge, SnapshotVersion   func() float64
 	ModelVersion, SnapshotRejected func() float64
+	Campaigns, CampaignsStopped    func() float64
+	KillSwitch                     func() float64
 }
 
 // New registers the metrics of the exchanges of these names.
@@ -101,6 +113,9 @@ func New(reg prometheus.Registerer, exchanges []string, gauges Gauges) *Metrics 
 		return c
 	}
 	gauge := func(name, help string, value func() float64) {
+		if value == nil {
+			value = func() float64 { return 0 }
+		}
 		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, value))
 	}
 
@@ -153,10 +168,26 @@ func New(reg prometheus.Registerer, exchanges []string, gauges Gauges) *Metrics 
 	}
 
 	gauge("bidder_inflight", "Admitted requests in work.", gauges.Inflight)
-	gauge("bidder_snapshot_age_seconds", "Time since the snapshot in use was last confirmed to be the current one, or since the start without a snapshot.", gauges.SnapshotAge)
+	gauge("bidder_snapshot_age_seconds", "Age of the oldest of the last heartbeats of control by partition, or time since the start without them.", gauges.SnapshotAge)
 	gauge("bidder_snapshot_version", "Version of the snapshot in use, 0 without one.", gauges.SnapshotVersion)
 	gauge("bidder_snapshot_skipped_campaigns", "Campaigns of the snapshot in use that could not be indexed.", gauges.SnapshotRejected)
 	gauge("bidder_model_version", "Version of the model, 0 without one.", gauges.ModelVersion)
+	gauge("bidder_campaigns", "Campaigns that the bidder knows.", gauges.Campaigns)
+	gauge("bidder_campaigns_stopped", "Of the known campaigns, those that are stopped.", gauges.CampaignsStopped)
+	gauge("bidder_kill_switch", "1 while the kill switch of control stops all bids.", gauges.KillSwitch)
+
+	skipped := vec("bidder_updates_skipped_total",
+		"Messages about campaigns and the kill switch passed by: not newer than the known version, or already in the snapshot.", "why")
+	m.SkippedVersion, m.SkippedSnapshot = skipped.WithLabelValues("version"), skipped.WithLabelValues("snapshot")
+	m.UpdatesUnknown = counter("bidder_updates_unknown_total", "Messages of campaign.updates that cannot be understood.")
+	histogram := func(name, help string, labels ...string) *prometheus.HistogramVec {
+		h := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: name, Help: help, Buckets: updateBuckets}, labels)
+		reg.MustRegister(h)
+		return h
+	}
+	m.Rebuild = histogram("bidder_rebuild_seconds", "Time of a build of the index.").WithLabelValues()
+	apply := histogram("bidder_update_apply_seconds", "Time from the receipt of a change of a campaign to its effect.", "kind")
+	m.ApplyPause, m.ApplyRebuild = apply.WithLabelValues("pause"), apply.WithLabelValues("rebuild")
 	return m
 }
 

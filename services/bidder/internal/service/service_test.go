@@ -4,9 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -21,18 +18,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
-	"google.golang.org/protobuf/proto"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
-	"dsp-lab/platform/blob"
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/obs"
-	"dsp-lab/services/bidder/internal/admission"
 	"dsp-lab/services/bidder/internal/httpapi"
 	"dsp-lab/services/bidder/internal/metrics"
-	"dsp-lab/services/bidder/internal/targeting"
 )
 
 type lockedBuffer struct {
@@ -50,291 +42,6 @@ func (l *lockedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
-}
-
-func campaign(id uint32) *dspv1.Campaign {
-	return &dspv1.Campaign{
-		Id: id, AdvertiserId: 7, Active: true, Timezone: "UTC", PacingAsap: true,
-		Goal: dspv1.Goal_GOAL_CPM, GoalPriceMicros: 100_000_000, MaxBidMicros: 200_000,
-		Targeting: &dspv1.Targeting{},
-		Creatives: []*dspv1.Creative{{Id: id*10 + 1, Width: 300, Height: 250, Adomain: "shop.example", ImageUrl: "https://c.example/1.png"}},
-	}
-}
-
-// publish writes a snapshot as docs/decisions/012-snapshot-files.md says.
-func publish(t *testing.T, store blob.Store, version uint64, campaigns ...*dspv1.Campaign) {
-	t.Helper()
-	raw, err := proto.Marshal(&dspv1.Snapshot{Version: version, Campaigns: campaigns})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := enc.EncodeAll(raw, nil)
-	_ = enc.Close()
-	sum := sha256.Sum256(data)
-	path := "snapshots/" + jsonNumber(version) + ".pb.zst"
-	put(t, store, path, data)
-	pointer, err := json.Marshal(map[string]any{"version": version, "path": path, "size": len(data), "sha256": hex.EncodeToString(sum[:])})
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(t, store, "snapshots/current.json", pointer)
-}
-
-func jsonNumber(v uint64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func put(t *testing.T, store blob.Store, key string, data []byte) {
-	t.Helper()
-	if err := store.Put(context.Background(), key, bytes.NewReader(data)); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// brokenStore fails every reading while broken.
-type brokenStore struct {
-	blob.Store
-	mu     sync.Mutex
-	broken bool
-}
-
-func (s *brokenStore) set(broken bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.broken = broken
-}
-
-func (s *brokenStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.broken {
-		return nil, errors.New("disk on fire")
-	}
-	return s.Store.Open(ctx, key)
-}
-
-// recorder is an engine that only notes the versions it is given.
-type recorder struct {
-	mu       sync.Mutex
-	versions []uint64
-}
-
-func (r *recorder) SetSnapshot(s *dspv1.Snapshot) map[targeting.Reason]int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.versions = append(r.versions, s.GetVersion())
-	return nil
-}
-
-type keeping struct {
-	keeper *keeper
-	store  *brokenStore
-	engine *recorder
-	logs   *lockedBuffer
-	warmed []uint64
-	ready  int
-	// freshAtWarm is the freshness seen by the warm-up.
-	freshAtWarm bool
-}
-
-const (
-	every  = 5 * time.Second
-	maxAge = 300 * time.Second
-)
-
-func newKeeping(t *testing.T) *keeping {
-	t.Helper()
-	dir, err := blob.NewDir(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = dir.Close() })
-	k := &keeping{store: &brokenStore{Store: dir}, engine: &recorder{}, logs: &lockedBuffer{}}
-	logger := slog.New(slog.NewJSONHandler(k.logs, nil))
-	fresh := admission.NewFreshness(time.Now(), maxAge)
-	k.keeper = &keeper{
-		store: k.store, engine: k.engine, fresh: fresh, now: time.Now, every: every,
-		log: logger, errs: obs.NewThrottle(logger),
-		warm: func(_ context.Context, s *dspv1.Snapshot) {
-			k.warmed = append(k.warmed, s.GetVersion())
-			k.freshAtWarm = fresh.Fresh(time.Now())
-		},
-		ready: func() { k.ready++ },
-	}
-	return k
-}
-
-// start runs the keeper in a synctest bubble until the test ends.
-func (k *keeping) start(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		k.keeper.run(ctx)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
-	synctest.Wait()
-}
-
-// next passes time and lets the keeper finish what it does.
-func next(d time.Duration) {
-	<-time.After(d)
-	synctest.Wait()
-}
-
-func (k *keeping) fresh() bool { return k.keeper.fresh.Fresh(time.Now()) }
-
-func TestKeeperSnapshotAppears(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		k := newKeeping(t)
-		k.start(t)
-		// No file yet: ready, and nothing to bid with.
-		if k.ready != 1 || k.fresh() || k.logs.String() != "" {
-			t.Fatal(k.ready, k.fresh(), k.logs.String())
-		}
-		publish(t, k.store, 7, campaign(1))
-		next(every)
-		if !k.fresh() || k.keeper.version.Load() != 7 || k.ready != 1 {
-			t.Fatal(k.keeper.version.Load())
-		}
-		// The warm-up runs once, on the first snapshot, before requests see it.
-		publish(t, k.store, 8, campaign(1))
-		next(every)
-		next(every)
-		if len(k.warmed) != 1 || k.warmed[0] != 7 || k.freshAtWarm {
-			t.Fatal(k.warmed, k.freshAtWarm)
-		}
-		if got := k.engine.versions; len(got) != 2 || got[1] != 8 || k.keeper.version.Load() != 8 {
-			t.Fatal("loaded", got)
-		}
-	})
-}
-
-func TestKeeperBrokenAtStart(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, k *keeping){
-		"pointer": func(t *testing.T, k *keeping) { put(t, k.store, "snapshots/current.json", []byte("{")) },
-		"file": func(t *testing.T, k *keeping) {
-			publish(t, k.store, 7, campaign(1))
-			put(t, k.store, "snapshots/7.pb.zst", []byte("junk"))
-		},
-		"storage": func(_ *testing.T, k *keeping) { k.store.set(true) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				k := newKeeping(t)
-				damage(t, k)
-				k.start(t)
-				next(10 * every)
-				if k.ready != 0 || k.fresh() || k.logs.String() == "" {
-					t.Fatal("ready or silent", k.ready)
-				}
-				k.store.set(false)
-				publish(t, k.store, 9, campaign(1))
-				next(every)
-				if k.ready != 1 || !k.fresh() {
-					t.Fatal("does not recover")
-				}
-			})
-		})
-	}
-}
-
-// The pointer names a snapshot that cannot be loaded: the previous one works for
-// max_age_s and no longer, and the bids return once the file is repaired.
-func TestKeeperBrokenUpdateGoesStale(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		k := newKeeping(t)
-		publish(t, k.store, 7, campaign(1))
-		k.start(t)
-		publish(t, k.store, 8, campaign(1))
-		put(t, k.store, "snapshots/8.pb.zst", []byte("junk"))
-		next(maxAge - every)
-		if k.keeper.version.Load() != 7 || !k.fresh() {
-			t.Fatal("stale too early", k.keeper.version.Load(), k.fresh())
-		}
-		next(2 * every)
-		if k.fresh() || len(k.engine.versions) != 1 {
-			t.Fatal("a snapshot that the pointer has left is still fresh")
-		}
-		if log := k.logs.String(); !strings.Contains(log, "snapshot cannot be loaded") {
-			t.Fatal(log)
-		}
-		publish(t, k.store, 8, campaign(1)) // the same version, repaired
-		next(every)
-		if k.keeper.version.Load() != 8 || !k.fresh() {
-			t.Fatal("does not recover")
-		}
-	})
-}
-
-// hungStore does not answer the first reading until its context ends.
-type hungStore struct {
-	blob.Store
-	hung atomic.Bool
-}
-
-func (s *hungStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
-	if s.hung.CompareAndSwap(true, false) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return s.Store.Open(ctx, key)
-}
-
-func TestKeeperBoundsOneReading(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		k := newKeeping(t)
-		publish(t, k.store, 7, campaign(1))
-		store := &hungStore{Store: k.store}
-		store.hung.Store(true)
-		k.keeper.store = store
-		k.start(t)
-		next(readTimeout - time.Second)
-		if k.fresh() || k.logs.String() != "" {
-			t.Fatal("the reading ended early", k.logs.String())
-		}
-		next(time.Second + every)
-		if !k.fresh() || !strings.Contains(k.logs.String(), "cannot be read") {
-			t.Fatal("the polling does not go on:", k.logs.String())
-		}
-	})
-}
-
-func TestKeeperStaleWhenPointerUnread(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, k *keeping){
-		"storage fails":  func(_ *testing.T, k *keeping) { k.store.set(true) },
-		"pointer broken": func(t *testing.T, k *keeping) { put(t, k.store, "snapshots/current.json", []byte("[]")) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				k := newKeeping(t)
-				publish(t, k.store, 7, campaign(1))
-				k.start(t)
-				// The age of the file does not matter: it is read again.
-				next(3 * maxAge)
-				if !k.fresh() {
-					t.Fatal("stale although the pointer is read")
-				}
-				damage(t, k)
-				next(maxAge - every)
-				if !k.fresh() {
-					t.Fatal("stale too early")
-				}
-				next(2 * every)
-				if k.fresh() {
-					t.Fatal("still fresh")
-				}
-				if k.logs.String() == "" {
-					t.Fatal("silent")
-				}
-			})
-		})
-	}
 }
 
 func TestDrainPlan(t *testing.T) {
@@ -356,7 +63,7 @@ func TestDrainPlan(t *testing.T) {
 func TestCheckSettings(t *testing.T) {
 	good := func() *config.Config {
 		cfg, err := config.Load([]string{"DSP_CONFIG_DIR=../../../../configs",
-			"DSP_BIDDER_EVENT_URL=http://tracker", "DSP_FILES_DIR=/tmp"})
+			"DSP_BIDDER_EVENT_URL=http://tracker", "DSP_FILES_DIR=/tmp", "DSP_KAFKA_BROKERS=k:9092"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,6 +75,7 @@ func TestCheckSettings(t *testing.T) {
 	for name, spoil := range map[string]func(c *config.Config){
 		"bidder.event_url":  func(c *config.Config) { c.Bidder.EventURL = "" },
 		"files.dir":         func(c *config.Config) { c.Files.Dir = "" },
+		"kafka.brokers":     func(c *config.Config) { c.Kafka.Brokers = "" },
 		"bidder.http_addr":  func(c *config.Config) { c.Bidder.HTTPAddr = "" },
 		"max_imps":          func(c *config.Config) { c.Bidder.MaxImps = 0 },
 		"tmax_default_ms":   func(c *config.Config) { c.Bidder.TmaxDefaultMS = 0 },
@@ -526,11 +234,13 @@ func TestStartFails(t *testing.T) {
 		"DSP_CONFIG_DIR": "../../../../configs", "DSP_BIDDER_EVENT_URL": "http://tracker",
 		"DSP_FILES_DIR": t.TempDir(), "DSP_TOKEN_KEYS": "1:" + strings.Repeat("ab", 32),
 		"DSP_BIDDER_HTTP_ADDR": "127.0.0.1:0", "DSP_BIDDER_ADMIN_ADDR": "127.0.0.1:0",
+		"DSP_KAFKA_BROKERS": "127.0.0.1:1",
 	}
 	for name, c := range map[string]struct{ variable, value, want string }{
 		"no keys":        {"DSP_TOKEN_KEYS", "", "DSP_TOKEN_KEYS"},
 		"no event url":   {"DSP_BIDDER_EVENT_URL", "", "bidder.event_url"},
 		"no folder":      {"DSP_FILES_DIR", "/no/such/folder", "files.dir"},
+		"no brokers":     {"DSP_KAFKA_BROKERS", "", "kafka.brokers"},
 		"short drain":    {"DSP_BIDDER_DRAIN_S", "5", "drain_s"},
 		"address":        {"DSP_BIDDER_HTTP_ADDR", "SECRET-nonsense", "bidder.http_addr"},
 		"engine setting": {"DSP_BIDDER_TOP_K", "0", "top k"},
@@ -568,9 +278,9 @@ func (w *warmCount) Warm(_ context.Context, exchange string, body io.Reader, enc
 
 func TestWarmUp(t *testing.T) {
 	exchanges := []config.Exchange{{ID: 1, Name: "a", Enabled: false}, {ID: 2, Name: "b", Enabled: true}, {ID: 3, Name: "c", Enabled: true}}
-	limited := campaign(2)
+	limited := campaign(2, 1)
 	limited.Targeting = &dspv1.Targeting{ExchangeIds: []uint32{3}, Regions: []string{"MOW"}}
-	s := &dspv1.Snapshot{Campaigns: []*dspv1.Campaign{campaign(1), limited}}
+	s := &dspv1.Snapshot{Campaigns: []*dspv1.Campaign{campaign(1, 1), limited}}
 
 	w := &warmCount{}
 	if sent, bids := warmUp(context.Background(), w, s, exchanges); sent != 1000 || bids != 1000 || len(w.bodies) != 1000 {

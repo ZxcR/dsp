@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,9 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
-	"google.golang.org/protobuf/proto"
-
 	dspv1 "dsp-lab/gen/dsp/v1"
 )
 
@@ -32,7 +28,8 @@ func TestMain(m *testing.M) {
 		os.Args = os.Args[:1]
 		main()
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	os.Exit(removeBroker(code))
 }
 
 type program struct {
@@ -49,13 +46,15 @@ func start(t *testing.T, env ...string) *program {
 		t.Fatal(err)
 	}
 	// Bounds a test that waits for what never comes.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0])
 	cmd.Env = append([]string{
 		asProgram + "=1", "DSP_CONFIG_DIR=" + configs, "DSP_FILES_DIR=" + t.TempDir(),
 		"DSP_BIDDER_EVENT_URL=http://tracker", "DSP_TOKEN_KEYS=1:" + strings.Repeat("ab", 32),
 		"DSP_BIDDER_HTTP_ADDR=127.0.0.1:0", "DSP_BIDDER_ADMIN_ADDR=127.0.0.1:0",
+		// Nobody answers there: a test with Kafka gives its own.
+		"DSP_KAFKA_BROKERS=127.0.0.1:1",
 		// The shortest drain: a pause of 4.3 s.
 		"DSP_BIDDER_DRAIN_S=13",
 		// A busy machine must not turn the bids of a test into shed.
@@ -213,44 +212,28 @@ func TestProcessStop(t *testing.T) {
 	}
 }
 
-// publish writes a snapshot of one campaign (docs/decisions/012).
-func publish(t *testing.T, dir string) {
+// publishOne writes a snapshot of one campaign and gives the topic the
+// heartbeat without which it is not fresh. It returns the settings of the
+// program.
+func publishOne(t *testing.T) []string {
 	t.Helper()
-	raw, err := proto.Marshal(&dspv1.Snapshot{Version: 1, Campaigns: []*dspv1.Campaign{{
+	top := newTopic(t, 1)
+	top.heartbeat(0, 0)
+	dir := t.TempDir()
+	writeSnapshot(t, dir, &dspv1.Snapshot{Version: 1, Offsets: []*dspv1.PartitionOffset{{}}, Campaigns: []*dspv1.Campaign{{
 		Id: 1, AdvertiserId: 1, Active: true, Timezone: "UTC", PacingAsap: true,
 		Goal: dspv1.Goal_GOAL_CPM, GoalPriceMicros: 100_000_000, MaxBidMicros: 200_000,
 		Creatives: []*dspv1.Creative{{Id: 2, Width: 300, Height: 250, Adomain: "shop.example", ImageUrl: "http://c/1.png"}},
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := enc.EncodeAll(raw, nil)
-	_ = enc.Close()
-	sum := sha256.Sum256(data)
-	pointer := fmt.Sprintf(`{"version":1,"path":"snapshots/1.pb.zst","size":%d,"sha256":"%x"}`, len(data), sum)
-	if err := os.Mkdir(filepath.Join(dir, "snapshots"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, content := range map[string][]byte{"1.pb.zst": data, "current.json": []byte(pointer)} {
-		if err := os.WriteFile(filepath.Join(dir, "snapshots", name), content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	return []string{"DSP_FILES_DIR=" + dir, "DSP_KAFKA_BROKERS=" + top.broker}
 }
 
 // With a snapshot: a bid; at the stop the request in work is answered, and one
 // that never ends is cut, which is a failure of the stop.
 func TestProcessStopFails(t *testing.T) {
-	t.Parallel()
 	// An hour to read a body, so that the request hangs.
-	dir := t.TempDir()
-	publish(t, dir)
-	p := start(t, "DSP_FILES_DIR="+dir, "DSP_BIDDER_TMAX_DEFAULT_MS=3600000",
-		"DSP_BIDDER_DEBUG_DELAY_MS=1", "DSP_BIDDER_DEBUG_DELAY_SHARE=1")
+	p := start(t, append(publishOne(t), "DSP_BIDDER_TMAX_DEFAULT_MS=3600000",
+		"DSP_BIDDER_DEBUG_DELAY_MS=1", "DSP_BIDDER_DEBUG_DELAY_SHARE=1")...)
 	bid, admin := p.addresses()
 	// The warm-up ran before readiness, left no requests behind and the trace
 	// is recorded.
@@ -295,14 +278,11 @@ func TestProcessStopFails(t *testing.T) {
 // measure of the queue, the limit of requests in work, both reserves and the
 // delay take effect.
 func TestProcessAssembly(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	publish(t, dir)
 	const delay = 1500 * time.Millisecond // above the write timeout of 1 s
-	p := start(t, "DSP_FILES_DIR="+dir, "GOMAXPROCS=2", "DSP_BIDDER_MAX_INFLIGHT_PER_CPU=1",
+	p := start(t, append(publishOne(t), "GOMAXPROCS=2", "DSP_BIDDER_MAX_INFLIGHT_PER_CPU=1",
 		"DSP_BIDDER_TMAX_DEFAULT_MS=3000000",
 		"DSP_BIDDER_NETWORK_RESERVE_MS=1000000", "DSP_BIDDER_SAFETY_RESERVE_MS=1000000",
-		"DSP_BIDDER_DEBUG_DELAY_MS=1500", "DSP_BIDDER_DEBUG_DELAY_SHARE=1")
+		"DSP_BIDDER_DEBUG_DELAY_MS=1500", "DSP_BIDDER_DEBUG_DELAY_SHARE=1")...)
 	bid, admin := p.addresses()
 
 	// With tmax of 3000 s something is left after the two reserves of 1000 s,

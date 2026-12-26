@@ -20,7 +20,7 @@ const (
 
 // Gate admits requests. It is safe for concurrent use.
 type Gate struct {
-	// Kill is the kill switch, off by default. Its source comes with stage 2.
+	// Kill is the kill switch of control, off by default.
 	Kill atomic.Bool
 	// Snapshot tells whether the campaigns are fresh.
 	Snapshot *Freshness
@@ -78,9 +78,9 @@ func (g *Gate) Done() { g.inflight.Add(-1) }
 // Inflight is the number of admitted requests in work.
 func (g *Gate) Inflight() int64 { return g.inflight.Load() }
 
-// Freshness is the time since the campaigns were last confirmed: until the
-// heartbeats of stage 2, since the pointer of the snapshot last named the
-// version in use (docs/decisions/011, point 14).
+// Freshness is the time since the campaigns were last confirmed: since control
+// sent the oldest of the last heartbeats of the partitions of campaign.updates
+// (docs/decisions/020-bidder-updates.md).
 type Freshness struct {
 	base   time.Time
 	maxAge time.Duration
@@ -91,17 +91,20 @@ type Freshness struct {
 
 const never = math.MinInt64
 
-// NewFreshness starts without a snapshot.
+// NewFreshness starts without a confirmation.
 func NewFreshness(now time.Time, maxAge time.Duration) *Freshness {
 	f := &Freshness{base: now, maxAge: maxAge}
 	f.last.Store(never)
 	return f
 }
 
-// Confirm records that a loaded snapshot was current at now.
+// Confirm records that the campaigns in use were current at now.
 func (f *Freshness) Confirm(now time.Time) { f.last.Store(int64(now.Sub(f.base))) }
 
-// Fresh reports that there is a snapshot no older than the limit.
+// Forget takes the confirmation back.
+func (f *Freshness) Forget() { f.last.Store(never) }
+
+// Fresh reports that there is a confirmation no older than the limit.
 func (f *Freshness) Fresh(now time.Time) bool {
 	last := f.last.Load()
 	return last != never && now.Sub(f.base)-time.Duration(last) <= f.maxAge

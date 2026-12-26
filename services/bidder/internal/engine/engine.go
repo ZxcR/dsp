@@ -147,6 +147,7 @@ type Options struct {
 type catalog struct {
 	index   *targeting.Index
 	zones   []*time.Location // by the number of the campaign
+	stops   []*atomic.Bool   // by the number: set, the campaign gets no bid
 	version uint64
 }
 
@@ -177,12 +178,31 @@ func New(o Options) (*Engine, error) {
 	return e, nil
 }
 
-// SetSnapshot indexes the campaigns of s and swaps them in. Requests in work
-// keep the old ones. It returns the campaigns left out, by reason. The engine
-// keeps s, which must not change afterwards.
+// SetSnapshot indexes the campaigns of s and swaps them in; see SetCampaigns.
 func (e *Engine) SetSnapshot(s *dspv1.Snapshot) map[targeting.Reason]int {
-	index, skipped := targeting.Build(s.GetCampaigns())
-	c := &catalog{index: index, version: s.GetVersion(), zones: make([]*time.Location, index.Len())}
+	return e.SetCampaigns(s.GetVersion(), s.GetCampaigns(), nil)
+}
+
+// SetCampaigns indexes the campaigns and swaps them in. Requests in work keep
+// the old ones. stop, which may be nil, gives the flag that stops a campaign at
+// once, without a new index. It returns the campaigns left out, by reason. The
+// engine keeps the campaigns, which must not change afterwards.
+func (e *Engine) SetCampaigns(version uint64, campaigns []*dspv1.Campaign,
+	stop func(id uint32) *atomic.Bool,
+) map[targeting.Reason]int {
+	index, skipped := targeting.Build(campaigns)
+	c := &catalog{
+		index: index, version: version,
+		zones: make([]*time.Location, index.Len()), stops: make([]*atomic.Bool, index.Len()),
+	}
+	for n := range c.stops {
+		if stop != nil {
+			c.stops[n] = stop(index.Campaign(n).GetId())
+		}
+		if c.stops[n] == nil {
+			c.stops[n] = new(atomic.Bool)
+		}
+	}
 	zones := map[string]*time.Location{}
 	for n := range c.zones {
 		name := index.Campaign(n).GetTimezone()

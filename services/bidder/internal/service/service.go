@@ -1,5 +1,5 @@
 // Package service is the work of the program bidder: it puts the engine, the
-// admission and the HTTP layer together, keeps the snapshot and stops them.
+// admission and the HTTP layer together, keeps the campaigns and stops them.
 package service
 
 import (
@@ -15,6 +15,7 @@ import (
 	"dsp-lab/platform/bizclock"
 	"dsp-lab/platform/blob"
 	"dsp-lab/platform/config"
+	"dsp-lab/platform/kafka"
 	"dsp-lab/platform/obs"
 	"dsp-lab/platform/token"
 	"dsp-lab/services/bidder/internal/admission"
@@ -24,6 +25,7 @@ import (
 	"dsp-lab/services/bidder/internal/metrics"
 	"dsp-lab/services/bidder/internal/model"
 	"dsp-lab/services/bidder/internal/openrtb"
+	"dsp-lab/services/bidder/internal/updates"
 )
 
 const (
@@ -45,6 +47,8 @@ func check(c *config.Config) error {
 		return errors.New("bidder.http_addr is not set")
 	case b.EventURL == "":
 		return errors.New("bidder.event_url is not set: set DSP_BIDDER_EVENT_URL to the address of tracker")
+	case c.Kafka.Brokers == "":
+		return errors.New("kafka.brokers is not set: set DSP_KAFKA_BROKERS to the address of Kafka")
 	case c.Files.Dir == "":
 		return errors.New("files.dir is not set: set DSP_FILES_DIR to the folder of the file storage")
 	case b.MaxImps < 1 || b.MaxInflightPerCPU < 1 || b.TmaxDefaultMS < 1:
@@ -114,8 +118,14 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	// GOMAXPROCS is read once: the limit follows the start of the program.
 	gate := admission.NewGate(fresh, b.MaxInflightPerCPU*runtime.GOMAXPROCS(0), millis(b.QueueLimitMS))
 	k := &keeper{
-		store: store, engine: core, fresh: fresh, now: now,
+		store: store, engine: core, now: now,
 		every: seconds(cfg.Snapshot.RebuildIntervalS), log: app.Log, errs: app.Errors,
+		newReader: func(offsets map[int32]int64, handle kafka.Handler) (topicReader, error) {
+			return kafka.NewReader(kafka.ReaderConfig{
+				Brokers: cfg.Kafka.Brokers, Topic: kafka.CampaignUpdates, Offsets: offsets,
+				Handle: handle, Registerer: app.Metrics,
+			})
+		},
 	}
 	names := make([]string, len(exchanges))
 	for i, e := range exchanges {
@@ -127,6 +137,29 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 		SnapshotVersion:  func() float64 { return float64(k.version.Load()) },
 		SnapshotRejected: func() float64 { return float64(k.skipped.Load()) },
 		ModelVersion:     func() float64 { return float64(model.Stub{}.Version()) },
+		Campaigns: func() float64 {
+			known, _ := k.state.Counts()
+			return float64(known)
+		},
+		CampaignsStopped: func() float64 {
+			_, stopped := k.state.Counts()
+			return float64(stopped)
+		},
+		KillSwitch: func() float64 {
+			if gate.Kill.Load() {
+				return 1
+			}
+			return 0
+		},
+	})
+	k.rebuilt, k.applied = counted.Rebuild, counted.ApplyRebuild
+	k.state = updates.New(updates.Options{
+		Now: now, Fresh: fresh, Kill: &gate.Kill, Errors: app.Errors,
+		Partitions: cfg.Kafka.Partitions.CampaignUpdates,
+		Metrics: updates.Metrics{
+			SkippedVersion: counted.SkippedVersion, SkippedSnapshot: counted.SkippedSnapshot,
+			Unknown: counted.UpdatesUnknown, PauseSeconds: counted.ApplyPause,
+		},
 	})
 	handler := httpapi.New(httpapi.Options{
 		Now: now, Engine: core, Gate: gate, Metrics: counted, Errors: app.Errors,
@@ -162,7 +195,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	}
 	app.Log.Info("listening", "http_addr", listener.Addr().String())
 
-	// The snapshot is polled until the stop begins, or the server dies.
+	// The campaigns are kept until the stop begins, or the server dies.
 	pollCtx, stopPolling := context.WithCancel(ctx)
 	defer stopPolling()
 	polled := make(chan struct{})
@@ -179,7 +212,7 @@ func run(ctx context.Context, app *obs.App, now func() time.Time) error {
 	select {
 	case <-polled:
 	case <-wait.C:
-		err = errors.Join(err, errors.New("the snapshot was still loading"))
+		err = errors.Join(err, errors.New("the campaigns were still loading"))
 	}
 	return err
 }

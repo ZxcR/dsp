@@ -192,7 +192,7 @@ func (e *Engine) filter(q *request, imp *openrtb.Imp, n int) (out candidate, sta
 	// Without a number the money of a bid could not be accounted. Without a
 	// profile a campaign with segments is out (TZ 5); the index has already
 	// refused those of segments_any.
-	if !c.GetActive() || ms < c.GetStartsMs() || (c.GetEndsMs() != 0 && ms >= c.GetEndsMs()) ||
+	if q.cat.stops[n].Load() || !c.GetActive() || ms < c.GetStartsMs() || (c.GetEndsMs() != 0 && ms >= c.GetEndsMs()) ||
 		c.GetId() == 0 || c.GetAdvertiserId() == 0 ||
 		(!q.known && len(c.GetTargeting().GetSegmentsNone()) > 0) {
 		return out, failedActive
