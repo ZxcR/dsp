@@ -416,6 +416,73 @@
           "range": true
         }
       ]
+    },
+    {
+      "id": 12,
+      "title": "gRPC: вызовы в секунду",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (service, method, code) (rate(grpc_server_handled_total[1m]))",
+          "legendFormat": "{{service}} {{method}} {{code}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "gRPC: время вызова, p99",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, service, method) (rate(grpc_server_handling_seconds_bucket[1m])))",
+          "legendFormat": "{{service}} {{method}}",
+          "range": true
+        }
+      ],
+      "description": "Время всего вызова, для потока до его конца. Выше 250 мс гистограмма не различает: длинный импорт покажется как 250 мс."
     }
   ]
 }

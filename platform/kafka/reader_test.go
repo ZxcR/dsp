@@ -388,9 +388,19 @@ func TestReaderReadsThroughTheHolesOfCompaction(t *testing.T) {
 		t.Fatalf("got %v, last written %d", n, next-1)
 	}
 
+	// The holes are not lag.
+	ends, err := endOffsets(deadline(t, 30*time.Second), admin(t), spec.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// An offset inside the hole.
 	var tail sink
-	startReader(t, broker(t), spec.Name, map[int32]int64{0: 2}, tail.handle).awaitCaughtUp(t)
+	held := startReader(t, broker(t), spec.Name, map[int32]int64{0: 2}, tail.handle, holdAt(ends[0]))
+	held.awaitCaughtUp(t)
+	if !noLag(t, held, "0") {
+		m, s := lagNow(t, held)
+		t.Errorf("messages %v, seconds %v", m, s)
+	}
 	if first := tail.all()[0]; first.Offset != 5 {
 		t.Errorf("first message at offset %d, want 5", first.Offset)
 	}
@@ -411,7 +421,9 @@ func TestReaderOffsetBeforeTheStartOfTheLog(t *testing.T) {
 	// Nothing left: the log starts where it ends.
 	deleteBefore(t, spec.Name, 0, 10)
 	var none sink
-	startReader(t, broker(t), spec.Name, map[int32]int64{0: 2}, none.handle).awaitCaughtUp(t)
+	emptied := startReader(t, broker(t), spec.Name, map[int32]int64{0: 2}, none.handle, often)
+	emptied.awaitCaughtUp(t)
+	await(t, "no lag of an emptied log", func() bool { return noLag(t, emptied, "0") })
 	if len(none.all()) != 0 {
 		t.Errorf("got %v", none.all())
 	}

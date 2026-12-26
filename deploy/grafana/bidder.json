@@ -783,6 +783,74 @@
         }
       ],
       "description": "Непонятные сообщения это тревога (docs/runbooks/bidder-updates-unknown.md)."
+    },
+    {
+      "id": 20,
+      "title": "Отставание чтения campaign.updates: секунды",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 72
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "kafka_consumer_lag_seconds{service=\"bidder\",topic=\"campaign.updates\"}",
+          "legendFormat": "партиция {{partition}}",
+          "range": true
+        }
+      ],
+      "description": "0, пока бидер дочитал партицию и Kafka отвечает. Растёт при молчащей Kafka и зависшей обработке."
+    },
+    {
+      "id": 21,
+      "title": "Отставание чтения campaign.updates: сообщения",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 80
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "kafka_consumer_lag_messages{service=\"bidder\",topic=\"campaign.updates\"}",
+          "legendFormat": "партиция {{partition}}",
+          "range": true
+        }
+      ],
+      "description": "По последнему ответу Kafka: пока она молчит или идёт обработка, число не растёт, растут секунды."
     }
   ]
 }

@@ -6,10 +6,12 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,6 +34,7 @@ import (
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/migrate/pgmigrate"
 	"dsp-lab/platform/obs"
+	"dsp-lab/platform/obs/grpcobs"
 	"dsp-lab/services/control/internal/db"
 	"dsp-lab/services/control/internal/importer"
 	"dsp-lab/services/control/internal/keys"
@@ -92,11 +96,14 @@ func (l *safeLog) String() string {
 // guarded is ControlAdmin as the program serves it, on a database of its own
 // where the keys of an earlier start and then of the administrator were set.
 type guarded struct {
-	t      *testing.T
-	pool   *pgxpool.Pool
-	logs   *safeLog
-	errs   *obs.Throttle
-	client dspv1.ControlAdminClient
+	t    *testing.T
+	pool *pgxpool.Pool
+	logs *safeLog
+	errs *obs.Throttle
+	// Where the calls of its servers are counted.
+	reg      *prometheus.Registry
+	measured *grpcobs.Server
+	client   dspv1.ControlAdminClient
 }
 
 func guard(t *testing.T) *guarded {
@@ -126,6 +133,10 @@ func guard(t *testing.T) *guarded {
 		t.Fatal(err)
 	}
 	t.Cleanup(g.pool.Close)
+	g.reg = prometheus.NewRegistry()
+	if g.measured, err = grpcobs.NewServer(g.reg); err != nil {
+		t.Fatal(err)
+	}
 	g.setAdmin(earlier)
 	g.setAdmin(adminKey)
 	g.client = g.serve(g.pool, true)
@@ -151,7 +162,7 @@ func (g *guarded) serve(pool *pgxpool.Pool, ready bool) dspv1.ControlAdminClient
 		g.t.Fatal(err)
 	}
 	listener := listen(g.t)
-	imported := startImports(server, listener, adminOnly(pool, func() bool { return ready }, g.errs), g.errs)
+	imported := startImports(server, listener, adminOnly(pool, func() bool { return ready }, g.errs), g.errs, g.measured)
 	g.t.Cleanup(func() {
 		imported.grpc.Stop()
 		if err := <-imported.served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -398,7 +409,12 @@ func TestEveryMethodPassesTheCheck(t *testing.T) {
 		"panic":   {broken, codes.Internal, codes.Internal},
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := newGRPC(c.may, discarded())
+			reg := prometheus.NewRegistry()
+			metrics, err := grpcobs.NewServer(reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := newGRPC(c.may, discarded(), metrics)
 			healthpb.RegisterHealthServer(server, health.NewServer())
 			listener := listen(t)
 			done := make(chan error, 1)
@@ -422,8 +438,130 @@ func TestEveryMethodPassesTheCheck(t *testing.T) {
 			if _, err := watch.Recv(); status.Code(err) != c.watch {
 				t.Errorf("stream: %v", err)
 			}
+			// The watch of a call let in lasts until the server stops.
+			server.Stop()
+			checked, watched := "/grpc.health.v1.Health/Check", "/grpc.health.v1.Health/Watch"
+			ended := c.watch
+			if ended == codes.OK {
+				ended = codes.Canceled
+			}
+			wantCalls(t, reg, map[string]float64{checked + " " + c.unary.String(): 1, watched + " " + ended.String(): 1})
 		})
 	}
+}
+
+// wantCalls checks what the metrics of gRPC say: the calls by method and code,
+// and one observation of the time for each call.
+func wantCalls(t *testing.T, reg *prometheus.Registry, want map[string]float64) {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handled, times, wantTimes := map[string]float64{}, map[string]uint64{}, map[string]uint64{}
+	for call, n := range want {
+		method, _, _ := strings.Cut(call, " ")
+		wantTimes[method] += uint64(n)
+	}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			switch f.GetName() {
+			case "grpc_server_handled_total":
+				handled[labels["method"]+" "+labels["code"]] = m.GetCounter().GetValue()
+			case "grpc_server_handling_seconds":
+				times[labels["method"]] = m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	if !maps.Equal(handled, want) || !maps.Equal(times, wantTimes) {
+		t.Errorf("calls %v, observations %v, want %v", handled, times, want)
+	}
+}
+
+// The calls of an import are counted as they are answered: the refused and the
+// panicked ones too, each with one observation of its time.
+func TestImportsAreMeasured(t *testing.T) {
+	g := guard(t)
+	// Lets the advertiser 1 exist, whose key is tried below.
+	if err := importAs(with(t.Context(), bearer(adminKey)), g.client, 1); err != nil {
+		t.Fatal(err)
+	}
+	theirs, _, err := keys.Create(t.Context(), g.pool, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const method = "/dsp.v1.ControlAdmin/ImportCampaigns"
+	for name, c := range map[string]struct {
+		header []string
+		panics bool
+		code   codes.Code
+	}{
+		"success":    {[]string{bearer(adminKey)}, false, codes.OK},
+		"no key":     {nil, false, codes.Unauthenticated},
+		"advertiser": {[]string{bearer(theirs)}, false, codes.PermissionDenied},
+		"panic":      {[]string{bearer(adminKey)}, true, codes.Internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub := *g
+			sub.t, sub.reg = t, prometheus.NewRegistry()
+			var err error
+			if sub.measured, err = grpcobs.NewServer(sub.reg); err != nil {
+				t.Fatal(err)
+			}
+			var client dspv1.ControlAdminClient
+			if c.panics {
+				listener := listen(t)
+				imported := startImports(panicking{}, listener,
+					adminOnly(sub.pool, func() bool { return true }, sub.errs), sub.errs, sub.measured)
+				t.Cleanup(imported.grpc.Stop)
+				client = dspv1.NewControlAdminClient(dial(t, listener.Addr().String()))
+			} else {
+				client = sub.serve(sub.pool, true)
+			}
+			if err := importAs(with(t.Context(), c.header...), client, 2); status.Code(err) != c.code {
+				t.Fatalf("got %v, want %v", err, c.code)
+			}
+			wantCalls(t, sub.reg, map[string]float64{method + " " + c.code.String(): 1})
+		})
+	}
+}
+
+// The server of imports of the program counts into the metrics of the program.
+func TestImportsAreMeasuredByTheProgram(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://nobody@"+nothingAt+"/none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	logs := &safeLog{}
+	app := &obs.App{
+		Log: slog.New(slog.NewJSONHandler(logs, nil)), Metrics: prometheus.NewRegistry(),
+		Config: &config.Config{}, Errors: discarded(),
+	}
+	app.Config.Control.GRPCAddr = "127.0.0.1:0"
+	app.Config.Control.ImportBatch = 1
+	app.Config.Control.MaxBodyBytes = 65536
+	exchanges := []config.Exchange{{ID: 1, Currency: "RUB", Enabled: true}}
+	imported, err := serveImport(t.Context(), app, pool, exchanges, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(imported.grpc.Stop)
+	var line struct {
+		Addr string `json:"grpc_addr"`
+	}
+	if err := json.Unmarshal([]byte(logs.String()), &line); err != nil {
+		t.Fatal(err)
+	}
+	client := dspv1.NewControlAdminClient(dial(t, line.Addr))
+	if err := answerToSilence(t.Context(), client); status.Code(err) != codes.Unauthenticated {
+		t.Fatal(err)
+	}
+	wantCalls(t, app.Metrics, map[string]float64{"/dsp.v1.ControlAdmin/ImportCampaigns Unauthenticated": 1})
 }
 
 func startPostgres() (addr string, remove func(), err error) {

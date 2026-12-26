@@ -27,6 +27,7 @@ import (
 	"dsp-lab/platform/blob"
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/obs"
+	"dsp-lab/platform/obs/grpcobs"
 	"dsp-lab/services/control/internal/api"
 	"dsp-lab/services/control/internal/db"
 	"dsp-lab/services/control/internal/importer"
@@ -199,16 +200,22 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 	if err != nil {
 		return nil, err
 	}
+	measured, err := grpcobs.NewServer(app.Metrics)
+	if err != nil {
+		return nil, err
+	}
 	listener, err := (&net.ListenConfig{}).Listen(context.WithoutCancel(ctx), "tcp", cfg.GRPCAddr)
 	if err != nil {
 		return nil, fmt.Errorf("cannot listen on control.grpc_addr: %w", listenReason(err))
 	}
 	app.Log.Info("listening for imports", "grpc_addr", listener.Addr().String())
-	return startImports(server, listener, adminOnly(pool, ready, app.Errors), app.Errors), nil
+	return startImports(server, listener, adminOnly(pool, ready, app.Errors), app.Errors, measured), nil
 }
 
-func startImports(server dspv1.ControlAdminServer, listener net.Listener, may access, errs *obs.Throttle) *imports {
-	i := &imports{grpc: newGRPC(may, errs), served: make(chan error, 1)}
+func startImports(server dspv1.ControlAdminServer, listener net.Listener, may access, errs *obs.Throttle,
+	measured *grpcobs.Server,
+) *imports {
+	i := &imports{grpc: newGRPC(may, errs, measured), served: make(chan error, 1)}
 	dspv1.RegisterControlAdminServer(i.grpc, server)
 	go func() { i.served <- i.grpc.Serve(listener) }()
 	return i

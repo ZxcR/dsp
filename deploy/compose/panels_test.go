@@ -19,9 +19,10 @@ var metricSources = []string{
 	"../../lab/internal/exchange/metrics.go", "../../services/bidder/internal/metrics/metrics.go",
 	"../../services/control/internal/api/api.go", "../../services/control/internal/publish/publish.go",
 	"../../services/control/internal/snapshot/snapshot.go",
+	"../../platform/kafka/lag.go", "../../platform/obs/grpcobs/grpcobs.go",
 }
 
-var ownMetric = regexp.MustCompile(`\b(?:lab|bidder|control)_[a-z_]+`)
+var ownMetric = regexp.MustCompile(`\b(?:lab|bidder|control|kafka|grpc)_[a-z_]+`)
 
 // has tells whether sources register the metric, or the histogram it is a part of.
 func has(sources, name string) bool {
@@ -114,11 +115,12 @@ func TestPanelsOfTheCampaigns(t *testing.T) {
 		"services": {
 			"control_publisher_leader", "control_outbox_oldest_unpublished_seconds",
 			"control_outbox_publish_delay_seconds_bucket", "control_snapshot_build_seconds", "control_snapshot_bytes",
-			"build_info",
+			"build_info", "grpc_server_handled_total", "grpc_server_handling_seconds_bucket",
 		},
 		"bidder": {
 			"bidder_snapshot_age_seconds", "bidder_rebuild_seconds_sum", "bidder_update_apply_seconds_bucket",
-			"bidder_kill_switch", "bidder_updates_unknown_total",
+			"bidder_kill_switch", "bidder_updates_unknown_total", "kafka_consumer_lag_seconds",
+			"kafka_consumer_lag_messages",
 		},
 	} {
 		data, err := os.ReadFile("../grafana/" + file + ".json")

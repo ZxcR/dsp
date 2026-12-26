@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"dsp-lab/platform/obs"
+	"dsp-lab/platform/obs/grpcobs"
 	"dsp-lab/services/control/internal/db"
 	"dsp-lab/services/control/internal/keys"
 )
@@ -64,10 +65,12 @@ func adminOnly(pool *pgxpool.Pool, ready func() bool, errs *obs.Throttle) access
 // newGRPC is a server every call of which, unary or streaming, passes may
 // before it reaches its handler, so no method added later is left open. A panic
 // on the way or in the handler fails its call only.
-func newGRPC(may access, errs *obs.Throttle) *grpc.Server {
+func newGRPC(may access, errs *obs.Throttle, measured *grpcobs.Server) *grpc.Server {
 	return grpc.NewServer(
 		// Stop returns only after the handlers: none of them outlives the pool.
 		grpc.WaitForHandlers(true),
+		// First in both chains: a refused and a panicked call are counted too.
+		grpc.ChainUnaryInterceptor(measured.Unary), grpc.ChainStreamInterceptor(measured.Stream),
 		grpc.ChainUnaryInterceptor(
 			func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 				defer recovered(errs, &err)

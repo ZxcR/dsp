@@ -42,6 +42,11 @@
 14. Новые метрики: `bidder_campaigns`, `bidder_campaigns_stopped`, `bidder_kill_switch`, `bidder_rebuild_seconds`,
     `bidder_update_apply_seconds{kind="pause|rebuild"}`, `bidder_updates_skipped_total{why="version|snapshot"}`,
     `bidder_updates_unknown_total`, и метрики читателя `kafka_reader_up`, `kafka_reader_errors_total`.
+    **Отставание читателя (задача 210):** `kafka_consumer_lag_messages{topic,partition}` и `kafka_consumer_lag_seconds{topic,partition}`,
+    те же имена, что у потребителя с группой. Конец партиции берётся из ответа на чтение: пока Kafka молчит или идёт `Handle`, число
+    сообщений стоит, а секунды растут (обновляются раз в секунду, молчание видно после срока запроса 5 с). Секунды считаются от времени
+    самой старой необработанной записи, а без неё от последнего момента без отставания. Партиции из смещений снимка видны до первого
+    ответа Kafka. После остановки по `ctx` ряды убираются, после ошибки остаются.
 15. `kafka.brokers` (`DSP_KAFKA_BROKERS`) бидеру обязателен: без него он не запускается.
 
 ## Пересборка

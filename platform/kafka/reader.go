@@ -27,6 +27,8 @@ const (
 	fetchWait = 500 * time.Millisecond
 	// Above the largest batch of a topic, so that a partition always advances.
 	partitionMaxBytes = 2 << 20
+	// How often the gauges of the lag in seconds are brought up to date.
+	readerLagInterval = time.Second
 )
 
 // ErrLogReset means that a position of the reader is not in the log any more:
@@ -59,12 +61,20 @@ type ReaderConfig struct {
 // nothing: its user keeps the topic in memory and reads it again after a
 // restart. It is for one call of Run.
 //
+// It publishes the lag of each partition under the names of the lag of a
+// Consumer. The end of a partition is learned from the answers to the reads, so
+// the lag in messages is that of the last answer: while Handle runs or Kafka is
+// silent it is the lag in seconds that grows. Until a partition has answered,
+// its messages are 0 and its seconds are counted from its first appearance.
+//
 // Every partition is followed by a goroutine with a client of its own, so that
 // one that has no leader, or whose leader hangs, does not delay the others.
 type Reader struct {
 	cfg          ReaderConfig
 	up           *prometheus.GaugeVec
 	failures     *prometheus.CounterVec
+	lag          *lagTracker
+	lagInterval  time.Duration // changed by tests only
 	caughtUp     chan struct{}
 	started      atomic.Bool
 	decompressor kgo.Decompressor
@@ -135,8 +145,12 @@ func newReader(cfg ReaderConfig) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	lag, err := newLagTracker(cfg.Registerer, cfg.Topic, time.Now)
+	if err != nil {
+		return nil, err
+	}
 	return &Reader{
-		cfg: cfg, up: up, failures: failures, caughtUp: make(chan struct{}),
+		cfg: cfg, up: up, failures: failures, lag: lag, lagInterval: readerLagInterval, caughtUp: make(chan struct{}),
 		connect: errNotConnected, decompressor: kgo.DefaultDecompressor(), send: sendRequest,
 	}, nil
 }
@@ -204,7 +218,8 @@ func (r *Reader) stop(ctx context.Context, fatal error) {
 }
 
 // Run reads until ctx is done and returns ctx.Err(). Before that it returns
-// only on ErrLogReset or on an error of Handle. Failures of Kafka, at the start
+// only on ErrLogReset or on an error of Handle. A stop by ctx removes the lag
+// series; after the other ends they stay as they were last. Failures of Kafka, at the start
 // or later, are retried without losing the place; Err shows them. As the
 // partitions are read independently, messages of one can be handled before
 // another turns out to need ErrLogReset.
@@ -219,17 +234,55 @@ func (r *Reader) Run(ctx context.Context) error {
 	r.publishLocked()
 	r.mu.Unlock()
 
+	// The partitions whose offsets are given are known before Kafka tells.
+	r.expect(slices.Collect(maps.Keys(r.cfg.Offsets)))
+	var watch sync.WaitGroup
+	watch.Go(func() { r.watchLag(run) })
+
 	err := r.follow(run)
+	cancel()
+	watch.Wait()
 	if ctx.Err() != nil {
 		r.up.DeleteLabelValues(r.cfg.Topic)
+		r.lag.forgetAll()
 		return ctx.Err()
 	}
+	r.lag.publish(time.Now(), nil, nil) // the last word of this reader
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.fatal != nil {
 		return r.fatal
 	}
 	return err
+}
+
+// expect shows partitions from which nothing has been learned yet: their lag in
+// seconds grows until they answer.
+func (r *Reader) expect(partitions []int32) {
+	r.lag.assign(partitions)
+	r.lag.publish(time.Now(), partitions, nil)
+}
+
+// watchLag runs beside the reading, so that a hung Handle or a silent Kafka
+// shows as a growing lag.
+func (r *Reader) watchLag(ctx context.Context) {
+	ticker := time.NewTicker(r.lagInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.lag.publish(time.Now(), nil, nil)
+		}
+	}
+}
+
+// learned publishes the lag of a partition that reads next at position and ends
+// at end, both told by an answer received just now.
+func (r *Reader) learned(partition int32, position, end int64) {
+	r.lag.publish(time.Now(), []int32{partition},
+		map[int32]offsets{partition: {lag: max(end-position, 0), position: position}})
 }
 
 // follow finds the partitions and reads each of them until ctx is done.
@@ -298,15 +351,18 @@ func (r *Reader) begin(ctx context.Context, topic kmsg.MetadataResponseTopic) []
 	}
 	for p, offset := range r.cfg.Offsets {
 		if !behind[p] {
+			r.lag.forget([]int32{p}) // there is nothing to lag behind
 			r.stop(ctx, fmt.Errorf("kafka: read %s: no partition %d to read from offset %d: %w",
 				r.cfg.Topic, p, offset, ErrLogReset))
 			return nil
 		}
 	}
+	partitions := slices.Sorted(maps.Keys(states))
+	r.expect(partitions)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.id, r.states, r.behind = topic.TopicID, states, behind
-	return slices.Sorted(maps.Keys(states))
+	return partitions
 }
 
 func backoff(ctx context.Context) {
@@ -325,6 +381,8 @@ func (r *Reader) read(ctx context.Context, c *cursor) {
 		case err != nil:
 			r.failures.WithLabelValues(r.cfg.Topic).Inc()
 			r.setState(c.partition, err)
+			// What was learned before is not the whole lag any more.
+			r.lag.publish(time.Now(), []int32{c.partition}, nil)
 			c.leader = -1 // it may have moved
 			backoff(ctx)
 		}
@@ -485,20 +543,33 @@ func (r *Reader) fetch(ctx context.Context, c *cursor) error {
 	}
 	// Before Handle: a slow one does not mean that Kafka does not answer.
 	r.setState(c.partition, nil)
-	if len(got.Records) > 0 && !r.handle(ctx, got.Records) {
-		return nil
+	if len(got.Records) > 0 {
+		batch := messagesOf(got.Records)
+		// Before Handle: what it takes, or waits for, is lag.
+		r.lag.polled(batch)
+		r.learned(c.partition, c.position, answer.HighWatermark)
+		if !r.handle(ctx, batch) {
+			return nil
+		}
+		r.lag.committed(batch)
 	}
 	c.position = next
+	// Past control records and holes of compaction too.
+	r.learned(c.partition, next, answer.HighWatermark)
 	r.reached(c)
 	return nil
 }
 
-// handle passes the records to Handle and reports whether they are done with.
-func (r *Reader) handle(ctx context.Context, records []*kgo.Record) bool {
+func messagesOf(records []*kgo.Record) []Message {
 	batch := make([]Message, len(records))
 	for i, rec := range records {
 		batch[i] = Message{Key: rec.Key, Value: rec.Value, Time: rec.Timestamp, Partition: rec.Partition, Offset: rec.Offset}
 	}
+	return batch
+}
+
+// handle passes the batch to Handle and reports whether it is done with.
+func (r *Reader) handle(ctx context.Context, batch []Message) bool {
 	r.handling.Lock()
 	defer r.handling.Unlock()
 	if ctx.Err() != nil { // stopped while another partition was handled

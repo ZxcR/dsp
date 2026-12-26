@@ -13,7 +13,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 )
 
-// lagTracker publishes the lag of the partitions this member owns.
+// lagTracker publishes the lag of the partitions of one Consumer or Reader. Both
+// publish under the same names: a program must not read one topic in both ways
+// with one registry.
 type lagTracker struct {
 	topic    string
 	now      func() time.Time
@@ -56,7 +58,7 @@ func newLagTracker(reg prometheus.Registerer, topic string, now func() time.Time
 	labels := []string{"topic", "partition"}
 	messages, err := register(reg, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kafka_consumer_lag_messages",
-		Help: "End of the partition minus the committed position.",
+		Help: "End of the partition minus the position of the consumer: committed by the group, or of the reader.",
 	}, labels))
 	if err != nil {
 		return nil, err

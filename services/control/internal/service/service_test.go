@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/config"
 	"dsp-lab/platform/obs"
+	"dsp-lab/platform/obs/grpcobs"
 )
 
 func TestCheck(t *testing.T) {
@@ -102,8 +104,17 @@ func open(context.Context) error { return nil }
 
 func discarded() *obs.Throttle { return obs.NewThrottle(slog.New(slog.DiscardHandler)) }
 
+// measured is for the tests that are not about the metrics of gRPC.
+func measured() *grpcobs.Server {
+	s, err := grpcobs.NewServer(prometheus.NewRegistry())
+	if err != nil {
+		panic(err) // a registry of its own cannot refuse
+	}
+	return s
+}
+
 func idleImports(t *testing.T) *imports {
-	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t), open, discarded())
+	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t), open, discarded(), measured())
 }
 
 // endless is an import that takes messages until it is cut.
@@ -133,7 +144,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 		<-release
 	}), nil)
 	admin := endless{took: make(chan struct{})}
-	imported := startImports(admin, importListener, open, discarded())
+	imported := startImports(admin, importListener, open, discarded(), measured())
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -186,7 +197,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 func TestServeEndsWhenTheGRPCServerFails(t *testing.T) {
 	listener, importListener := listen(t), listen(t)
 	server := newServer(http.NotFoundHandler(), nil)
-	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener, open, discarded())
+	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener, open, discarded(), measured())
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(t.Context(), slog.New(slog.DiscardHandler), server, listener, imported, time.Second)
