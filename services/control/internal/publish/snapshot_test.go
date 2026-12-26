@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,6 +159,7 @@ func TestSnapshotContent(t *testing.T) {
 	s.live(s.campaignAt(other, start(-time.Hour), time.Time{}))
 	s.exec("UPDATE advertiser SET status = 'paused' WHERE id = $1", other)
 
+	s.published()
 	f := newFiles(t)
 	w, metrics := s.writer(f, settings)
 	before := time.Now()
@@ -199,6 +202,7 @@ func TestSnapshotContent(t *testing.T) {
 	}
 
 	s.request("POST", "/v1/system/kill-switch", "", `{"on":true}`, 200, nil)
+	s.published()
 	write(t, w)
 	next := load(t, f.dir)
 	if !next.KillSwitch.GetOn() || next.KillSwitch.GetVersion() != 1 || next.Version <= got.Version {
@@ -460,4 +464,125 @@ func writeSample(t *testing.T, s *stand, dir string) {
 		EpochMS: 1_767_300_000_000, StartedMS: time.Now().UnixMilli(), TimeScale: 1,
 	})
 	write(t, w)
+}
+
+// The case of the audit of task 204. A version that was active is in Kafka but
+// not marked, the campaign is paused, and a new leader writes a snapshot that
+// leaves it out. The repeat of the old version comes after the offsets of that
+// snapshot: the pointer may appear only once the pause is in Kafka too, or a
+// bidder that starts from the snapshot bids for a paused campaign.
+func TestNoPointerBeforeTheSeenChangesArePublished(t *testing.T) {
+	s := newStand(t)
+	var arm atomic.Bool
+	sent, dead := make(chan struct{}), make(chan struct{})
+	first := s.publisher(func(o *publish.Options) {
+		o.AfterSend = func() {
+			if arm.CompareAndSwap(true, false) {
+				close(sent)
+				<-dead // it never marks
+			}
+		}
+	})
+	var died sync.Once
+	die := func() { died.Do(func() { close(dead) }) }
+	t.Cleanup(die) // before the stop of the publisher
+	c := s.post(s.live(s.campaign(s.advertiser())), "pause")
+	wait(t, "watermark", func() bool { return first.watermark() == s.lastID() })
+	arm.Store(true)
+	active := s.post(c, "resume")
+	<-sent
+	s.killLock()
+	paused := s.post(active, "pause")
+
+	f := newFiles(t)
+	read := make(chan struct{})
+	w, _ := s.writer(f, bizclock.Settings{}, func(o *snapshot.Options) {
+		o.AfterRead = func() { close(read) }
+	})
+	send := make(chan struct{})
+	var once, sending sync.Once
+	let := func() { sending.Do(func() { close(send) }) }
+	s.publisher(func(o *publish.Options) {
+		o.BeforeSend = func() { once.Do(func() { <-send }) }
+		o.Lead = func(ctx context.Context, held publish.Held) { w.Run(ctx, held) }
+	})
+	t.Cleanup(let)
+	<-read
+	sleep(time.Second)
+	if got := list(t, f.dir); len(got) != 0 {
+		t.Errorf("a snapshot is current before the pause is published: %v", got)
+	}
+	let()
+	die()
+	wait(t, "snapshot", func() bool { return len(list(t, f.dir)) == 2 })
+
+	snap := load(t, f.dir)
+	if byID(snap)[uint32(c.ID)] != nil {
+		t.Fatal("the paused campaign is in the snapshot: the test does not test")
+	}
+	// What a bidder reads before its first bid: from the offsets of the snapshot
+	// to the ends the topic has now.
+	from := map[int32]int64{}
+	for _, o := range snap.Offsets {
+		from[o.Partition] = o.NextOffset
+	}
+	after := follow(t, from)
+	wait(t, "the pause", func() bool { return after.has(c.ID, uint64(paused.Version)) })
+	if got := after.versions(c.ID); got[0] != uint64(active.Version) {
+		t.Fatalf("no repeat of the old version after the offsets: the test does not test: %v", got)
+	}
+	state := byID(snap)
+	for _, m := range after.all() {
+		apply(state, m.update)
+	}
+	if got := state[uint32(c.ID)]; got.GetActive() || got.GetVersion() != uint64(paused.Version) {
+		t.Errorf("the campaign ends as %v", got)
+	}
+}
+
+// The wait for the publication covers what the reading saw, not what comes
+// after it, and ends with the lock and with the time of the caller.
+func TestSnapshotWaitsForWhatItHasSeenOnly(t *testing.T) {
+	s := newStand(t)
+	s.campaign(s.advertiser())
+	s.live(s.campaign(s.advertiser()))
+	f := newFiles(t)
+
+	w, _ := s.writer(f, bizclock.Settings{})
+	lost := errors.New("lost")
+	var calls atomic.Int32
+	err := w.Write(t.Context(), func(context.Context) error {
+		if calls.Add(1) > 3 {
+			return lost
+		}
+		return nil
+	})
+	if !errors.Is(err, lost) || len(list(t, f.dir)) != 0 {
+		t.Errorf("lost while waiting: %v, files %v", err, list(t, f.dir))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if err := w.Write(ctx, leading); !errors.Is(err, context.DeadlineExceeded) || len(list(t, f.dir)) != 0 {
+		t.Errorf("nothing publishes: %v, files %v", err, list(t, f.dir))
+	}
+
+	// A change made after the reading is never published here.
+	seen := s.lastID()
+	w, _ = s.writer(f, bizclock.Settings{}, func(o *snapshot.Options) {
+		o.AfterRead = func() {
+			s.live(s.campaign(s.advertiser()))
+			s.exec("UPDATE outbox SET published_at = now() WHERE id <= $1", seen)
+		}
+	})
+	write(t, w)
+	if n := s.count("SELECT count(*) FROM outbox WHERE published_at IS NULL"); n == 0 {
+		t.Error("the later change is published: the test does not test")
+	}
+}
+
+// published marks every record as published, as the publisher does, for the
+// tests of the writer alone.
+func (s *stand) published() {
+	s.t.Helper()
+	s.exec("UPDATE outbox SET published_at = now() WHERE published_at IS NULL")
 }

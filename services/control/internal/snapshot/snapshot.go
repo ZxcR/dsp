@@ -44,6 +44,8 @@ const (
 	ahead = 24 * time.Hour
 	// Deadline of one snapshot.
 	writeTimeout = time.Minute
+	// How often it is asked whether the changes of the snapshot are published.
+	publishedPoll = 50 * time.Millisecond
 	// A temporary file of a running Put is locked whatever its age.
 	tempAge = time.Minute
 )
@@ -133,13 +135,16 @@ func (w *Writer) Write(ctx context.Context, held func(context.Context) error) er
 	if err != nil {
 		return db.Step("read the ends of the partitions", err)
 	}
-	s, err := w.read(ctx)
+	s, pending, err := w.read(ctx)
 	if err != nil {
 		return err
 	}
 	s.Offsets = offsets
 	if w.AfterRead != nil {
 		w.AfterRead()
+	}
+	if err := w.published(ctx, pending, held); err != nil {
+		return err
 	}
 
 	current, files, err := w.listing(ctx)
@@ -188,12 +193,52 @@ func (w *Writer) offsets(ctx context.Context) ([]*dspv1.PartitionOffset, error) 
 	return out, nil
 }
 
-// read takes the campaigns and the kill switch of one moment of the database.
-func (w *Writer) read(ctx context.Context) (*dspv1.Snapshot, error) {
+// published waits until the records of outbox up to the number last are
+// confirmed by Kafka. Only then may the snapshot become current: a record that
+// the reading saw and that is not marked yet may be in Kafka already, and be
+// sent again after the offsets of the snapshot. A reader must then find the
+// newer versions behind that repeat, or it would take a stopped campaign for a
+// new one that is active. Records that commit later are not waited for, so a
+// stream of changes does not hold the snapshot back.
+func (w *Writer) published(ctx context.Context, last int64, held func(context.Context) error) error {
+	for last > 0 {
+		if err := held(ctx); err != nil {
+			return db.Step("wait for the publication", err)
+		}
+		var waiting bool
+		if err := w.Pool.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM outbox WHERE published_at IS NULL AND topic = $1 AND id <= $2)",
+			kafka.CampaignUpdates, last).Scan(&waiting); err != nil {
+			return db.Step("wait for the publication", err)
+		}
+		if !waiting {
+			return nil
+		}
+		t := time.NewTimer(publishedPoll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return db.Step("wait for the publication", ctx.Err())
+		case <-t.C:
+		}
+	}
+	return nil
+}
+
+// read takes the campaigns and the kill switch of one moment of the database,
+// and the number of the last record of outbox of that moment that is not marked
+// as published, 0 if all are.
+func (w *Writer) read(ctx context.Context) (*dspv1.Snapshot, int64, error) {
 	s := &dspv1.Snapshot{}
+	var pending int64
 	now := w.Business.Now()
 	err := pgx.BeginTxFunc(ctx, w.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
+			if err := tx.QueryRow(ctx,
+				"SELECT coalesce(max(id), 0) FROM outbox WHERE published_at IS NULL AND topic = $1",
+				kafka.CampaignUpdates).Scan(&pending); err != nil {
+				return db.Step("find what is not published", err)
+			}
 			rows, err := tx.Query(ctx, `SELECT c.id FROM campaign c JOIN advertiser a ON a.id = c.advertiser_id
 WHERE c.status = 'active' AND a.status = 'active' AND c.starts_at <= $1 AND (c.ends_at IS NULL OR c.ends_at > $2)
     AND EXISTS (SELECT 1 FROM creative v WHERE v.campaign_id = c.id AND v.moderation = 'approved')`,
@@ -226,9 +271,9 @@ WHERE c.status = 'active' AND a.status = 'active' AND c.starts_at <= $1 AND (c.e
 			return nil
 		})
 	if err != nil {
-		return nil, db.Step("read the database", err)
+		return nil, 0, db.Step("read the database", err)
 	}
-	return s, nil
+	return s, pending, nil
 }
 
 // Pointer is snapshots/current.json.
