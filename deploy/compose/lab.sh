@@ -139,7 +139,8 @@ while :; do
 		missing="no campaigns"
 	fi
 	[ -n "$missing" ] || break
-	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has $missing: first make seed (make logs SVC=control)"
+	[ "$waited" -lt "${SNAPSHOT_WAIT:-20}" ] || stop "the bidder has $missing: first make seed (make logs SVC=control)
+if make seed is done and the stand comes from stage 1, or the database of control is new: $here/dc.sh restart --no-deps bidder"
 	waited=$((waited + 1))
 	sleep 1
 done
