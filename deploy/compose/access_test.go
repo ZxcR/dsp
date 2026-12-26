@@ -21,7 +21,8 @@ func rightContainers() containers {
 			"control": "9090/tcp -> 127.0.0.1:19092\n8080/tcp -> 127.0.0.1:18080\n8081/tcp -> 127.0.0.1:18081",
 			"grafana": "3000/tcp -> 127.0.0.1:13000",
 		},
-		writers: "control dsp-lab_snapshots\ncontrol dsp-lab_uploads-segments\n",
+		writers: "control dsp-lab_snapshots\ncontrol dsp-lab_uploads-segments\nanalytics dsp-lab_raw-events\n" +
+			"analytics dsp-lab_training\ntrainer dsp-lab_models\n",
 	}
 }
 
@@ -79,16 +80,36 @@ esac`,
 }
 
 // A port that another container publishes, one that is open beyond 127.0.0.1
-// and a second writer of a folder fail "make access".
+// and a folder with another number of writers than one fail "make access".
 func TestAccessPortsAndWriters(t *testing.T) {
 	out, calls := checkAccess(t, rightContainers())
 	for _, want := range []string{
 		"ok   ports: bidder", "ok   ports: lab", "ok   ports: control", "ok   ports: grafana",
 		"ok   ports: tracker publishes none", "ok   ports: postgres publishes none",
-		"ok   files: only control has /var/lib/dsp/snapshots for writing",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	// Each folder of TZ 3.3 with its writer: another one beside it, or none, fails.
+	for folder, writer := range map[string]string{
+		"snapshots": "control", "uploads/segments": "control", "raw/events": "analytics",
+		"training": "analytics", "models": "trainer",
+	} {
+		name := "files: only " + writer + " has /var/lib/dsp/" + folder + " for writing"
+		if !strings.Contains(out, "ok   "+name+"\n") {
+			t.Errorf("no %q in:\n%s", name, out)
+		}
+		mount := writer + " dsp-lab_" + strings.ReplaceAll(folder, "/", "-") + "\n"
+		for what, writers := range map[string]string{
+			"a second writer": rightContainers().writers + "zzz" + strings.TrimPrefix(mount, writer),
+			"no writer":       strings.Replace(rightContainers().writers, mount, "", 1),
+		} {
+			s := rightContainers()
+			s.writers = writers
+			if out, _ := checkAccess(t, s); !strings.Contains(out, "FAIL "+name+": ") {
+				t.Errorf("%s of %s passes:\n%s", what, folder, out)
+			}
 		}
 	}
 	// Nothing is created: the stand is checked as it was started.
@@ -113,10 +134,6 @@ func TestAccessPortsAndWriters(t *testing.T) {
 		"grafana is open": {func(c *containers) {
 			c.ports["grafana"] = "3000/tcp -> 0.0.0.0:13000"
 		}, "FAIL ports: grafana:"},
-		"a second writer": {func(c *containers) {
-			c.writers += "bidder dsp-lab_snapshots\n"
-		}, "FAIL files: only control has /var/lib/dsp/snapshots for writing: bidder control"},
-		"nobody writes": {func(c *containers) { c.writers = "" }, "FAIL files: only control has /var/lib/dsp/snapshots"},
 	} {
 		s := rightContainers()
 		c.change(&s)

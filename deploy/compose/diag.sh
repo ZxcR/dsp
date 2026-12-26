@@ -9,17 +9,25 @@ if [ ! -f "$ENV_FILE" ]; then
 	exit 1
 fi
 
-# Each value, and each long part of a list such as "1:<key>,2:<key>".
+reader=$(dirname "$0")/env-value.sh
+
+# Each value, as it is written and as Compose reads it, and each long part of a
+# list such as "1:<key>,2:<key>".
 hide() {
-	awk -v file="$ENV_FILE" '
+	READER=$reader ENV_FILE=$ENV_FILE awk -v file="$ENV_FILE" '
+		function add(value,    count, parts, i) {
+			if (length(value) >= 8) secrets[value] = 1
+			count = split(value, parts, /[:,]/)
+			for (i = 1; i <= count; i++) if (length(parts[i]) >= 16) secrets[parts[i]] = 1
+		}
 		BEGIN {
+			clean = "sh \"$READER\" \"$ENV_FILE\""
+			while ((clean | getline value) > 0) add(value)
 			while ((getline line < file) > 0) {
 				if (line ~ /^[[:space:]]*#/ || !(at = index(line, "="))) continue
 				value = substr(line, at + 1)
 				gsub(/^["\047[:space:]]+|["\047[:space:]]+$/, "", value)
-				if (length(value) >= 8) secrets[value] = 1
-				count = split(value, parts, /[:,]/)
-				for (i = 1; i <= count; i++) if (length(parts[i]) >= 16) secrets[parts[i]] = 1
+				add(value)
 			}
 		}
 		{

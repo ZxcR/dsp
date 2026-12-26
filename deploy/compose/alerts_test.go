@@ -77,7 +77,7 @@ func TestAlerts(t *testing.T) {
 	}
 	// TZ 8 and decision 020: after a reset of the topic control is restarted.
 	text, err := os.ReadFile("../../docs/runbooks/bidder-snapshot-old.md")
-	if err != nil || !strings.Contains(string(text), "make deploy SVC=control") {
+	if err != nil || !strings.Contains(string(text), "deploy/compose/dc.sh restart --no-deps control") {
 		t.Errorf("no restart of control after a reset of the topic: %v", err)
 	}
 

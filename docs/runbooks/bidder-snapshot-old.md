@@ -14,10 +14,13 @@
 ## Что сделать
 
 - Остановлен сервис или хранилище: запустить (`make up`). `control` сам продолжит, бидер вернётся к ставкам без перезапуска.
-- `control` работает, но не публикует и не пишет в лог ошибок: `make deploy SVC=control`.
-- Бидер не читает топик при исправных `control` и Kafka: `make deploy SVC=bidder`.
+- `control` работает, но не публикует и не пишет в лог ошибок: перезапустить его (`deploy/compose/dc.sh restart --no-deps control`).
+- Бидер не читает топик при исправных `control` и Kafka: перезапустить его (`deploy/compose/dc.sh restart --no-deps bidder`).
 - **Сбрасывали топик `campaign.updates`** (или том Kafka): бидер ждёт снимок новее всех прежних (решение 020, 10 и 11). Перезапустить `control`
-  (`make deploy SVC=control`): он сразу пишет новый снимок. Без перезапуска ждать до `snapshot.full_interval_s` (600 с).
+  (`deploy/compose/dc.sh restart --no-deps control`): он сразу пишет новый снимок. Без перезапуска ждать до `snapshot.full_interval_s` (600 с).
+
+`dc.sh restart` перезапускает тот же контейнер без сборки. `make deploy SVC=...` это не перезапуск: он собирает текущее дерево, и если оно
+изменено, выкатится изменённое.
 
 ## Как убедиться, что прошло
 

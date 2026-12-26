@@ -45,6 +45,10 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reader, err := os.ReadFile("env-value.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	answer := func(version, campaigns string) string {
 		return "printf '%s\\n' 'bidder_snapshot_version " + version + "' 'bidder_campaigns " + campaigns + "'"
 	}
@@ -70,14 +74,15 @@ func lab(t *testing.T, command string, s stand) (out, ran string, code int) {
 		"echo \"admin: ${DSP_LAB_CONTROL_ADMIN_URL-}\"; echo \"key: ${DSP_LAB_CONTROL_KEY-}\"; } >" +
 		root + "/ran\nexit " + string(rune('0'+s.code))
 	for path, text := range map[string]string{
-		filepath.Join(here, "lab.sh"):     string(script),
-		filepath.Join(here, "version.sh"): "#!/bin/sh\necho " + cmp.Or(s.version, "v1"),
-		filepath.Join(root, "config"):     s.config,
-		filepath.Join(root, "running"):    s.running,
-		filepath.Join(here, "dc.sh"):      "#!/bin/sh\n" + dc + "esac",
-		filepath.Join(bin, "docker"):      "#!/bin/sh\n" + docker + "esac",
-		filepath.Join(bin, "curl"):        curl,
-		filepath.Join(bin, "sleep"):       "#!/bin/sh",
+		filepath.Join(here, "lab.sh"):       string(script),
+		filepath.Join(here, "env-value.sh"): string(reader),
+		filepath.Join(here, "version.sh"):   "#!/bin/sh\necho " + cmp.Or(s.version, "v1"),
+		filepath.Join(root, "config"):       s.config,
+		filepath.Join(root, "running"):      s.running,
+		filepath.Join(here, "dc.sh"):        "#!/bin/sh\n" + dc + "esac",
+		filepath.Join(bin, "docker"):        "#!/bin/sh\n" + docker + "esac",
+		filepath.Join(bin, "curl"):          curl,
+		filepath.Join(bin, "sleep"):         "#!/bin/sh",
 		// "go build -o bin/lab ./lab"
 		filepath.Join(bin, "go"): "#!/bin/sh\n" + record + "[ -z \"${DSP_LAB_CONTROL_KEY-}\" ] || " +
 			"echo 'the builder has the key' >>" + calls + "\ncp " + filepath.Join(bin, "program") + " \"$3\"",
@@ -320,11 +325,14 @@ func TestLabControl(t *testing.T) {
 		t.Errorf("of the shell: code %d, ran %q: %s", code, ran, out)
 	}
 
-	// The forms of a line that Compose takes; the last one wins.
+	// The forms of a line that Compose takes (TestEnvValue has them all); the
+	// last one wins.
 	for name, text := range map[string]string{
 		"quoted": "CONTROL_ADMIN_KEY=\"" + madeUpKey + "\"\n", "single": "CONTROL_ADMIN_KEY='" + madeUpKey + "'\n",
-		"export": "  export CONTROL_ADMIN_KEY = " + madeUpKey + "  \r\n",
-		"twice":  "CONTROL_ADMIN_KEY=older-value\n# CONTROL_ADMIN_KEY=commented\nCONTROL_ADMIN_KEY=" + madeUpKey + "\n",
+		"export":             "  export CONTROL_ADMIN_KEY = " + madeUpKey + "  \r\n",
+		"comment":            "CONTROL_ADMIN_KEY=" + madeUpKey + " # mine\n",
+		"quoted and comment": "CONTROL_ADMIN_KEY=\"" + madeUpKey + "\" # mine\n",
+		"twice":              "CONTROL_ADMIN_KEY=older-value\n# CONTROL_ADMIN_KEY=commented\nCONTROL_ADMIN_KEY=" + madeUpKey + "\n",
 	} {
 		s := upStand()
 		s.secrets = text
@@ -338,8 +346,8 @@ func TestLabControl(t *testing.T) {
 		want   string
 	}{
 		"no file":    {func(s *stand) { s.secrets = "-" }, "no file of secrets"},
-		"no key":     {func(s *stand) { s.secrets = "OTHER=1\n" }, "no CONTROL_ADMIN_KEY in"},
-		"empty key":  {func(s *stand) { s.secrets = "CONTROL_ADMIN_KEY=\n" }, "no CONTROL_ADMIN_KEY in"},
+		"no key":     {func(s *stand) { s.secrets = "OTHER=1\n" }, "no value of CONTROL_ADMIN_KEY in"},
+		"empty key":  {func(s *stand) { s.secrets = "CONTROL_ADMIN_KEY=\n" }, "no value of CONTROL_ADMIN_KEY in"},
 		"no control": {func(s *stand) { delete(s.images, "control") }, "control does not run"},
 	} {
 		s := upStand()

@@ -44,10 +44,8 @@ unset DSP_LAB_CONTROL_KEY
 if [ -z "$key" ]; then
 	file=${ENV_FILE:-.env}
 	[ -f "$file" ] || stop "no file of secrets $file: run make env"
-	# The last line of the name wins, as in Compose.
-	key=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}CONTROL_ADMIN_KEY[[:space:]]*=[[:space:]]*//p' "$file" |
-		tail -n 1 | tr -d '\r' | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
-	[ -n "$key" ] || stop "no CONTROL_ADMIN_KEY in $file: run make env"
+	key=$(sh "$here/env-value.sh" "$file" CONTROL_ADMIN_KEY)
+	[ -n "$key" ] || stop "no value of CONTROL_ADMIN_KEY in $file: run make env, it says what to do"
 fi
 
 # Runs the program of the computer, not an image. "exec": Ctrl-C reaches it, and

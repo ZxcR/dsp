@@ -1,6 +1,7 @@
 #!/bin/sh
 # Writes a new file of secrets with random values, mode 0600. To an existing file
-# only the names it does not have are added: its lines stay as they are. Nothing
+# only the names it does not have are added: its lines stay as they are, and a
+# file open beyond its owner's reading and writing is narrowed to 0600. Nothing
 # secret is printed.
 #   env.sh <file>
 set -eu
@@ -15,6 +16,7 @@ if [ -e "$file" ] && [ ! -f "$file" ]; then
 	exit 1
 fi
 umask 077
+here=$(dirname "$0")
 
 # n bytes from the random source of the kernel, in hex.
 random() {
@@ -44,7 +46,11 @@ if [ -e "$file" ]; then
 	added=""
 	for name in $names; do
 		# The forms of a line that dc.sh and Compose take for this name.
-		if grep -q "^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}${name}[[:space:]]*=" "$file"; then
+		if grep -q "^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}${name}[[:space:]]*[=:]" "$file"; then
+			# An empty key stays, and is told: whoever asks for it says "run make env".
+			if [ "$name" = CONTROL_ADMIN_KEY ] && value=$(sh "$here/env-value.sh" "$file" "$name") && [ -z "$value" ]; then
+				echo "$file: $name is there but its value is empty: delete that line and run make env again"
+			fi
 			continue
 		fi
 		new=$(line "$name")
@@ -59,6 +65,10 @@ if [ -e "$file" ]; then
 	# A last line without its end would get the first new one.
 	[ -z "$(tail -c 1 "$file")" ] || block="
 $block"
+	if [ -n "$(find -L "$file" -prune -perm /0177)" ]; then
+		chmod 600 "$file"
+		echo "$file: mode narrowed to 0600"
+	fi
 	printf '%s' "$block" >>"$file"
 	echo "$file: added$added"
 	exit 0
