@@ -586,3 +586,32 @@ func (s *stand) published() {
 	s.t.Helper()
 	s.exec("UPDATE outbox SET published_at = now() WHERE published_at IS NULL")
 }
+
+// The offsets are taken before the database is read: a change made between the
+// two is in the snapshot, or behind its offsets.
+func TestChangeBetweenTheOffsetsAndTheReading(t *testing.T) {
+	s := newStand(t)
+	p := s.publisher()
+	c := s.live(s.campaign(s.advertiser()))
+	wait(t, "watermark", func() bool { return p.watermark() == s.lastID() })
+	f := newFiles(t)
+	w, _ := s.writer(f, bizclock.Settings{}, func(o *snapshot.Options) {
+		o.BetweenOffsetsAndRead = func() {
+			c = s.post(c, "pause")
+			wait(t, "publication", func() bool { return p.watermark() == s.lastID() })
+		}
+	})
+	write(t, w)
+	snap := load(t, f.dir)
+	state := byID(snap)
+	// The pause is read from the database, or it is behind the offsets.
+	if state[uint32(c.ID)] == nil {
+		return
+	}
+	from := map[int32]int64{}
+	for _, o := range snap.Offsets {
+		from[o.Partition] = o.NextOffset
+	}
+	log := follow(t, from)
+	wait(t, "the pause behind the offsets", func() bool { return log.has(c.ID, uint64(c.Version)) })
+}

@@ -38,6 +38,8 @@ const (
 	batchRecords = 1000
 	batchBytes   = 4 << 20
 	cleanupRows  = 5000
+	// cleanupTimeout is long: a removal holds up nothing.
+	cleanupTimeout = time.Minute
 	// keep is how long a published record stays.
 	keep = "24 hours"
 )
@@ -86,6 +88,9 @@ type Options struct {
 	// AfterSend between a confirmed write of outbox and its mark. Nil outside
 	// tests.
 	BeforeSend, AfterSend func()
+	// BeforeCheck is called before the lock is checked for a write, Dropped
+	// once the producer of a write is thrown away. Nil outside tests.
+	BeforeCheck, Dropped func()
 }
 
 // Publisher is one instance. Run is for one call.
@@ -183,7 +188,6 @@ type session struct {
 	xid                string
 
 	heartbeatAt time.Time // of the next one
-	cleanupAt   time.Time
 }
 
 // session connects, waits for the lock and publishes. It ends when the
@@ -243,6 +247,7 @@ func (p *Publisher) session(ctx context.Context) error {
 		stop()
 		wg.Wait()
 	}()
+	wg.Go(func() { p.cleanup(lead) })
 	if p.Lead != nil {
 		pid := int64(conn.PgConn().PID())
 		wg.Go(func() { p.Lead(lead, p.held(pid)) })
@@ -345,21 +350,30 @@ func (p *Publisher) round(ctx context.Context, s *session) (more bool, err error
 			return false, err
 		}
 	}
-	if !p.Now().Before(s.cleanupAt) {
-		var removed int64
-		if err := p.query(ctx, func(ctx context.Context) error {
-			tag, err := s.conn.Exec(ctx, `DELETE FROM outbox WHERE id IN (SELECT id FROM outbox
-    WHERE published_at < clock_timestamp() - $1::text::interval LIMIT $2)`, keep, cleanupRows)
-			removed = tag.RowsAffected()
-			return err
-		}); err != nil {
-			return false, lost("remove old records of outbox", err)
-		}
-		if removed < cleanupRows {
-			s.cleanupAt = p.Now().Add(p.Timing.Cleanup)
-		}
-	}
 	return more, nil
+}
+
+// cleanup removes old published records until ctx, the leadership, ends. It
+// works beside the publication, through another connection: a removal that is
+// slow or fails holds back neither the records nor the lock.
+func (p *Publisher) cleanup(ctx context.Context) {
+	for ctx.Err() == nil {
+		removal, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		tag, err := p.Query.Exec(removal, `DELETE FROM outbox WHERE id IN (SELECT id FROM outbox
+    WHERE published_at < clock_timestamp() - $1::text::interval LIMIT $2)`, keep, cleanupRows)
+		cancel()
+		next := p.Timing.Cleanup
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			p.Errors.Error("publisher: cannot remove old records of outbox",
+				"cause", db.Cause(db.Step("remove", err)))
+		case tag.RowsAffected() == cleanupRows:
+			next = p.Timing.Poll // there is more
+		}
+		pause(ctx, next)
+	}
 }
 
 type record struct {
@@ -438,17 +452,22 @@ RETURNING extract(epoch FROM published_at - created_at)::float8`, ids)
 	return more, nil
 }
 
-// send is the only way to Kafka. The lock is checked before the write and while
-// it runs, the write has a deadline shorter than the fence of the next leader,
-// and after any failure the producer is thrown away with what it still holds: a
+// send is the only way to Kafka. The deadline of the write starts before the
+// lock is checked: whatever the check takes, the write ends within Send of a
+// moment at which the lock was held, and the next leader is silent for longer
+// than that. The lock is checked again while the write runs, and after any
+// failure the producer is thrown away with what it still holds, at once: a
 // write it retried later could follow newer versions.
 func (p *Publisher) send(ctx context.Context, s *session, write func(context.Context, *kafka.Producer) error) error {
-	if err := p.ping(ctx, s.conn); err != nil {
-		return lost("check the lock", err)
-	}
 	leading := ctx
 	ctx, cancel := context.WithTimeout(ctx, p.Timing.Send)
 	defer cancel()
+	if p.BeforeCheck != nil {
+		p.BeforeCheck()
+	}
+	if err := p.ping(ctx, s.conn); err != nil {
+		return lost("check the lock", err)
+	}
 	if p.BeforeSend != nil {
 		p.BeforeSend()
 	}
@@ -468,15 +487,25 @@ func (p *Publisher) send(ctx context.Context, s *session, write func(context.Con
 	}
 
 	done := make(chan error, 1)
-	go func(producer *kafka.Producer) { done <- write(ctx, producer) }(s.producer)
+	// The writer drops its producer itself: the check below may hang.
+	go func(producer *kafka.Producer) {
+		err := write(ctx, producer)
+		if err != nil {
+			p.discard(producer)
+		}
+		done <- err
+	}(s.producer)
 	tick := time.NewTicker(p.Timing.Check)
 	defer tick.Stop()
 	var gone error
 	for {
 		select {
 		case err := <-done:
-			if err != nil || gone != nil {
-				drop(s.producer)
+			switch {
+			case err != nil:
+				s.producer = nil
+			case gone != nil:
+				p.discard(s.producer)
 				s.producer = nil
 			}
 			if gone != nil {
@@ -490,6 +519,14 @@ func (p *Publisher) send(ctx context.Context, s *session, write func(context.Con
 				}
 			}
 		}
+	}
+}
+
+// discard throws away the producer of a write that did not end well.
+func (p *Publisher) discard(producer *kafka.Producer) {
+	drop(producer)
+	if p.Dropped != nil {
+		p.Dropped()
 	}
 }
 

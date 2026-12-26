@@ -44,7 +44,10 @@ type Options struct {
 	// of a body does in the API (control.max_body_bytes): it keeps the message
 	// of a campaign below what Kafka takes.
 	MaxTargetingBytes int64
-	Errors            *obs.Throttle
+	// IdleTimeout ends an import whose client sends nothing for so long. The
+	// time of writing a batch does not count.
+	IdleTimeout time.Duration
+	Errors      *obs.Throttle
 }
 
 // Server is the service ControlAdmin.
@@ -55,7 +58,7 @@ type Server struct {
 
 // New checks the options.
 func New(o Options) (*Server, error) {
-	if o.Pool == nil || o.Errors == nil || o.Batch < 1 || o.Currency == "" || o.MaxTargetingBytes < 1 {
+	if o.Pool == nil || o.Errors == nil || o.Batch < 1 || o.Currency == "" || o.MaxTargetingBytes < 1 || o.IdleTimeout <= 0 {
 		return nil, errors.New("importer: an option is not set")
 	}
 	return &Server{Options: o}, nil
@@ -85,8 +88,23 @@ func (s *Server) ImportCampaigns(stream grpc.ClientStreamingServer[dspv1.Campaig
 		imported, batch = imported+n, batch[:0]
 		return err
 	}
+	messages := receive(stream)
+	idle := time.NewTimer(s.IdleTimeout)
+	defer idle.Stop()
 	for {
-		m, err := stream.Recv()
+		var got received
+		idle.Reset(s.IdleTimeout)
+		select {
+		case got = <-messages:
+		case <-ctx.Done(): // the receiver may have dropped what Recv said
+			return status.FromContextError(ctx.Err()).Err()
+		case <-idle.C:
+			return status.Errorf(codes.DeadlineExceeded, "no campaign for %v", s.IdleTimeout)
+		}
+		if got.panicked != nil {
+			panic(got.panicked) // where the server recovers it
+		}
+		m, err := got.campaign, got.err
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -119,6 +137,43 @@ func (s *Server) ImportCampaigns(stream grpc.ClientStreamingServer[dspv1.Campaig
 		return s.fail(db.Step("read the last number of outbox", err))
 	}
 	return stream.SendAndClose(&dspv1.ImportSummary{Imported: uint32(imported), LastUpdateId: uint64(last)})
+}
+
+// received is what one Recv of a stream gave.
+type received struct {
+	campaign *dspv1.Campaign
+	err      error
+	panicked any
+}
+
+// receive reads the stream in a goroutine of its own, so that the handler can
+// stop waiting: nothing else ends a Recv before the handler returns. The
+// goroutine ends with the stream, at the latest once the handler has returned.
+func receive(stream grpc.ClientStreamingServer[dspv1.Campaign, dspv1.ImportSummary]) <-chan received {
+	messages := make(chan received)
+	ctx := stream.Context()
+	send := func(r received) bool {
+		select {
+		case messages <- r:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				send(received{panicked: p})
+			}
+		}()
+		for {
+			m, err := stream.Recv()
+			if !send(received{campaign: m, err: err}) || err != nil {
+				return
+			}
+		}
+	}()
+	return messages
 }
 
 // refused is a campaign that does not fit what the database holds.

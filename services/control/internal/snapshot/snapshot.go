@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
@@ -40,6 +41,9 @@ const (
 	pointerKey = "snapshots/current.json"
 	prefix     = "snapshots/"
 	kept       = 10
+	// How many campaigns are read at once, and how far zstd looks back.
+	chunkSize = 500
+	window    = 1 << 20
 	// ahead is how far in business time a campaign may start to be included.
 	ahead = 24 * time.Hour
 	// Deadline of one snapshot.
@@ -73,6 +77,9 @@ type Options struct {
 	// AfterRead is called once the database is read, before the files are
 	// written. Nil outside tests.
 	AfterRead func()
+	// BetweenOffsetsAndRead is called between the two first steps of a
+	// snapshot, whose order matters. Nil outside tests.
+	BetweenOffsetsAndRead func()
 }
 
 // Writer builds and writes snapshots.
@@ -135,11 +142,17 @@ func (w *Writer) Write(ctx context.Context, held func(context.Context) error) er
 	if err != nil {
 		return db.Step("read the ends of the partitions", err)
 	}
-	s, pending, err := w.read(ctx)
+	if w.BetweenOffsetsAndRead != nil {
+		w.BetweenOffsetsAndRead()
+	}
+	file, err := newFile()
+	if err != nil {
+		return db.Step("encode the snapshot", err)
+	}
+	kill, pending, err := w.read(ctx, file)
 	if err != nil {
 		return err
 	}
-	s.Offsets = offsets
 	if w.AfterRead != nil {
 		w.AfterRead()
 	}
@@ -152,21 +165,22 @@ func (w *Writer) Write(ctx context.Context, held func(context.Context) error) er
 		return db.Step("read the files of the snapshots", err)
 	}
 	now := w.Now()
-	s.CreatedMs = now.UnixMilli()
 	// Also above the files that never got a pointer.
-	s.Version = max(uint64(s.CreatedMs), current+1, slices.Max(append(files, 0))+1)
-	data, err := encode(s)
+	version := max(uint64(now.UnixMilli()), current+1, slices.Max(append(files, 0))+1)
+	data, err := file.finish(&dspv1.Snapshot{
+		Version: version, CreatedMs: now.UnixMilli(), Offsets: offsets, KillSwitch: kill,
+	})
 	if err != nil {
 		return db.Step("encode the snapshot", err)
 	}
-	if err := put(ctx, w.Files, s.Version, data, held); err != nil {
+	if err := put(ctx, w.Files, version, data, held); err != nil {
 		return err
 	}
 	w.seconds.Set(w.Now().Sub(start).Seconds())
 	w.size.Set(float64(len(data)))
-	w.campaigns.Set(float64(len(s.Campaigns)))
-	w.version.Set(float64(s.Version))
-	w.Log.Info("snapshot written", "version", s.Version, "campaigns", len(s.Campaigns), "bytes", len(data),
+	w.campaigns.Set(float64(file.campaigns))
+	w.version.Set(float64(version))
+	w.Log.Info("snapshot written", "version", version, "campaigns", file.campaigns, "bytes", len(data),
 		"ms", w.Now().Sub(start).Milliseconds())
 
 	if err := w.clean(ctx, held); err != nil {
@@ -225,14 +239,12 @@ func (w *Writer) published(ctx context.Context, last int64, held func(context.Co
 	return nil
 }
 
-// read takes the campaigns and the kill switch of one moment of the database,
-// and the number of the last record of outbox of that moment that is not marked
-// as published, 0 if all are.
-func (w *Writer) read(ctx context.Context) (*dspv1.Snapshot, int64, error) {
-	s := &dspv1.Snapshot{}
-	var pending int64
+// read puts the campaigns of one moment of the database into file, a few at a
+// time, and returns the kill switch of that moment and the number of the last
+// record of outbox of it that is not marked as published, 0 if all are.
+func (w *Writer) read(ctx context.Context, file *file) (kill *dspv1.KillSwitch, pending int64, err error) {
 	now := w.Business.Now()
-	err := pgx.BeginTxFunc(ctx, w.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+	err = pgx.BeginTxFunc(ctx, w.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
 			if err := tx.QueryRow(ctx,
 				"SELECT coalesce(max(id), 0) FROM outbox WHERE published_at IS NULL AND topic = $1",
@@ -241,7 +253,8 @@ func (w *Writer) read(ctx context.Context) (*dspv1.Snapshot, int64, error) {
 			}
 			rows, err := tx.Query(ctx, `SELECT c.id FROM campaign c JOIN advertiser a ON a.id = c.advertiser_id
 WHERE c.status = 'active' AND a.status = 'active' AND c.starts_at <= $1 AND (c.ends_at IS NULL OR c.ends_at > $2)
-    AND EXISTS (SELECT 1 FROM creative v WHERE v.campaign_id = c.id AND v.moderation = 'approved')`,
+    AND EXISTS (SELECT 1 FROM creative v WHERE v.campaign_id = c.id AND v.moderation = 'approved')
+ORDER BY c.id`,
 				now.Add(ahead), now)
 			if err != nil {
 				return db.Step("find campaigns", err)
@@ -250,13 +263,16 @@ WHERE c.status = 'active' AND a.status = 'active' AND c.starts_at <= $1 AND (c.e
 			if err != nil {
 				return db.Step("find campaigns", err)
 			}
-			records, err := catalog.Load(ctx, tx, ids)
-			if err != nil {
-				return err
-			}
-			s.Campaigns = make([]*dspv1.Campaign, len(records))
-			for i := range records {
-				s.Campaigns[i] = records[i].Proto()
+			for chunk := range slices.Chunk(ids, chunkSize) {
+				records, err := catalog.Load(ctx, tx, chunk)
+				if err != nil {
+					return err
+				}
+				for i := range records {
+					if err := file.add(records[i].Proto()); err != nil {
+						return db.Step("encode a campaign", err)
+					}
+				}
 			}
 			var on bool
 			var version int64
@@ -266,14 +282,62 @@ WHERE c.status = 'active' AND a.status = 'active' AND c.starts_at <= $1 AND (c.e
 			case err != nil:
 				return db.Step("read the kill switch", err)
 			default:
-				s.KillSwitch = &dspv1.KillSwitch{On: on, Version: uint64(version)}
+				kill = &dspv1.KillSwitch{On: on, Version: uint64(version)}
 			}
 			return nil
 		})
 	if err != nil {
 		return nil, 0, db.Step("read the database", err)
 	}
-	return s, pending, nil
+	return kill, pending, nil
+}
+
+// file is a snapshot being written: one message dspv1.Snapshot compressed into
+// one frame of zstd (decision 012). The campaigns go in one by one, so that
+// neither they nor their bytes are all in memory: fields of a protobuf message
+// may come in any order, and repeated ones are one after another.
+type file struct {
+	compressed bytes.Buffer
+	zstd       *zstd.Encoder
+	buf        []byte // of one campaign, used again
+	campaigns  int
+}
+
+var campaignsField = (&dspv1.Snapshot{}).ProtoReflect().Descriptor().Fields().ByName("campaigns").Number()
+
+func newFile() (*file, error) {
+	f := &file{}
+	var err error
+	f.zstd, err = zstd.NewWriter(&f.compressed, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(window),
+		zstd.WithLowerEncoderMem(true))
+	return f, err
+}
+
+func (f *file) add(c *dspv1.Campaign) error {
+	f.buf = protowire.AppendTag(f.buf[:0], campaignsField, protowire.BytesType)
+	f.buf = protowire.AppendVarint(f.buf, uint64(proto.Size(c)))
+	var err error
+	if f.buf, err = (proto.MarshalOptions{UseCachedSize: true}).MarshalAppend(f.buf, c); err != nil {
+		return err
+	}
+	f.campaigns++
+	_, err = f.zstd.Write(f.buf)
+	return err
+}
+
+// finish adds the other fields, which head holds, and closes the frame.
+func (f *file) finish(head *dspv1.Snapshot) ([]byte, error) {
+	data, err := proto.Marshal(head)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.zstd.Write(data); err != nil {
+		return nil, err
+	}
+	if err := f.zstd.Close(); err != nil {
+		return nil, err
+	}
+	return f.compressed.Bytes(), nil
 }
 
 // Pointer is snapshots/current.json.
@@ -282,19 +346,6 @@ type pointer struct {
 	Path    string `json:"path"`
 	Size    int64  `json:"size"`
 	SHA256  string `json:"sha256"`
-}
-
-func encode(s *dspv1.Snapshot) ([]byte, error) {
-	raw, err := proto.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return nil, err
-	}
-	data := encoder.EncodeAll(raw, nil)
-	return data, encoder.Close()
 }
 
 func path(version uint64) string { return prefix + strconv.FormatUint(version, 10) + ".pb.zst" }

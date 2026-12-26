@@ -16,6 +16,7 @@ import (
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/config"
+	"dsp-lab/platform/obs"
 )
 
 func TestCheck(t *testing.T) {
@@ -96,8 +97,10 @@ func listen(t *testing.T) net.Listener {
 	return l
 }
 
+func discarded() *obs.Throttle { return obs.NewThrottle(slog.New(slog.DiscardHandler)) }
+
 func idleImports(t *testing.T) *imports {
-	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t))
+	return startImports(dspv1.UnimplementedControlAdminServer{}, listen(t), discarded())
 }
 
 // endless is an import that takes messages until it is cut.
@@ -127,7 +130,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 		<-release
 	}), nil)
 	admin := endless{took: make(chan struct{})}
-	imported := startImports(admin, importListener)
+	imported := startImports(admin, importListener, discarded())
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -180,7 +183,7 @@ func TestStopOfBothServersAtOnce(t *testing.T) {
 func TestServeEndsWhenTheGRPCServerFails(t *testing.T) {
 	listener, importListener := listen(t), listen(t)
 	server := newServer(http.NotFoundHandler(), nil)
-	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener)
+	imported := startImports(dspv1.UnimplementedControlAdminServer{}, importListener, discarded())
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(t.Context(), slog.New(slog.DiscardHandler), server, listener, imported, time.Second)

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -466,4 +468,144 @@ func TestStopWithAWriteInWork(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("stopped after %v", took)
 	}
+}
+
+// The answer to the check of the lock comes late. Meanwhile the lock is lost and
+// a successor publishes newer versions: the write that the check was for must
+// not follow them. The deadline of the write starts before the check.
+func TestLateCheckOfTheLockDoesNotWrite(t *testing.T) {
+	s := newStand(t)
+	log := follow(t, s.from)
+	way := newProxy(t)
+	first := s.publisher(s.lockThrough(way), func(o *publish.Options) {
+		o.Heartbeat = time.Hour
+		o.Timing.Retry = time.Minute
+	})
+	c := s.live(s.campaign(s.advertiser()))
+	wait(t, "watermark", func() bool { return first.watermark() == s.lastID() })
+
+	way.delay.Store(int64(3 * time.Second)) // above Send and Fence, below Query
+	changed := s.post(c, "pause")
+	<-way.held
+	s.killLock()
+	second := s.publisher()
+	latest := s.post(changed, "resume")
+	latest = s.post(latest, "pause")
+	wait(t, "the successor", func() bool { return second.watermark() == s.lastID() })
+	sleep(3 * time.Second) // the late answer arrives
+	got := log.versions(c.ID)
+	if at := slices.Index(got, uint64(latest.Version)); at < 0 || len(got) != at+1 {
+		t.Errorf("versions %v: something followed the newest, %d", got, latest.Version)
+	}
+}
+
+// A check of the lock that hangs while a write runs does not keep the producer
+// of a write that has failed: it could send the batch again.
+func TestProducerIsDroppedWhileTheCheckHangs(t *testing.T) {
+	s := newStand(t)
+	log := follow(t, s.from)
+	way := newProxy(t)
+	dropped := make(chan time.Time, 16)
+	var arm atomic.Bool
+	p := s.publisher(s.lockThrough(way), func(o *publish.Options) {
+		o.Heartbeat = time.Hour
+		o.Dropped = func() { dropped <- time.Now() }
+		// The next check after this one is the one in the write.
+		o.BeforeSend = func() {
+			if arm.CompareAndSwap(true, false) {
+				way.delay.Store(int64(4 * time.Second))
+			}
+		}
+	})
+	wait(t, "the heartbeat", func() bool { return len(log.heartbeats()) == partitions })
+	wait(t, "leader", p.leads)
+	pauseKafka(t)
+	arm.Store(true)
+	start := time.Now()
+	s.campaign(s.advertiser())
+	select {
+	case at := <-dropped:
+		if took := at.Sub(start); took > 2500*time.Millisecond {
+			t.Errorf("dropped after %v, the deadline of the write is 1 s", took)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("not dropped")
+	}
+}
+
+type leaderships struct {
+	logs
+}
+
+func (l *leaderships) count() int { return strings.Count(l.String(), "this instance leads") }
+
+// A removal of old records that is slow, or fails, takes neither the leadership
+// nor the time of the publication.
+func TestSlowOrFailingCleanup(t *testing.T) {
+	for name, body := range map[string]string{
+		"slow":    "PERFORM pg_sleep(4);",
+		"failing": "RAISE EXCEPTION 'no';",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStand(t)
+			log := follow(t, s.from)
+			s.exec("CREATE FUNCTION hinder() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " + body + " RETURN NULL; END $$")
+			s.exec("CREATE TRIGGER hinder BEFORE DELETE ON outbox FOR EACH STATEMENT EXECUTE FUNCTION hinder()")
+			out := &leaderships{}
+			s.publisher(func(o *publish.Options) {
+				o.Timing.Query = time.Second
+				o.Log = slog.New(slog.NewTextHandler(out, nil))
+			})
+			c := s.campaign(s.advertiser())
+			wait(t, "the first change", func() bool { return log.has(c.ID, 1) })
+			for range 3 {
+				start := time.Now()
+				c = s.post(c, "pause")
+				c = s.post(c, "resume")
+				wait(t, "the change", func() bool { return log.has(c.ID, uint64(c.Version)) })
+				if took := time.Since(start); took > 900*time.Millisecond {
+					t.Errorf("published after %v", took)
+				}
+				sleep(time.Second)
+			}
+			if n := out.count(); n != 1 {
+				t.Errorf("%d leaderships", n)
+			}
+		})
+	}
+}
+
+// The lock is checked before each write: an instance that lost it between the
+// reading of outbox and the write sends nothing.
+func TestNoWriteWithoutTheCheckOfTheLock(t *testing.T) {
+	s := newStand(t)
+	log := follow(t, s.from)
+	var arm atomic.Bool
+	p := s.publisher(func(o *publish.Options) {
+		o.Heartbeat = time.Hour
+		o.Timing.Retry = time.Minute // it does not lead again within the test
+		o.BeforeCheck = func() {
+			if arm.CompareAndSwap(true, false) {
+				s.killLock()
+			}
+		}
+	})
+	wait(t, "the heartbeat", func() bool { return len(log.heartbeats()) == partitions })
+	arm.Store(true)
+	c := s.campaign(s.advertiser())
+	wait(t, "the loss", func() bool { return !arm.Load() && !p.leads() })
+	sleep(time.Second)
+	if got := log.versions(c.ID); len(got) != 0 {
+		t.Errorf("versions %v written without the lock", got)
+	}
+}
+
+// After a write that failed the next one has a producer of its own.
+func TestProducerOfAFailedWriteIsDropped(t *testing.T) {
+	s := newStand(t)
+	var dropped atomic.Int32
+	s.publisher(func(o *publish.Options) { o.Dropped = func() { dropped.Add(1) } })
+	// Larger than Kafka takes.
+	s.exec("INSERT INTO outbox (topic, key, payload) VALUES ('campaign.updates', 'x', convert_to(repeat('x', 2000000), 'UTF8'))")
+	wait(t, "drops", func() bool { return dropped.Load() >= 2 })
 }

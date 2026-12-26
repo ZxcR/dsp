@@ -1,6 +1,7 @@
 package publish_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -401,6 +402,10 @@ type proxy struct {
 	conns    []net.Conn
 	cutOff   bool
 	wg       sync.WaitGroup
+	// Set: the answer to the next "SELECT 1", the check of the lock, comes
+	// that much later. held is told when it starts to wait.
+	delay atomic.Int64
+	held  chan struct{}
 }
 
 func newProxy(t *testing.T) *proxy {
@@ -409,7 +414,7 @@ func newProxy(t *testing.T) *proxy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &proxy{listener: l}
+	p := &proxy{listener: l, held: make(chan struct{}, 1)}
 	p.wg.Go(func() {
 		for {
 			in, err := l.Accept()
@@ -428,8 +433,24 @@ func newProxy(t *testing.T) *proxy {
 			}
 			p.conns = append(p.conns, in, out)
 			p.mu.Unlock()
-			p.wg.Go(func() { _, _ = io.Copy(in, out); _ = in.Close() })
-			p.wg.Go(func() { _, _ = io.Copy(out, in); _ = out.Close() })
+			var slow atomic.Int64
+			p.wg.Go(func() { // server to client, in order
+				pipe(in, out, func([]byte) {
+					if d := slow.Swap(0); d != 0 {
+						p.held <- struct{}{}
+						sleep(time.Duration(d))
+					}
+				})
+			})
+			p.wg.Go(func() { // client to server
+				pipe(out, in, func(b []byte) {
+					if bytes.Contains(b, []byte("SELECT 1\x00")) {
+						if d := p.delay.Swap(0); d != 0 {
+							slow.Store(d)
+						}
+					}
+				})
+			})
 		}
 	})
 	t.Cleanup(func() {
@@ -440,12 +461,48 @@ func newProxy(t *testing.T) *proxy {
 	return p
 }
 
+// pipe copies from one connection to the other, showing each piece to see
+// before it is passed on, and closes the receiving side at the end.
+func pipe(to, from net.Conn, see func([]byte)) {
+	defer func() { _ = to.Close() }()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := from.Read(buf)
+		if n > 0 {
+			see(buf[:n])
+			if _, err := to.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (p *proxy) cut() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cutOff = true
 	for _, c := range p.conns {
 		_ = c.Close()
+	}
+}
+
+// lockThrough makes only the connection of the lock go by the proxy.
+func (s *stand) lockThrough(p *proxy) change {
+	return func(o *publish.Options) {
+		cfg := o.Connect.Copy()
+		host, port, err := net.SplitHostPort(p.listener.Addr().String())
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		cfg.Host, cfg.Port = host, uint16(n)
+		o.Connect = cfg
 	}
 }
 

@@ -30,7 +30,7 @@ import (
 func importing(t *testing.T, pool *pgxpool.Pool, batch int) dspv1.ControlAdminClient {
 	t.Helper()
 	server, err := importer.New(importer.Options{
-		Pool: pool, ExchangeIDs: []uint32{1}, Currency: "RUB", Batch: batch, MaxTargetingBytes: 65536,
+		Pool: pool, ExchangeIDs: []uint32{1}, Currency: "RUB", Batch: batch, MaxTargetingBytes: 65536, IdleTimeout: time.Minute,
 		Errors: obs.NewThrottle(slog.New(slog.DiscardHandler)),
 	})
 	if err != nil {

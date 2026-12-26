@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	dspv1 "dsp-lab/gen/dsp/v1"
 	"dsp-lab/platform/bizclock"
@@ -35,6 +38,8 @@ import (
 const (
 	readHeaderTimeout = 5 * time.Second
 	idleTimeout       = 2 * time.Minute
+	// importIdleTimeout ends an import whose client sends no campaign for so long.
+	importIdleTimeout = time.Minute
 	maxHeaderBytes    = 16 << 10
 	// retryEvery is how often the key of the administrator is tried again while
 	// the database is down or not migrated.
@@ -185,7 +190,7 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 	}
 	server, err := importer.New(importer.Options{
 		Pool: pool, ExchangeIDs: ids, Currency: currency, Batch: cfg.ImportBatch,
-		MaxTargetingBytes: cfg.MaxBodyBytes, Errors: app.Errors,
+		MaxTargetingBytes: cfg.MaxBodyBytes, IdleTimeout: importIdleTimeout, Errors: app.Errors,
 	})
 	if err != nil {
 		return nil, err
@@ -195,15 +200,33 @@ func serveImport(ctx context.Context, app *obs.App, pool *pgxpool.Pool, exchange
 		return nil, fmt.Errorf("cannot listen on control.grpc_addr: %w", listenReason(err))
 	}
 	app.Log.Info("listening for imports", "grpc_addr", listener.Addr().String())
-	return startImports(server, listener), nil
+	return startImports(server, listener, app.Errors), nil
 }
 
-func startImports(server dspv1.ControlAdminServer, listener net.Listener) *imports {
+func startImports(server dspv1.ControlAdminServer, listener net.Listener, errs *obs.Throttle) *imports {
 	// Stop returns only after the handlers: none of them outlives the pool.
-	i := &imports{grpc: grpc.NewServer(grpc.WaitForHandlers(true)), served: make(chan error, 1)}
+	i := &imports{
+		grpc:   grpc.NewServer(grpc.WaitForHandlers(true), grpc.StreamInterceptor(recovering(errs))),
+		served: make(chan error, 1),
+	}
 	dspv1.RegisterControlAdminServer(i.grpc, server)
 	go func() { i.served <- i.grpc.Serve(listener) }()
 	return i
+}
+
+// recovering answers a call whose handler panicked with Internal: without it
+// the panic would end the program, and gRPC does not recover one itself.
+func recovering(errs *obs.Throttle) grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if recover() != nil {
+				// Not the value of the panic: it may quote what the client sent.
+				errs.Error("panic in the import", "stack", string(debug.Stack()))
+				err = status.Error(codes.Internal, "cannot import")
+			}
+		}()
+		return handler(srv, stream)
+	}
 }
 
 // stop lets the imports in work finish until ctx is done, then cuts them: the
