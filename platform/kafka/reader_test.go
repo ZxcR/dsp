@@ -10,12 +10,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/goleak"
 )
 
@@ -99,12 +102,15 @@ type reading struct {
 	result error
 }
 
-func startReader(t *testing.T, brokers, topic string, offsets map[int32]int64, handle Handler) *reading {
+func startReader(t *testing.T, brokers, topic string, offsets map[int32]int64, handle Handler, spoil ...func(*Reader)) *reading {
 	t.Helper()
 	reg := prometheus.NewRegistry()
 	r, err := newReader(ReaderConfig{Brokers: brokers, Topic: topic, Offsets: offsets, Handle: handle, Registerer: reg})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range spoil {
+		f(r)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	run := &reading{Reader: r, reg: reg, cancel: cancel, done: make(chan struct{})}
@@ -446,7 +452,7 @@ func TestReaderOffsetsOfAnotherLog(t *testing.T) {
 	fill(t, producerOf(t, spec), 0, 0, 3)
 	for name, offsets := range map[string]map[int32]int64{
 		"past the end":           {0: 4},
-		"past an empty one":      {1: 1},
+		"past an empty one":      {0: 3, 1: 1}, // nothing to read in partition 0
 		"a partition that is no": {0: 1, 2: 0},
 	} {
 		var got sink
@@ -615,9 +621,14 @@ func TestReaderCanceled(t *testing.T) {
 func TestReaderOfAMissingTopicRetries(t *testing.T) {
 	var got sink
 	r := startReader(t, broker(t), "test-never-created", nil, got.handle)
-	await(t, "a failed attempt", func() bool { return series(t, r.reg, "kafka_reader_errors_total")[""] > 0 })
+	await(t, "a second attempt", func() bool { return series(t, r.reg, "kafka_reader_errors_total")[""] > 1 })
 	if r.Err() == nil || r.isCaughtUp() {
 		t.Errorf("Err %v, caught up %v", r.Err(), r.isCaughtUp())
+	}
+	select {
+	case <-r.done:
+		t.Errorf("Run returned %v", r.result)
+	default:
 	}
 }
 
@@ -742,13 +753,185 @@ func TestCloseCountsWhatProduceToLeft(t *testing.T) {
 	}
 }
 
+// sickness is what is wrong with partition 1 of a reader.
+type sickness int32
+
+const (
+	healthy    sickness = iota
+	leaderless          // the metadata names no leader, its fetches are refused
+	hung                // its requests get no answer until their deadline
+)
+
+// infect stands between the reader and Kafka: one broker cannot lose or hang the
+// leader of one partition only. The requests made for partition 1 are answered
+// as ill says; the rest reach the broker. A request that starts to hang is told
+// to stuck.
+func infect(r *Reader, ill *atomic.Int32, stuck chan<- struct{}) {
+	r.send = func(ctx context.Context, cl *kgo.Client, partition, broker int32, req kmsg.Request) (kmsg.Response, error) {
+		state := sickness(ill.Load())
+		if state == hung && partition == 1 {
+			select {
+			case stuck <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if _, fetch := req.(*kmsg.FetchRequest); fetch && state == leaderless && partition == 1 {
+			return nil, kerr.NotLeaderForPartition
+		}
+		resp, err := sendRequest(ctx, cl, partition, broker, req)
+		if m, ok := resp.(*kmsg.MetadataResponse); ok && err == nil && state == leaderless {
+			for i := range m.Topics {
+				for j := range m.Topics[i].Partitions {
+					if p := &m.Topics[i].Partitions[j]; p.Partition == 1 {
+						p.Leader, p.ErrorCode = -1, kerr.LeaderNotAvailable.Code
+					}
+				}
+			}
+		}
+		return resp, err
+	}
+}
+
+func TestReaderSickPartitionDoesNotDelayTheOthers(t *testing.T) {
+	for name, tt := range map[string]struct {
+		state     sickness
+		fromStart bool
+	}{
+		"no leader from the start": {leaderless, true},
+		"no leader while reading":  {leaderless, false},
+		"hung from the start":      {hung, true},
+		"hung while reading":       {hung, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := testTopic(t, 2)
+			p := producerOf(t, spec)
+			fill(t, p, 0, 0, 2)
+			fill(t, p, 1, 100, 102)
+			var got sink
+			var ill atomic.Int32
+			stuck := make(chan struct{}, 1)
+			if tt.fromStart {
+				ill.Store(int32(tt.state))
+			}
+			ignore := goleak.IgnoreCurrent()
+			r := startReader(t, broker(t), spec.Name, nil, got.handle, func(r *Reader) { infect(r, &ill, stuck) })
+			if !tt.fromStart {
+				r.awaitCaughtUp(t)
+				ill.Store(int32(tt.state))
+			}
+			await(t, "the failure to show", func() bool {
+				return r.Err() != nil && series(t, r.reg, "kafka_reader_errors_total")[""] > 0
+			})
+
+			for i := range 3 {
+				if tt.state == hung { // written while a request is hanging
+					select {
+					case <-stuck: // of a request that may be over by now
+					default:
+					}
+					<-stuck
+				}
+				before := len(got.values(t)[0])
+				written := time.Now()
+				fill(t, p, 0, 2+i, 3+i)
+				await(t, "a message of the healthy partition", func() bool { return len(got.values(t)[0]) > before })
+				if took := time.Since(written); took > 2*time.Second {
+					t.Errorf("the healthy partition took %v", took)
+				}
+			}
+			if r.Err() == nil || series(t, r.reg, "kafka_reader_up")[""] != 0 {
+				t.Errorf("Err %v while a partition is down", r.Err())
+			}
+			if tt.fromStart && r.isCaughtUp() {
+				t.Error("caught up without partition 1")
+			}
+
+			fill(t, p, 1, 102, 105)
+			ill.Store(int32(healthy))
+			r.awaitCaughtUp(t)
+			await(t, "what partition 1 held", func() bool { return len(got.values(t)[1]) >= 5 })
+			want := map[int32][]int{0: span(0, 5), 1: span(100, 105)}
+			if v := got.values(t); !maps.EqualFunc(v, want, slices.Equal) {
+				t.Errorf("got %v", v)
+			}
+			await(t, "recovery", func() bool { return r.Err() == nil })
+			if up := series(t, r.reg, "kafka_reader_up"); up[""] != 1 {
+				t.Errorf("kafka_reader_up = %v", up)
+			}
+			r.stop(t)
+			goleak.VerifyNone(t, ignore)
+		})
+	}
+}
+
+// Long polls of idle partitions must not queue one behind another.
+func TestReaderIdlePartitionsDoNotDelayEachOther(t *testing.T) {
+	spec := testTopic(t, 6)
+	p := producerOf(t, spec)
+	var got sink
+	r := startReader(t, broker(t), spec.Name, nil, got.handle)
+	r.awaitCaughtUp(t)
+	for i := range 6 {
+		written := time.Now()
+		fill(t, p, int32(5-i), i, i+1)
+		await(t, "the message", func() bool { return len(got.all()) == i+1 })
+		if took := time.Since(written); took > time.Second {
+			t.Errorf("message %d took %v", i, took)
+		}
+	}
+}
+
+func TestReaderHandlesOneBatchAtATime(t *testing.T) {
+	spec := testTopic(t, 3)
+	p := producerOf(t, spec)
+	for partition := range int32(3) {
+		fill(t, p, partition, 0, 1)
+	}
+	entered, release := make(chan struct{}, 10), make(chan struct{})
+	startReader(t, broker(t), spec.Name, nil, func(context.Context, []Message) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	})
+	// Runs before the reader is stopped, so that a failed test does not hang.
+	t.Cleanup(sync.OnceFunc(func() { close(release) }))
+	<-entered
+	select {
+	case <-entered:
+		t.Fatal("the handler runs twice at once")
+	case <-time.After(time.Second):
+	}
+}
+
+func TestReaderHandlesNothingAfterAFailedBatch(t *testing.T) {
+	spec := testTopic(t, 3)
+	p := producerOf(t, spec)
+	for partition := range int32(3) {
+		fill(t, p, partition, 0, 1)
+	}
+	bad := errors.New("cannot parse")
+	var calls atomic.Int32
+	r := startReader(t, broker(t), spec.Name, nil, func(context.Context, []Message) error {
+		calls.Add(1)
+		<-time.After(time.Second) // the other partitions get their messages meanwhile
+		return bad
+	})
+	if err := r.wait(t); !errors.Is(err, bad) || !errors.Is(r.Err(), bad) {
+		t.Fatalf("Run returned %v, Err %v", err, r.Err())
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("%d calls of the handler", n)
+	}
+}
+
 // What a refused offset means. A log that lost its end without being recreated
 // cannot be made with a healthy broker, so the decision is asked directly.
 func TestReaderRefusedOffset(t *testing.T) {
 	spec := testTopic(t, 1)
 	fill(t, producerOf(t, spec), 0, 0, 10)
 	deleteBefore(t, spec.Name, 0, 4)
-	adm := admin(t)
 	ctx := deadline(t, 30*time.Second)
 	for name, tt := range map[string]struct {
 		position, after int64
@@ -765,10 +948,23 @@ func TestReaderRefusedOffset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.positions = map[int32]int64{0: tt.position}
-		fatal, retry := r.outOfRange(ctx, adm, 0)
-		if errors.Is(fatal, ErrLogReset) != tt.reset || (retry != nil) != tt.retry || r.positions[0] != tt.after {
-			t.Errorf("%s: fatal %v, retry %v, position %d", name, fatal, retry, r.positions[0])
+		cl, err := r.client()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r.cancel, r.behind = cancel, map[int32]bool{}
+		// The metadata first, so that the client knows the broker.
+		if _, err := r.metadata(run, cl, 0); err != nil {
+			t.Fatal(err)
+		}
+		c := &cursor{cl: cl, leader: 1, position: tt.position, placed: true}
+		retry := r.outOfRange(run, c)
+		fatal := r.fatal
+		if errors.Is(fatal, ErrLogReset) != tt.reset || (retry != nil) != tt.retry || c.position != tt.after {
+			t.Errorf("%s: fatal %v, retry %v, position %d", name, fatal, retry, c.position)
 		}
 	}
 }

@@ -182,6 +182,25 @@ func TestRemoveTempKeepsARunningPut(t *testing.T) {
 	}
 }
 
+// The lock is held until the file has its final name: a cleanup that comes just
+// before the rename finds it locked.
+func TestPutHoldsTheLockUntilTheRename(t *testing.T) {
+	dir := t.TempDir()
+	d := open(t, dir)
+	rename := d.rename
+	d.rename = func(oldname, newname string) error {
+		age(t, filepath.Join(dir, oldname), 2*time.Hour)
+		if n, err := open(t, dir).RemoveTemp(ctx, time.Hour); err != nil || n != 0 {
+			t.Errorf("removed %d, %v", n, err)
+		}
+		return rename(oldname, newname)
+	}
+	put(t, d, "a/k", "whole")
+	if got := read(t, d, "a/k"); got != "whole" {
+		t.Errorf("got %q", got)
+	}
+}
+
 // The same from another process, and after it was killed its file goes away.
 func TestRemoveTempAfterAKilledWriter(t *testing.T) {
 	dir := t.TempDir()

@@ -23,7 +23,11 @@ import (
 // "a" stays unusable after "a/b" is deleted. A process killed during Put can
 // leave a hidden temporary file; it never shows as an object, and RemoveTemp
 // removes it.
-type Dir struct{ root *os.Root }
+type Dir struct {
+	root *os.Root
+	// The rename that publishes an object. Changed by tests only.
+	rename func(oldname, newname string) error
+}
 
 var _ Store = (*Dir)(nil)
 
@@ -33,7 +37,7 @@ func NewDir(dir string) (*Dir, error) {
 	if err != nil {
 		return nil, fmt.Errorf("blob: open root: %w", err)
 	}
-	return &Dir{root}, nil
+	return &Dir{root: root, rename: root.Rename}, nil
 }
 
 // Close releases the directory.
@@ -84,7 +88,7 @@ func (d *Dir) Put(ctx context.Context, key string, r io.Reader) (err error) {
 		return err
 	}
 	// Renamed before the close, which releases the lock.
-	if err := d.root.Rename(tmp, key); err != nil {
+	if err := d.rename(tmp, key); err != nil {
 		return err
 	}
 	if err := f.Close(); err != nil {
