@@ -251,8 +251,19 @@ func TestReaderLagPastControlRecords(t *testing.T) {
 	}
 }
 
-// After an error of Handle the series stay and show what was not handled.
-func TestReaderLagStaysAfterAFailure(t *testing.T) {
+// readsNothing checks what a reader that has ended by itself leaves behind: no
+// lag, which nothing would update, and kafka_reader_up at 0.
+func readsNothing(t *testing.T, r *reading) {
+	t.Helper()
+	if m, s := lagNow(t, r); len(m) != 0 || len(s) != 0 {
+		t.Errorf("series of a reader that has ended: messages %v, seconds %v", m, s)
+	}
+	if up := series(t, r.reg, "kafka_reader_up"); up[""] != 0 || len(up) != 1 {
+		t.Errorf("kafka_reader_up = %v", up)
+	}
+}
+
+func TestReaderLagIsGoneAfterAnErrorOfTheHandler(t *testing.T) {
 	spec := testTopic(t, 1)
 	fillAt(t, producerOf(t, spec), 0, time.Hour, 0, 3)
 	bad := errors.New("bad")
@@ -260,21 +271,55 @@ func TestReaderLagStaysAfterAFailure(t *testing.T) {
 	if err := r.wait(t); !errors.Is(err, bad) {
 		t.Fatal(err)
 	}
-	if m, s := lagNow(t, r); m["0"] != 3 || s["0"] < 3600 {
-		t.Errorf("messages %v, seconds %v", m, s)
-	}
+	readsNothing(t, r)
 }
 
-func TestReaderLagOfAPartitionThatIsNotThere(t *testing.T) {
+// The topic is recreated under a reader that has caught up: its lag was 0. The
+// next reader of the program shows its lag in the same registry.
+func TestReaderLagAfterAReset(t *testing.T) {
 	spec := testTopic(t, 1)
+	fill(t, producerOf(t, spec), 0, 0, 3)
 	var got sink
-	r := startReader(t, broker(t), spec.Name, map[int32]int64{5: 1}, got.handle)
+	r := startReader(t, broker(t), spec.Name, nil, got.handle, often)
+	r.awaitCaughtUp(t)
+	await(t, "no lag", func() bool { return noLag(t, r, "0") })
+	recreate(t, spec.Name)
 	if err := r.wait(t); !errors.Is(err, ErrLogReset) {
 		t.Fatal(err)
 	}
-	m, _ := lagNow(t, r)
-	if _, ok := m["5"]; ok {
-		t.Errorf("series of no partition: %v", m)
+	readsNothing(t, r)
+
+	fillAt(t, producerOf(t, spec), 0, time.Hour, 0, 2)
+	release := make(chan struct{})
+	next := startReaderOn(t, r.reg, broker(t), spec.Name, nil, func(ctx context.Context, _ []Message) error {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}, often)
+	await(t, "the lag of the next reader", func() bool {
+		m, s := lagNow(t, next)
+		return m["0"] == 2 && s["0"] >= 3600
+	})
+	close(release)
+	await(t, "no lag of the next reader", func() bool { return noLag(t, next, "0") })
+}
+
+// The offsets of a snapshot that this log never had: past the end, or of a
+// partition that is not there.
+func TestReaderLagOfOffsetsOfAnotherLog(t *testing.T) {
+	spec := testTopic(t, 1)
+	fill(t, producerOf(t, spec), 0, 0, 3)
+	for name, offsets := range map[string]map[int32]int64{"past the end": {0: 5}, "no such partition": {5: 1}} {
+		t.Run(name, func(t *testing.T) {
+			var got sink
+			r := startReader(t, broker(t), spec.Name, offsets, got.handle)
+			if err := r.wait(t); !errors.Is(err, ErrLogReset) {
+				t.Fatal(err)
+			}
+			readsNothing(t, r)
+		})
 	}
 }
 

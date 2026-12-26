@@ -66,6 +66,8 @@ type ReaderConfig struct {
 // the lag in messages is that of the last answer: while Handle runs or Kafka is
 // silent it is the lag in seconds that grows. Until a partition has answered,
 // its messages are 0 and its seconds are counted from its first appearance.
+// The series exist only while Run reads: nothing updates them afterwards, and
+// that nothing is read shows in kafka_reader_up.
 //
 // Every partition is followed by a goroutine with a client of its own, so that
 // one that has no leader, or whose leader hangs, does not delay the others.
@@ -218,9 +220,9 @@ func (r *Reader) stop(ctx context.Context, fatal error) {
 }
 
 // Run reads until ctx is done and returns ctx.Err(). Before that it returns
-// only on ErrLogReset or on an error of Handle. A stop by ctx removes the lag
-// series; after the other ends they stay as they were last. Failures of Kafka, at the start
-// or later, are retried without losing the place; Err shows them. As the
+// only on ErrLogReset or on an error of Handle. However it ends, the lag series
+// are removed before it returns; kafka_reader_up stays at 0 unless it was ctx
+// that ended it. Failures of Kafka, at the start or later, are retried without losing the place; Err shows them. As the
 // partitions are read independently, messages of one can be handled before
 // another turns out to need ErrLogReset.
 func (r *Reader) Run(ctx context.Context) error {
@@ -242,9 +244,10 @@ func (r *Reader) Run(ctx context.Context) error {
 	err := r.follow(run)
 	cancel()
 	watch.Wait()
+	// Nobody updates them from here on, and a frozen one may well say 0.
+	r.lag.forgetAll()
 	if ctx.Err() != nil {
 		r.up.DeleteLabelValues(r.cfg.Topic)
-		r.lag.forgetAll()
 		return ctx.Err()
 	}
 	r.mu.Lock()
@@ -350,7 +353,6 @@ func (r *Reader) begin(ctx context.Context, topic kmsg.MetadataResponseTopic) []
 	}
 	for p, offset := range r.cfg.Offsets {
 		if !behind[p] {
-			r.lag.forget([]int32{p}) // there is nothing to lag behind
 			r.stop(ctx, fmt.Errorf("kafka: read %s: no partition %d to read from offset %d: %w",
 				r.cfg.Topic, p, offset, ErrLogReset))
 			return nil

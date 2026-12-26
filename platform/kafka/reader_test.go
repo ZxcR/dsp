@@ -104,7 +104,12 @@ type reading struct {
 
 func startReader(t *testing.T, brokers, topic string, offsets map[int32]int64, handle Handler, spoil ...func(*Reader)) *reading {
 	t.Helper()
-	reg := prometheus.NewRegistry()
+	return startReaderOn(t, prometheus.NewRegistry(), brokers, topic, offsets, handle, spoil...)
+}
+
+func startReaderOn(t *testing.T, reg *prometheus.Registry, brokers, topic string, offsets map[int32]int64,
+	handle Handler, spoil ...func(*Reader)) *reading {
+	t.Helper()
 	r, err := newReader(ReaderConfig{Brokers: brokers, Topic: topic, Offsets: offsets, Handle: handle, Registerer: reg})
 	if err != nil {
 		t.Fatal(err)
@@ -481,6 +486,27 @@ func TestReaderOffsetsOfAnotherLog(t *testing.T) {
 	}
 }
 
+// recreate deletes a topic of one partition and creates it again.
+func recreate(t *testing.T, name string) {
+	t.Helper()
+	ctx := deadline(t, 30*time.Second)
+	adm := admin(t)
+	resp, err := adm.DeleteTopics(ctx, name)
+	if err == nil {
+		err = resp[name].Err
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Longer than the old log, so that the offsets alone do not show it.
+	await(t, "the new topic", func() bool {
+		return create(ctx, adm, wantedTopic{name: name, partitions: 1, replicas: 1}) == nil
+	})
+	if err := waitVisible(ctx, adm, []string{name}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReaderTopicRecreatedWhileReading(t *testing.T) {
 	spec := testTopic(t, 1)
 	fill(t, producerOf(t, spec), 0, 0, 3)
@@ -488,22 +514,7 @@ func TestReaderTopicRecreatedWhileReading(t *testing.T) {
 	r := startReader(t, broker(t), spec.Name, nil, got.handle)
 	r.awaitCaughtUp(t)
 
-	ctx := deadline(t, 30*time.Second)
-	adm := admin(t)
-	resp, err := adm.DeleteTopics(ctx, spec.Name)
-	if err == nil {
-		err = resp[spec.Name].Err
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Longer than the old log, so that the offsets alone do not show it.
-	await(t, "the new topic", func() bool {
-		return create(ctx, adm, wantedTopic{name: spec.Name, partitions: 1, replicas: 1}) == nil
-	})
-	if err := waitVisible(ctx, adm, []string{spec.Name}); err != nil {
-		t.Fatal(err)
-	}
+	recreate(t, spec.Name)
 	fill(t, producerOf(t, spec), 0, 100, 110)
 	if err := r.wait(t); !errors.Is(err, ErrLogReset) {
 		t.Fatalf("Run returned %v", err)
