@@ -136,13 +136,32 @@ func TestUpdatesRun(t *testing.T) {
 	})
 }
 
+// Every paused campaign is edited after its pause, also when the schedule would
+// hardly draw it by chance: 1 edit a second over 1000 campaigns.
+func TestPausedCampaignsAreEdited(t *testing.T) {
+	t.Parallel()
+	drive(t, updates("seed.campaigns=1000", "control.edits_per_s=1"), nil,
+		func(t *testing.T, _ *stand, rec *record.Record) {
+			for _, c := range rec.Control.Pause.Campaigns {
+				if c.EditsAfter == 0 {
+					t.Errorf("%+v", c)
+				}
+			}
+			if got := pauseCheck(t, rec); got.Status != record.OK || len(rec.Invalid) > 0 {
+				t.Error(got, rec.Invalid)
+			}
+		})
+}
+
 // One seed edits the same campaigns.
 func TestEditsFollowTheSeed(t *testing.T) {
 	t.Parallel()
 	edited := func(seed uint64) map[string]int {
 		out := map[string]int{}
 		var mu sync.Mutex
-		o := updates()
+		// The pause falls between two slots of the schedule: at the moment of a
+		// slot it is left to chance which of the two comes first.
+		o := updates("control.pause.at=10025ms")
 		o.Seed = seed
 		drive(t, o, func(s *stand) {
 			s.ctl.Told = func(method, path string) {
