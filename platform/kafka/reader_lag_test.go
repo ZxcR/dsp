@@ -125,7 +125,15 @@ func TestReaderLagOfAPartitionThatWaitsForTheHandler(t *testing.T) {
 }
 
 func TestReaderLagWhileAPartitionDoesNotAnswer(t *testing.T) {
-	for name, state := range map[string]sickness{"no leader": leaderless, "hung": hung} {
+	for name, tt := range map[string]struct {
+		state     sickness
+		fromStart bool
+	}{
+		"no leader from the start": {leaderless, true},
+		"hung from the start":      {hung, true},
+		"no leader while reading":  {leaderless, false},
+		"hung while reading":       {hung, false},
+	} {
 		t.Run(name, func(t *testing.T) {
 			spec := testTopic(t, 2)
 			p := producerOf(t, spec)
@@ -133,13 +141,17 @@ func TestReaderLagWhileAPartitionDoesNotAnswer(t *testing.T) {
 			fill(t, p, 1, 2, 4)
 			var got sink
 			var ill atomic.Int32
+			if tt.fromStart {
+				ill.Store(int32(tt.state))
+			}
 			r := startReader(t, broker(t), spec.Name, nil, got.handle, often, func(r *Reader) {
 				infect(r, &ill, make(chan struct{}, 1))
 			})
-			r.awaitCaughtUp(t)
-			await(t, "no lag", func() bool { return noLag(t, r, "0", "1") })
-
-			ill.Store(int32(state))
+			if !tt.fromStart {
+				r.awaitCaughtUp(t)
+				await(t, "no lag", func() bool { return noLag(t, r, "0", "1") })
+				ill.Store(int32(tt.state))
+			}
 			var first float64
 			await(t, "the lag of the silent partition", func() bool {
 				_, s := lagNow(t, r)
@@ -150,9 +162,10 @@ func TestReaderLagWhileAPartitionDoesNotAnswer(t *testing.T) {
 				_, s := lagNow(t, r)
 				return s["1"] >= first+0.3
 			})
-			if m, s := lagNow(t, r); s["0"] != 0 || m["0"] != 0 {
-				t.Errorf("the healthy partition: messages %v, seconds %v", m, s)
-			}
+			await(t, "no lag of the healthy partition", func() bool {
+				m, s := lagNow(t, r)
+				return m["0"] == 0 && s["0"] == 0
+			})
 
 			fill(t, p, 1, 4, 5)
 			ill.Store(int32(healthy))

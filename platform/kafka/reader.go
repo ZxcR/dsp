@@ -247,7 +247,6 @@ func (r *Reader) Run(ctx context.Context) error {
 		r.lag.forgetAll()
 		return ctx.Err()
 	}
-	r.lag.publish(time.Now(), nil, nil) // the last word of this reader
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.fatal != nil {
